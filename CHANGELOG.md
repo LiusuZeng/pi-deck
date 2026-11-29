@@ -7,12 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.5] - 2026-11-01
+## [0.6.5] - UNRELEASED / PENDING RELEASE
 
-Fifth dogfood stabilization release after Unified Work. This patch adds a
-manual text Outputs MVP and several backward-compatible supervision tools while
-substantially hardening session recovery, durable metadata, Pi transport,
-workflow retries, usage accounting, and macOS launch behavior.
+Fifth pre-1.0 stabilization release after Unified Work. This planned release
+adds a manual text Outputs MVP and several backward-compatible supervision tools
+while substantially hardening session recovery, durable metadata, Pi transport,
+workflow retries, usage accounting, and macOS launch behavior. It has not been
+published or tagged; final-candidate release validation is still required.
+See the [release readiness record](docs/reviews/v0.6.5-release-readiness.md).
+The v0.6.5 comparison link below becomes available only after publication.
 
 ### Added
 
@@ -21,8 +24,7 @@ workflow retries, usage accounting, and macOS launch behavior.
   text across workspaces, review immutable revisions, and start a revision
   session with the selected content and feedback already attached. Outputs
   survive restart and source-session loss; integrity failures are blocked.
-  This advances [#141](https://github.com/LiusuZeng/pi-deck/issues/141) but does
-  not yet provide automatic agent publication or arbitrary multi-file outputs
+  It does not provide automatic agent publication or arbitrary multi-file outputs
   ([#177](https://github.com/LiusuZeng/pi-deck/pull/177)).
 - Added scoped Work search across activity titles and workspace names, with
   independently retained All Work and workspace queries, filtered counts, and
@@ -108,6 +110,37 @@ workflow retries, usage accounting, and macOS launch behavior.
   session-sound audio contexts, and aligned **Add existing session** with peer
   sidebar actions
   ([#173](https://github.com/LiusuZeng/pi-deck/issues/173), [#189](https://github.com/LiusuZeng/pi-deck/pull/189), [#98](https://github.com/LiusuZeng/pi-deck/issues/98), [#122](https://github.com/LiusuZeng/pi-deck/pull/122), [#108](https://github.com/LiusuZeng/pi-deck/issues/108), [#115](https://github.com/LiusuZeng/pi-deck/pull/115)).
+- Kept recovered runtime state terminal when Pi provides `agent_settled` without
+  a preceding terminal event, and made concurrent stale metadata-owner recovery
+  elect one safe winner without weakening live-owner protection
+  ([#212](https://github.com/LiusuZeng/pi-deck/issues/212), [#227](https://github.com/LiusuZeng/pi-deck/issues/227), [#220](https://github.com/LiusuZeng/pi-deck/pull/220)).
+- Prevented delayed bootstrap discovery from overwriting a newer session route,
+  and coordinated concurrent recovery of an abandoned macOS Electron-runtime
+  preparation lock
+  ([#219](https://github.com/LiusuZeng/pi-deck/issues/219), [#224](https://github.com/LiusuZeng/pi-deck/pull/224), [#214](https://github.com/LiusuZeng/pi-deck/issues/214), [#217](https://github.com/LiusuZeng/pi-deck/pull/217)).
+- Extended the existing uncertain-delivery protection to **Steer** and
+  **Follow-up**, so an interrupted request is not presented as definitely
+  rejected or offered an unsafe automatic retry
+  ([#208](https://github.com/LiusuZeng/pi-deck/issues/208), [#222](https://github.com/LiusuZeng/pi-deck/pull/222)).
+- Rejected unsupported workflow timeout settings with a clear recovery path
+  rather than accepting limits that runs cannot enforce
+  ([#213](https://github.com/LiusuZeng/pi-deck/issues/213), [#223](https://github.com/LiusuZeng/pi-deck/pull/223)).
+- Kept Outputs review and revision sessions associated with the correct current
+  revision across refresh, session initialization, and UI changes
+  ([#210](https://github.com/LiusuZeng/pi-deck/issues/210), [#225](https://github.com/LiusuZeng/pi-deck/pull/225), [#211](https://github.com/LiusuZeng/pi-deck/issues/211), [#226](https://github.com/LiusuZeng/pi-deck/pull/226), [#209](https://github.com/LiusuZeng/pi-deck/issues/209), [#221](https://github.com/LiusuZeng/pi-deck/pull/221)).
+- Made initial draft model/thinking defaults deterministic during asynchronous
+  bootstrap. Preserved successful active-model and thinking discovery when
+  sibling Pi discovery calls fail, using inventory fallback only when needed
+  rather than discarding authoritative runtime state
+  ([#156](https://github.com/LiusuZeng/pi-deck/issues/156), [#159](https://github.com/LiusuZeng/pi-deck/pull/159)).
+
+### Documentation
+
+- Recorded the shipped manual Outputs scope separately from unapproved future
+  Local Output Library and Agent Workflow delivery proposals. These documents
+  do not ship automatic agent publication, multi-file output packages, or
+  automated GitHub/worktree delivery
+  ([#229](https://github.com/LiusuZeng/pi-deck/pull/229), [#228](https://github.com/LiusuZeng/pi-deck/pull/228)).
 
 ### Tests
 
@@ -723,7 +756,7 @@ coding-agent sessions.
   crash; persisted sessions can be reopened, but unsaved partial stream text may
   be lost.
 
-[Unreleased]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.5...HEAD
+[Unreleased]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.4...HEAD
 [0.6.5]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.2...v0.6.3

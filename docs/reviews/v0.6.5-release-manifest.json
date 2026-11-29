@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "status": "preparation_only_not_release_certification",
+  "prepared_on": "2026-11-29",
+  "repository": "LiusuZeng/pi-deck",
+  "version": "0.6.5",
+  "proposed_tag": "v0.6.5",
+  "previous_published_tag": "v0.6.4",
+  "code_baseline": {
+    "sha": "8c65f64b7e9282b2d24925737d9dd5b4745ffcd8",
+    "tree": "7b56e56d622b1ffa24311eabcccc48d2eed187a4",
+    "main_ci_run": 46246730694,
+    "main_ci_url": "https://github.com/LiusuZeng/pi-deck/actions/runs/46246730694",
+    "observed_conclusion": "success",
+    "certifies_release_preparation_commit": false
+  },
+  "final_candidate": {
+    "sha": null,
+    "tree": null,
+    "pr_ci_run": null,
+    "main_ci_run": null,
+    "verify_release_result": "not_run",
+    "sm016_result": "not_run",
+    "visual_acceptance_result": "not_run",
+    "immutable_evidence_url": null
+  },
+  "required_ci": {
+    "workflow_id": 340414574,
+    "workflow_name": "CI",
+    "workflow_path": ".github/workflows/ci.yml",
+    "main_event": "push",
+    "main_branch": "main",
+    "check_name": "Verify desktop app",
+    "check_app_id": 15368,
+    "strict_current_base": true,
+    "normal_reviewed_pr_merge": true,
+    "admin_bypass_allowed": false
+  },
+  "version_markers": {
+    "package.json": "version",
+    "package-lock.json": ["version", "packages[\"\"].version"],
+    "site/index.html": "data-release-version"
+  },
+  "artifacts": {
+    "notes": "docs/reviews/v0.6.5-github-release-notes.md",
+    "changelog": "CHANGELOG.md",
+    "readiness": "docs/reviews/v0.6.5-release-readiness.md",
+    "checklist": "docs/release-checklist.md",
+    "smoke_matrix": "docs/real-pi-smoke-test-matrix.md",
+    "site": "site/index.html",
+    "operator_runbook": "external_not_tracked"
+  },
+  "release_gate": {
+    "command": ["npm", "run", "verify:release"],
+    "requires_macos_gui_and_authenticated_provider_approval": true,
+    "pi_cli_version": "0.85.0",
+    "node_requirement": ">=22.12.0",
+    "ci_node_major": 22,
+    "skipped_authenticated_tests_are_success": false,
+    "additional_acceptance": [
+      "SM-016 authenticated Steer and Follow-up evidence",
+      "production Parallel routing, privacy and archive contract",
+      "screenshots, traces and HTML reports, including failure/retry disposition"
+    ]
+  },
+  "open_decisions": [
+    {
+      "pr": 218,
+      "observed_state": "OPEN",
+      "observed_head": "c55798f334b85c81f8b8961b28169b0427a68052",
+      "included_in_baseline": false,
+      "disposition": "pending_explicit_include_or_defer"
+    },
+    {
+      "decision": "publication_date_and_final_public_wording",
+      "status": "pending"
+    },
+    {
+      "decision": "github_prerelease_and_latest_flags",
+      "status": "pending_owner_confirmation",
+      "proposed_prerelease": false,
+      "proposed_latest_on_publication": true
+    }
+  ],
+  "distribution": {
+    "source_only": true,
+    "platform": "macOS",
+    "packaged_installer": false,
+    "signed_or_notarized": false,
+    "npm_publication": false,
+    "automatic_tag_and_release_creation": false
+  },
+  "pages": {
+    "workflow_path": ".github/workflows/pages.yml",
+    "public_url": "https://liusuzeng.github.io/pi-deck/",
+    "tag_triggers_deployment": false,
+    "deployment_confirmation": "pending"
+  },
+  "excluded_scope": [
+    "unapproved future Local Output Library implementation",
+    "unapproved Agent Workflow GitHub/worktree delivery automation",
+    "separately staged issue-loop and CI optimization candidate"
+  ]
+}

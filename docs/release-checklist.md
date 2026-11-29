@@ -7,24 +7,51 @@ template; it becomes evidence only after its commands are run on the final HEAD.
 
 ## Required before every release
 
-1. Confirm the target commit is on `main`, the worktree is clean, and required
-   GitHub branch-protection checks are green.
-2. Run `npm run verify:ci` on macOS. This includes formatting, typechecking,
-   unit tests, build and site validation, and Electron fake-RPC E2E coverage.
-3. Run `npm run test:e2e:real-smoke` with an authenticated real Pi setup. A
-   skipped test is not release evidence; record why an exception was approved.
-4. Review Playwright screenshots, traces, and the HTML report for any failed or
-   retried test. Do not treat a DOM-only assertion as visual acceptance.
-5. Update `CHANGELOG.md`, `package.json`, `package-lock.json`, and the release
-   version in `site/index.html`; run `npm run check:site` after the update.
-6. Confirm the v0.6 narrative describes All Work → scoped Work → session detail,
-   keeps Work renderer-derived, and treats the persisted default workspace as an
-   internal fallback rather than a removed entity.
-7. Create a final-candidate validation record from the template below only after
-   `npm run verify:ci` and `npm run test:e2e:real-smoke` have both run on the
-   final candidate HEAD. Do not reuse historical integration or real-Pi records.
-8. Commit the release preparation, create an annotated SemVer tag, push `main`
-   and the tag, publish the GitHub Release, and confirm the Pages deployment.
+1. Prepare the release notes, changelog, and consistent version markers in
+   `package.json`, `package-lock.json` (including its root package), and
+   `site/index.html`. Keep an unpublished release clearly marked as preparation;
+   finalize its intended date and public wording before freezing the candidate.
+   Run `npm run check:site`. Do not treat an existing version bump as publication.
+2. Review and merge release preparation through an ordinary pull request with
+   successful exact-head protected CI and an up-to-date base. Do not push
+   directly to `main`, use an admin bypass, force-push, or change protection or
+   validation workflows to obtain a release. Resolve or explicitly disposition
+   any release-blocking work; the v0.6.5 record is
+   [`reviews/v0.6.5-release-readiness.md`](reviews/v0.6.5-release-readiness.md).
+3. Pin the final merged `main` SHA, require a clean isolated checkout, and require
+   successful **Verify desktop app** on the exact resulting-main commit. Verify
+   workflow/event/check identity, not merely a green check on the PR or an older
+   commit. A moved base or any candidate edit requires fresh validation.
+4. With explicit approval for app launches and authenticated provider use, run
+   `npm run verify:release` on that exact candidate on macOS. It includes
+   `verify:ci` and `test:e2e:real-smoke`. A skipped authenticated test is not
+   release evidence; an exception must be explicitly approved and recorded,
+   never silently reported as a pass. Do not reuse historical real-Pi results.
+5. Complete the candidate-specific acceptance criteria below and the required
+   real-provider checks in
+   [`real-pi-smoke-test-matrix.md`](real-pi-smoke-test-matrix.md), including the
+   release-only SM-016 steering/follow-up evidence. The automated suite alone
+   does not establish every manual acceptance row. Review screenshots, traces,
+   and the HTML report for any failed or retried test. Do not treat a DOM-only
+   assertion as visual acceptance, or retry an unchanged failure into success
+   without diagnosis and an explicitly reviewed disposition.
+6. Confirm All Work → scoped Work → session detail remains the v0.6 narrative,
+   Work stays renderer-derived, and the persisted default workspace remains an
+   internal fallback. Future design documents must not be advertised as shipped
+   functionality. Distribution and GitHub prerelease/latest flags are separate
+   decisions; source-only/pre-1.0 does not automatically mean `prerelease: true`.
+7. Record exact-SHA validation with timestamps, commands, exit status, toolchain,
+   sanitized logs/artifact URLs and SHA-256 hashes. Store final evidence outside
+   the frozen candidate and attach the sanitized record to the release. Do not
+   commit a result into the tested checkout and then tag the now-different HEAD.
+   A later documentation PR may archive evidence while retaining its original
+   tested/tagged SHA. A preparation checklist with pending fields is not evidence.
+8. Only after approval and all gates pass, create an annotated SemVer tag at the
+   explicit tested SHA, verify its peeled target, and push only that tag. Confirm
+   no conflicting tag/release exists; never overwrite one. Review a draft GitHub
+   Release before publication. Confirm the Pages deployment separately: the
+   current Pages workflow is path-filtered on `main` pushes and is not triggered
+   by a tag. Publishing a source release does not create an installer.
 
 ## Parallel task-session acceptance criteria
 
@@ -81,8 +108,9 @@ is historical context only and does not authorize a release by itself.
 > results until the commands have run on the final candidate HEAD.
 
 ````md
-# v0.6 RC Final-Candidate Validation
+# v<VERSION> Final-Candidate Validation
 
+Status: PENDING until every required result below is recorded
 Date:
 Candidate commit SHA (paste the output of `git rev-parse HEAD`):
 Branch:
@@ -114,6 +142,14 @@ Result:
 Verbatim stdout/stderr or immutable log artifact URL/hash:
 Artifacts, screenshots, traces, or report:
 Exceptions approved: none / describe explicitly
+
+## Additional real-provider and visual acceptance
+
+SM-016 Steer and Follow-up evidence (both actions):
+RPC, queue, durable-message and visible-transcript evidence:
+Screenshots/traces/HTML report reviewed (with hashes or immutable URLs):
+Failures/retries and their disposition:
+PR #218 disposition for v0.6.5 (include or explicitly defer; not implicit):
 
 ## Candidate-specific task-session checks
 

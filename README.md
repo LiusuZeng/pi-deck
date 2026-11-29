@@ -9,6 +9,8 @@
 Pi Deck is a Pi coding-agent GUI that gives Pi a dedicated desktop control plane for running, watching, and steering coding-agent sessions without opening Pi's terminal UI. Its primary path is **All Work → workspace Work → session detail**: All Work supervises active and saved work across workspaces, selecting a workspace scopes that same Work surface, and selecting an item opens the existing Pi conversation. **Agent Workflows** remains a separate advanced orchestration surface. Visit [the Pi Deck website](https://liusuzeng.github.io/pi-deck/) for an overview.
 
 > **Status:** Pi Deck is an active, pre-release personal MVP. It currently runs from source and targets macOS.
+>
+> **Release information:** [v0.6.5 release notes](docs/reviews/v0.6.5-github-release-notes.md) · [release readiness](docs/reviews/v0.6.5-release-readiness.md) · [published releases](https://github.com/LiusuZeng/pi-deck/releases). A version in the source tree does not by itself mean that release has been validated, tagged, or published.
 
 ## At a glance
 
@@ -181,7 +183,7 @@ _A deterministic real-mode UI walkthrough driven by production-shaped fake Pi RP
 
 Turn a completed assistant response into a durable local text deliverable without another model call. **Outputs** can search titles and verified body text across one or all workspaces, preserve immutable revision history, record notes and Accepted/Changes requested decisions per revision, and start a new revision session with the selected text and feedback already attached. Exact revisions remain available after restart or source-session loss, and damaged packages are hidden instead of displaying unverified content.
 
-This manual text-deliverables MVP is intentionally narrower than the complete Local Output Library planned in #141: it does not automatically publish agent files, enforce required-output policy, support arbitrary multi-file deliverables, or expose private Parallel work.
+This manual text-deliverables MVP is intentionally narrower than the [unapproved future Local Output Library proposal](docs/v0.7-local-output-library-prfaq-prd.md): it does not automatically publish agent files, enforce required-output policy, support arbitrary multi-file deliverables, or expose private Parallel work. The future Agent Workflow delivery roadmaps likewise do not add automated GitHub/worktree delivery to this release.
 
 ### Models, thinking, commands, and usage
 
