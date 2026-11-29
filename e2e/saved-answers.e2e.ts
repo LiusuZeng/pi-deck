@@ -291,11 +291,13 @@ test("a completed answer can be saved and reopened after app restart", async () 
         exact: true,
       }),
     ).toBeVisible();
-    await expect(
-      firstReview.getByText("Add a rollback section with concrete steps.", {
-        exact: true,
-      }),
-    ).toBeVisible();
+    const rollbackFeedback = firstReview
+      .getByRole("listitem")
+      .filter({ hasText: "Add a rollback section with concrete steps." });
+    await expect(rollbackFeedback).toHaveCount(1);
+    await expect(rollbackFeedback).toContainText(
+      "Add a rollback section with concrete steps.",
+    );
     await first.page
       .getByRole("button", { name: "Revise in new session" })
       .click();
