@@ -3479,6 +3479,314 @@ describe("Pi draft defaults and thinking capabilities", () => {
     ).toBeUndefined();
   });
 
+  it("waits for target inventory after image-draft rehome and keeps an explicit unsupported model fail-closed", () => {
+    const rehomedDraft = {
+      ...baseSession(),
+      draftSession: true,
+      runtimeBacked: false,
+      workspaceId: "workspace-target",
+      modelLabel: "provider / image-model",
+      thinkingLevel: "high",
+    } as any;
+    const sourceConfiguration = {
+      models: [
+        { id: "image-model", provider: "provider", input: ["text", "image"] },
+      ],
+      activeModel: { id: "image-model", provider: "provider" },
+      thinkingLevels: ["off", "high"],
+    };
+    const targetImageConfiguration = {
+      models: [
+        { id: "image-model", provider: "provider", input: ["text", "image"] },
+      ],
+      activeModel: { id: "image-model", provider: "provider" },
+      thinkingLevels: ["off", "high"],
+    };
+    const targetUnsupportedConfiguration = {
+      models: [{ id: "image-model", provider: "provider", input: ["text"] }],
+      activeModel: { id: "image-model", provider: "provider", input: ["text"] },
+      thinkingLevels: ["off", "medium"],
+    };
+    const missingTarget = new Map([["workspace-source", sourceConfiguration]]);
+
+    // Source inventory cannot authorize an image after ownership moved. The
+    // sender must await target discovery rather than infer support from it.
+    expect(
+      __rendererTestHooks.draftModelConfigurationNeedsDiscovery(
+        rehomedDraft,
+        missingTarget,
+      ),
+    ).toBe(true);
+    expect(
+      __rendererTestHooks.realModelSupportsImages(
+        __rendererTestHooks.findComposerActiveRealModel(
+          rehomedDraft,
+          [],
+          missingTarget,
+        ),
+      ),
+    ).toBe(false);
+
+    const targetReady = new Map([
+      ["workspace-source", sourceConfiguration],
+      ["workspace-target", targetImageConfiguration],
+    ]);
+    expect(
+      __rendererTestHooks.draftModelConfigurationNeedsDiscovery(
+        rehomedDraft,
+        targetReady,
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.realModelSupportsImages(
+        __rendererTestHooks.findComposerActiveRealModel(
+          rehomedDraft,
+          targetImageConfiguration.models,
+          targetReady,
+        ),
+      ),
+    ).toBe(true);
+
+    const targetUnsupported = new Map([
+      ["workspace-target", targetUnsupportedConfiguration],
+    ]);
+    expect(
+      __rendererTestHooks.draftModelConfigurationNeedsDiscovery(
+        rehomedDraft,
+        targetUnsupported,
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.realModelSupportsImages(
+        __rendererTestHooks.findComposerActiveRealModel(
+          rehomedDraft,
+          targetUnsupportedConfiguration.models,
+          targetUnsupported,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.applyPiDefaultsToDraftSessions(
+        [rehomedDraft],
+        "workspace-target",
+        targetUnsupportedConfiguration,
+      )[0],
+    ).toMatchObject({
+      modelLabel: "provider / image-model",
+      thinkingLevel: "high",
+    });
+  });
+
+  it.each([undefined, "provider / image-model"])(
+    "discovers missing input metadata for a partial active model (%s)",
+    (modelLabel) => {
+      const session = {
+        ...baseSession(),
+        workspaceId: "target",
+        modelLabel,
+      } as any;
+      const activeModel = { id: "image-model", provider: "provider" };
+      const configuration = { models: [], activeModel, thinkingLevels: [] };
+      expect(
+        __rendererTestHooks.draftModelConfigurationNeedsDiscovery(
+          session,
+          new Map([["target", configuration]]),
+        ),
+      ).toBe(true);
+      for (const input of [["text"], ["text", "image"], []]) {
+        expect(
+          __rendererTestHooks.draftModelConfigurationNeedsDiscovery(
+            session,
+            new Map([
+              [
+                "target",
+                { ...configuration, activeModel: { ...activeModel, input } },
+              ],
+            ]),
+          ),
+        ).toBe(false);
+      }
+    },
+  );
+
+  it.each(["older-first", "newer-first"])(
+    "joins superseding target discovery without reading its empty cache (%s)",
+    async (order) => {
+      let finishOlder!: () => void;
+      let finishNewer!: () => void;
+      const requests = new Map([["target", 1]]);
+      type Configuration = ReturnType<
+        Parameters<
+          typeof __rendererTestHooks.waitForLatestWorkspaceModelDiscovery
+        >[2]
+      >;
+      let configuration: Configuration = { models: [], thinkingLevels: [] };
+      const oldConfiguration = {
+        models: [{ id: "image-model", provider: "provider", input: ["text"] }],
+        thinkingLevels: [],
+      };
+      const freshConfiguration = {
+        models: [
+          { id: "image-model", provider: "provider", input: ["text", "image"] },
+        ],
+        thinkingLevels: [],
+      };
+      const older = {
+        request: 1,
+        completion: new Promise<void>((resolve) => {
+          finishOlder = resolve;
+        }).then(() => {
+          if (
+            __rendererTestHooks.isCurrentWorkspaceModelConfigurationRequest(
+              requests,
+              "target",
+              1,
+            )
+          ) {
+            configuration = oldConfiguration;
+          }
+        }),
+      };
+      const newer = {
+        request: 2,
+        completion: new Promise<void>((resolve) => {
+          finishNewer = resolve;
+        }).then(() => {
+          if (
+            __rendererTestHooks.isCurrentWorkspaceModelConfigurationRequest(
+              requests,
+              "target",
+              2,
+            )
+          ) {
+            configuration = freshConfiguration;
+          }
+        }),
+      };
+      let latest = older;
+      const readConfiguration = vi.fn(() => configuration);
+      const ready = __rendererTestHooks.waitForLatestWorkspaceModelDiscovery(
+        older,
+        () => latest,
+        readConfiguration,
+        () => true,
+      );
+      // Workspace activation replaces the request and clears the target cache.
+      requests.set("target", 2);
+      latest = newer;
+      if (order === "older-first") {
+        finishOlder();
+        await older.completion;
+        expect(readConfiguration).not.toHaveBeenCalled();
+        expect(configuration?.models).toEqual([]);
+        finishNewer();
+      } else {
+        finishNewer();
+        await newer.completion;
+        expect(readConfiguration).not.toHaveBeenCalled();
+        finishOlder();
+      }
+      expect(await ready).toBe(freshConfiguration);
+      expect(readConfiguration).toHaveBeenCalledTimes(1);
+      expect(configuration).toBe(freshConfiguration);
+    },
+  );
+
+  it("does not use discovery after renderer disposal", async () => {
+    let finish!: () => void;
+    let active = true;
+    const discovery = {
+      request: 1,
+      completion: new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    };
+    const readConfiguration = vi.fn(() => ({ models: [], thinkingLevels: [] }));
+    const ready = __rendererTestHooks.waitForLatestWorkspaceModelDiscovery(
+      discovery,
+      () => discovery,
+      readConfiguration,
+      () => active,
+    );
+    active = false;
+    finish();
+    expect(await ready).toBeUndefined();
+    expect(readConfiguration).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "current",
+    "disposed",
+    "removed",
+    "rehomed",
+    "new-attempt",
+    "new-owner",
+    "materialized",
+  ])(
+    "always cleans up but only restores a current failed draft after cleanup (%s)",
+    async (change) => {
+      type AttemptState = Parameters<
+        typeof __rendererTestHooks.draftStartAttemptIsCurrent
+      >[0];
+      const state: AttemptState = {
+        disposed: false,
+        attempt: "attempt-1",
+        currentAttempt: "attempt-1",
+        workspaceId: "target",
+        currentDraft: {
+          workspaceId: "target",
+          draftSession: true,
+          runtimeBacked: false,
+        },
+        attachmentOwnerId: "owner-1",
+        currentAttachmentOwnerId: "owner-1",
+      };
+      let finishCleanup!: () => void;
+      const cleanup = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishCleanup = resolve;
+          }),
+      );
+      const restore = vi.fn();
+      const recovery = __rendererTestHooks.recoverDraftStartFailure(
+        cleanup,
+        () => __rendererTestHooks.draftStartAttemptIsCurrent(state),
+        restore,
+      );
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(restore).not.toHaveBeenCalled();
+      if (change === "disposed") state.disposed = true;
+      if (change === "removed") state.currentDraft = undefined;
+      if (change === "rehomed") state.currentDraft!.workspaceId = "different";
+      if (change === "new-attempt") state.currentAttempt = "attempt-2";
+      if (change === "new-owner") state.currentAttachmentOwnerId = "owner-2";
+      if (change === "materialized") state.currentDraft!.runtimeBacked = true;
+      finishCleanup();
+      await recovery;
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(restore).toHaveBeenCalledTimes(change === "current" ? 1 : 0);
+    },
+  );
+
+  it("rejects an out-of-order workspace inventory commit", () => {
+    const requests = new Map([["workspace-target", 2]]);
+    expect(
+      __rendererTestHooks.isCurrentWorkspaceModelConfigurationRequest(
+        requests,
+        "workspace-target",
+        1,
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.isCurrentWorkspaceModelConfigurationRequest(
+        requests,
+        "workspace-target",
+        2,
+      ),
+    ).toBe(true);
+  });
+
   it("does not replace an explicit model from another model or workspace", () => {
     const session = {
       ...baseSession(),

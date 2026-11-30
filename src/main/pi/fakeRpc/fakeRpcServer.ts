@@ -67,6 +67,7 @@ interface FakeOptions {
   extensionUiMethod: "select" | "confirm" | "input" | "editor";
   extensionUiAutoCompleteTimeoutMs: number;
   extraModel: boolean;
+  textOnlyModel: boolean;
   collidingModels: boolean;
   productionShaped: boolean;
   includeUsage: boolean;
@@ -234,6 +235,7 @@ function parseOptions(argv: string[]): FakeOptions {
     extensionUiMethod: "confirm",
     extensionUiAutoCompleteTimeoutMs: 5_000,
     extraModel: false,
+    textOnlyModel: false,
     collidingModels: false,
     productionShaped: false,
     includeUsage: false,
@@ -354,6 +356,8 @@ function parseOptions(argv: string[]): FakeOptions {
       index += 1;
     } else if (arg === "--extra-model") {
       options.extraModel = true;
+    } else if (arg === "--text-only-model") {
+      options.textOnlyModel = true;
     } else if (arg === "--colliding-models") {
       options.collidingModels = true;
     } else if (arg === "--production-shaped") {
@@ -1336,7 +1340,9 @@ class FakeRpcServer {
                     xhigh: "xhigh",
                     max: "max",
                   },
-                  input: ["text", "image"],
+                  input: this.options.textOnlyModel
+                    ? ["text"]
+                    : ["text", "image"],
                 },
                 ...(this.options.extraModel
                   ? [
@@ -1370,7 +1376,7 @@ class FakeRpcServer {
           name: this.modelDisplayName(this.currentModel),
           provider: this.currentProvider,
           reasoning: true,
-          input: ["text", "image"],
+          input: this.options.textOnlyModel ? ["text"] : ["text", "image"],
         });
         break;
       }
@@ -1550,6 +1556,9 @@ class FakeRpcServer {
       this.traceFixture("task_session_prompt_recorded");
       return;
     }
+    const images = params.images;
+    if (Array.isArray(images) && images.length > 0)
+      this.traceFixture(`prompt_images:${images.length}`);
     if (this.options.promptScenario === "routing") {
       this.traceFixture("ordinary_prompt");
       const synthesisMarker = text.match(
@@ -1557,9 +1566,6 @@ class FakeRpcServer {
       )?.[1];
       if (synthesisMarker)
         this.traceFixture(`synthesis_dispatch:${synthesisMarker}`);
-      const images = params.images;
-      if (Array.isArray(images) && images.length > 0)
-        this.traceFixture(`prompt_images:${images.length}`);
     }
     this.promptCounter += 1;
     const assistantId = `msg_assistant_${this.promptCounter}`;
