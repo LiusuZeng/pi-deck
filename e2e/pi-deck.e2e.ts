@@ -3107,7 +3107,7 @@ test("scrollbar navigation releases follow and reacquires only toward the end", 
     // It still drives the browser scrollbar with real mouse input (and thus
     // exercises the product's pointer/scroll ownership handlers), but does not
     // claim coverage of OS-themed scrollbar painting or overlay behavior.
-    await timeline.evaluate((element) => {
+    await timeline.evaluate(async (element) => {
       const fixtureStyles = new CSSStyleSheet();
       fixtureStyles.replaceSync(`
         .timeline-scroll[data-e2e-standard-scrollbar="true"]::-webkit-scrollbar {
@@ -3134,6 +3134,11 @@ test("scrollbar navigation releases follow and reacquires only toward the end", 
         fixtureStyles,
       ];
       element.dataset.e2eStandardScrollbar = "true";
+      // Do not calculate a native scrollbar hit target until Chromium has
+      // committed the fixture's pseudo-element geometry.
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => resolve()),
+      );
     });
     test.info().annotations.push({
       type: "standardized-browser-scrollbar-input",
@@ -3192,7 +3197,11 @@ test("scrollbar navigation releases follow and reacquires only toward the end", 
       const before = await timelineScrollSample(timeline);
       await page.mouse.move(x, startY);
       await page.mouse.down();
-      await page.mouse.move(x, targetY, { steps: 8 });
+      // A stepped synthetic move can be consumed as a single native track
+      // increment in hidden Electron windows. Keep this a real thumb drag,
+      // but dispatch its terminal movement directly so Chromium retains the
+      // thumb capture through the intended geometry.
+      await page.mouse.move(x, targetY);
       await page.mouse.up();
       const after = await timelineScrollSample(timeline);
       await test.info().attach(`browser-scrollbar-drag-${targetRatio}`, {
@@ -3916,10 +3925,23 @@ test("streaming Agent activity respects manual scroll intent", async () => {
     expect(whileReading.scrollTop).toBeLessThanOrEqual(30);
     expect(whileReading.bottomDistance).toBeGreaterThan(80);
 
-    await page.locator(".timeline-scroll").evaluate((timeline: HTMLElement) => {
-      timeline.scrollTop = timeline.scrollHeight;
-      timeline.dispatchEvent(new Event("scroll", { bubbles: true }));
-    });
+    // End is explicit toward-end input, so it both reaches the actual bottom
+    // and returns follow ownership to the live stream. Setting scrollTop alone
+    // would skip the user-intent path under test.
+    const timeline = page.locator(".timeline-scroll");
+    await timeline.focus();
+    await expect(timeline).toBeFocused();
+    await page.keyboard.press("End");
+    await expect
+      .poll(async () =>
+        timeline.evaluate((element) =>
+          Math.max(
+            0,
+            element.scrollHeight - element.scrollTop - element.clientHeight,
+          ),
+        ),
+      )
+      .toBeLessThanOrEqual(1);
     await expect(
       page.getByText("Fake response to: stream manual scroll"),
     ).toBeVisible({ timeout: 20_000 });

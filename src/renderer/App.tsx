@@ -85,6 +85,7 @@ import {
   interventionAccessibleLabel,
   interventionStatusLabel,
   interventionTypeLabel,
+  markInterventionDeliveryUnconfirmed,
   markInterventionFailed,
   markInterventionQueued,
 } from "./interventions.js";
@@ -222,6 +223,8 @@ import {
 } from "./components/ActivityInbox.js";
 import { SavedAnswers } from "./components/SavedAnswers.js";
 import {
+  canApplyBootstrapSessionRefresh,
+  canReportBootstrapSessionRefresh,
   isNavigationGenerationCurrent,
   nextNavigationGeneration,
 } from "./navigationGeneration.js";
@@ -251,6 +254,13 @@ import {
   PiModelThinkingMenu,
   nextMenuItemIndex,
 } from "./components/PiModelThinkingMenu.js";
+import {
+  moveOutputRevisionTarget,
+  outputRevisionTargetForSession,
+  outputRevisionTargetKey,
+  removeOutputRevisionTarget,
+  type OutputRevisionTarget,
+} from "./outputRevisionTargets.js";
 import type {
   SubagentActivity,
   SubagentActivityChild,
@@ -263,17 +273,11 @@ interface SaveAnswerDialogState {
   assistantMessageId?: string;
   title: string;
   target?: { outputId: string; expectedRevisionId: string };
+  revisionTargetKey?: string;
   returnFocus: HTMLButtonElement;
 }
 
-interface OutputRevisionTarget {
-  outputId: string;
-  expectedRevisionId: string;
-  title: string;
-  displayNumber: number;
-}
-
-const OUTPUT_REVISION_TARGETS_KEY = "pi-deck.output-revision-targets.v1";
+const OUTPUT_REVISION_TARGETS_KEY = "pi-deck.output-revision-targets.v2";
 
 function loadOutputRevisionTargets(): Record<string, OutputRevisionTarget> {
   try {
@@ -1111,6 +1115,7 @@ interface SlashCommand {
 }
 
 interface RuntimeCapabilities {
+  activeModel?: ChatModelSummary | undefined;
   models?: ChatModelSummary[];
   thinkingLevels?: string[];
   commands?: SlashCommand[];
@@ -1907,6 +1912,10 @@ export function App(): ReactElement {
   ): void {
     const routeGeneration = generation ?? beginNavigation();
     if (!isNavigationCurrent(routeGeneration)) return;
+    // Keep synchronous consumers aligned with the explicit route while React
+    // commits it. A late bootstrap refresh must not observe the old draft as
+    // the selected session and restore that stale selection.
+    selectedSessionIdRef.current = sessionId;
     setSelectedSessionId(sessionId);
     setPrimaryView((current) =>
       sessionView(
@@ -2180,7 +2189,10 @@ export function App(): ReactElement {
     returnFocus: HTMLButtonElement,
   ): void {
     if (!selectedSession.runtimeBacked || item.streaming === true) return;
-    const target = outputRevisionTargets[selectedSession.id];
+    const target = outputRevisionTargetForSession(
+      outputRevisionTargets,
+      selectedSession,
+    );
     setSaveAnswerError(undefined);
     setSaveAnswerDialog({
       requestId: window.crypto.randomUUID(),
@@ -2197,6 +2209,7 @@ export function App(): ReactElement {
               outputId: target.outputId,
               expectedRevisionId: target.expectedRevisionId,
             },
+            revisionTargetKey: outputRevisionTargetKey(selectedSession),
           }),
       returnFocus,
     });
@@ -2218,13 +2231,18 @@ export function App(): ReactElement {
     setSaveAnswerPending(true);
     setSaveAnswerError(undefined);
     try {
-      const { returnFocus: _returnFocus, ...request } = dialog;
+      const {
+        returnFocus: _returnFocus,
+        revisionTargetKey: _revisionTargetKey,
+        ...request
+      } = dialog;
       const saved = await window.piDeck.savedAnswers.save(request);
       setSaveAnswerDialog(undefined);
-      setOutputRevisionTargets((current) => {
-        const { [dialog.runtimeId]: _savedTarget, ...remaining } = current;
-        return remaining;
-      });
+      setOutputRevisionTargets((current) =>
+        dialog.revisionTargetKey === undefined
+          ? current
+          : removeOutputRevisionTarget(current, dialog.revisionTargetKey),
+      );
       setUiMessage(
         dialog.target === undefined
           ? `Saved “${saved.title}” to Outputs.`
@@ -2296,12 +2314,31 @@ export function App(): ReactElement {
     async function refreshBootstrapSessionList(
       api: typeof window.piDeck,
       bootstrap: AppBootstrapState,
-      generation: number,
+      sessionListRequest: number,
+      navigationRequest: number,
     ): Promise<void> {
       const workspaceList = workspaceListFromBootstrap(bootstrap);
       const workspace =
         workspaceList.activeWorkspace ??
         workspaceFromLegacyProject(bootstrap.project);
+      const refreshState = () => ({
+        disposed,
+        sessionListRequest,
+        currentSessionListRequest: sessionListGeneration.current,
+        bootstrapWorkspaceId: workspace.id,
+        currentWorkspaceId: currentWorkspaceRef.current.id,
+      });
+      const canApplyRefresh = (): boolean =>
+        canApplyBootstrapSessionRefresh({
+          ...refreshState(),
+          navigationRequest,
+          currentNavigation: navigationGeneration.current,
+        });
+      // Navigation may move to a newly opened session while discovery runs.
+      // That blocks session-row adoption, but not the status of this still
+      // current workspace scan.
+      const canReportRefresh = (): boolean =>
+        canReportBootstrapSessionRefresh(refreshState());
       try {
         const listedSessions = await listSessionsForWorkspaces(
           api,
@@ -2310,22 +2347,18 @@ export function App(): ReactElement {
             : [workspace],
         );
         // Do not let a late startup scan replace a workspace the user has
-        // since selected, or overwrite a newer explicit refresh.
-        if (
-          disposed ||
-          generation !== sessionListGeneration.current ||
-          currentWorkspaceRef.current.id !== workspace.id
-        ) {
+        // since selected, overwrite a newer explicit refresh, or overwrite a
+        // session route opened after this scan was scheduled.
+        if (!canApplyRefresh()) {
+          if (canReportRefresh()) {
+            setUiMessage(
+              `Real Pi mode active. Found ${listedSessions.length} saved session(s) across ${workspaceList.workspaces.length} workspace(s).`,
+            );
+          }
           return;
         }
         await adoptIncomingRuntimeIdentities(listedSessions);
-        if (
-          disposed ||
-          generation !== sessionListGeneration.current ||
-          currentWorkspaceRef.current.id !== workspace.id
-        ) {
-          return;
-        }
+        if (!canApplyRefresh()) return;
         setSessions((items) =>
           replaceWorkspaceTreeSavedRows(
             items,
@@ -2337,15 +2370,13 @@ export function App(): ReactElement {
         for (const session of listedSessions) {
           if (session.runtimeBacked) void hydrateAttachedSession(session);
         }
-        setUiMessage(
-          `Real Pi mode active. Found ${listedSessions.length} saved session(s) across ${workspaceList.workspaces.length} workspace(s).`,
-        );
+        if (canReportRefresh()) {
+          setUiMessage(
+            `Real Pi mode active. Found ${listedSessions.length} saved session(s) across ${workspaceList.workspaces.length} workspace(s).`,
+          );
+        }
       } catch (error) {
-        if (
-          !disposed &&
-          generation === sessionListGeneration.current &&
-          currentWorkspaceRef.current.id === workspace.id
-        ) {
+        if (canReportRefresh()) {
           setUiMessage(
             `Saved-session refresh failed: ${error instanceof Error ? error.message : String(error)}`,
           );
@@ -2557,13 +2588,19 @@ export function App(): ReactElement {
                 resetProjectModelConfiguration(bootstrapWorkspace.id);
               }
             });
-          const generation = ++sessionListGeneration.current;
+          const sessionListRequest = ++sessionListGeneration.current;
+          const navigationRequest = navigationGeneration.current;
           // Two animation frames guarantee the ready shell has an opportunity
           // to commit and paint before main begins its potentially expensive
           // repository scan.
           bootstrapRefreshFrame = window.requestAnimationFrame(() => {
             bootstrapRefreshSecondFrame = window.requestAnimationFrame(() => {
-              void refreshBootstrapSessionList(api, bootstrap, generation);
+              void refreshBootstrapSessionList(
+                api,
+                bootstrap,
+                sessionListRequest,
+                navigationRequest,
+              );
             });
           });
         }
@@ -3179,21 +3216,33 @@ export function App(): ReactElement {
       ? runtimeCapabilitiesFor(realCapabilitiesByRuntime, selectedSession.id)
       : undefined;
   const runtimeModels = selectedRealCapabilities?.models ?? [];
+  const selectedModelConfiguration =
+    draftDefaultsForWorkspace(
+      projectModelConfigurationRef.current,
+      selectedSession.workspaceId,
+    ) ?? emptyDraftModelConfiguration();
   const realModels =
-    runtimeModels.length > 0 ? runtimeModels : projectModelConfiguration.models;
-  const activeRealModel = findActiveRealModel(selectedSession, realModels);
+    runtimeModels.length > 0
+      ? runtimeModels
+      : selectedModelConfiguration.models;
+  const activeRealModel = findComposerActiveRealModel(
+    selectedSession,
+    realModels,
+    projectModelConfigurationRef.current,
+    realCapabilitiesByRuntime,
+  );
   const runtimeThinkingLevels = selectedRealCapabilities?.thinkingLevels ?? [];
   const availableRealThinkingLevels =
     runtimeThinkingLevels.length > 0
       ? runtimeThinkingLevels
       : thinkingLevelsForModel(
           activeRealModel,
-          projectModelConfiguration.thinkingLevels,
+          selectedModelConfiguration.thinkingLevels,
         );
   const workflowAvailableThinkingLevels =
     selectedSession.backendMode === "real" &&
     (runtimeThinkingLevels.length > 0 ||
-      projectModelConfiguration.thinkingLevels.length > 0)
+      selectedModelConfiguration.thinkingLevels.length > 0)
       ? availableRealThinkingLevels
       : [];
   const workflowThinkingChoices = workflowThinkingChoicesFor(
@@ -4528,6 +4577,8 @@ export function App(): ReactElement {
         session,
         realModels,
         selectedModel,
+        projectModelConfigurationRef.current,
+        realCapabilitiesByRuntime,
       ),
     });
     if (validationError !== undefined) {
@@ -4566,6 +4617,8 @@ export function App(): ReactElement {
         selectedSession,
         realModels,
         selectedModel,
+        projectModelConfigurationRef.current,
+        realCapabilitiesByRuntime,
       ),
     });
     if (validationError !== undefined) {
@@ -4620,6 +4673,8 @@ export function App(): ReactElement {
         draftSession,
         realModels,
         selectedModel,
+        projectModelConfigurationRef.current,
+        realCapabilitiesByRuntime,
       ),
     });
     if (validationError !== undefined) {
@@ -4780,12 +4835,9 @@ export function App(): ReactElement {
       );
       composerDraftsRef.current = materializedComposerDrafts;
       setComposerDrafts(materializedComposerDrafts);
-      setOutputRevisionTargets((current) => {
-        const draftTarget = current[draftSession.id];
-        if (draftTarget === undefined) return current;
-        const { [draftSession.id]: _draftTarget, ...remaining } = current;
-        return { ...remaining, [initializedSession.id]: draftTarget };
-      });
+      setOutputRevisionTargets((current) =>
+        moveOutputRevisionTarget(current, draftSession, initializedSession),
+      );
       if (initializedSession.backendMode === "real") {
         rememberPiDefaults(initializedSession);
         loadRealCapabilities(initializedSession.id);
@@ -5215,6 +5267,8 @@ export function App(): ReactElement {
         selectedSession,
         realModels,
         selectedModel,
+        projectModelConfigurationRef.current,
+        realCapabilitiesByRuntime,
       ),
     });
     if (validationError !== undefined) {
@@ -5262,7 +5316,13 @@ export function App(): ReactElement {
     }
     if (
       hasImageAttachment &&
-      !selectedSessionSupportsImages(selectedSession, realModels, selectedModel)
+      !selectedSessionSupportsImages(
+        selectedSession,
+        realModels,
+        selectedModel,
+        projectModelConfigurationRef.current,
+        realCapabilitiesByRuntime,
+      )
     ) {
       setComposerError("Selected model does not support image input.");
       return;
@@ -5326,10 +5386,18 @@ export function App(): ReactElement {
         })),
         ...(attachmentOwnerId !== undefined ? { attachmentOwnerId } : {}),
       };
-      if (kind === "steer") {
-        await window.piDeck.chat.steer(request);
-      } else {
-        await window.piDeck.chat.followUp(request);
+      const delivery =
+        kind === "steer"
+          ? await window.piDeck.chat.steer(request)
+          : await window.piDeck.chat.followUp(request);
+      if (delivery?.deliveryStatus === "unknown") {
+        // Preload returns this bridge-safe result rather than relying on an
+        // Error property that Electron contextBridge would discard.
+        const error = new Error(delivery.message) as Error & {
+          deliveryStatus: "unknown";
+        };
+        error.deliveryStatus = "unknown";
+        throw error;
       }
       setSessions((current) =>
         updateSessionByRuntimeId(current, selectedSession.id, (session) => ({
@@ -5355,13 +5423,20 @@ export function App(): ReactElement {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setComposerError(message);
-      const restored = restoreRejectedComposerDraft(
-        selectedSession.id,
-        text,
-        queuedAttachments,
-        submissionRevision,
+      const deliveryUnconfirmed = isPromptDeliveryUnconfirmedError(error);
+      setComposerError(
+        deliveryUnconfirmed
+          ? "Pi may have received this instruction. Check session history before recovering or retrying; retrying may duplicate work."
+          : message,
       );
+      const restored = deliveryUnconfirmed
+        ? false
+        : restoreRejectedComposerDraft(
+            selectedSession.id,
+            text,
+            queuedAttachments,
+            submissionRevision,
+          );
       unblockAttachmentOwner(selectedSession.id);
       if (!restored) {
         const ownerId = attachmentOwnersBySession.current.get(
@@ -5379,11 +5454,16 @@ export function App(): ReactElement {
         }
       }
       reportComposerDraftPersistenceResult(
-        composerDraftPersistenceRef.current!.finishSubmission(
-          selectedSession,
-          "rejected",
-          restored,
-        ),
+        deliveryUnconfirmed
+          ? composerDraftPersistenceRef.current!.reconcilePendingSubmission(
+              selectedSession,
+              "unknown",
+            )
+          : composerDraftPersistenceRef.current!.finishSubmission(
+              selectedSession,
+              "rejected",
+              restored,
+            ),
       );
       publishPendingComposerRecovery(selectedSession);
       setSessions((current) =>
@@ -5393,13 +5473,17 @@ export function App(): ReactElement {
               ...session,
               timeline: session.timeline.map((item) =>
                 item.kind === "intervention" && item.id === interventionId
-                  ? markInterventionFailed(item, message)
+                  ? deliveryUnconfirmed
+                    ? markInterventionDeliveryUnconfirmed(item, message)
+                    : markInterventionFailed(item, message)
                   : item,
               ),
             },
             {
               tone: "error",
-              content: `${kind === "steer" ? "Steer" : "Follow-up"} failed: ${message}`,
+              content: deliveryUnconfirmed
+                ? `${kind === "steer" ? "Steering" : "Follow-up"} delivery unconfirmed: Pi may have received this instruction. Check session history before recovering or retrying; retrying may duplicate work. Details: ${message}`
+                : `${kind === "steer" ? "Steer" : "Follow-up"} failed: ${message}`,
             },
           ),
         ),
@@ -6504,6 +6588,7 @@ export function App(): ReactElement {
       const result = await window.piDeck.chat.listModels({ runtimeId });
       setRealCapabilitiesByRuntime((current) =>
         updateRuntimeCapabilities(current, runtimeId, {
+          activeModel: result.activeModel,
           models: result.models,
           thinkingLevels: result.thinkingLevels,
         }),
@@ -6511,6 +6596,7 @@ export function App(): ReactElement {
     } catch {
       setRealCapabilitiesByRuntime((current) =>
         updateRuntimeCapabilities(current, runtimeId, {
+          activeModel: undefined,
           models: [],
           thinkingLevels: [],
         }),
@@ -6830,7 +6916,7 @@ export function App(): ReactElement {
       );
       const nextThinkingLevels = thinkingLevelsForModel(
         nextModel,
-        projectModelConfiguration.thinkingLevels,
+        selectedModelConfiguration.thinkingLevels,
       );
       setSessions((items) =>
         items.map((session) =>
@@ -7091,12 +7177,22 @@ export function App(): ReactElement {
             workspaces,
           );
     const workspace = requestedWorkspace ?? currentWorkspaceRef.current;
-    let creationWorkspace = workspace;
+    let creation: { activation: WorkspaceRef; draft: SessionViewModel };
     try {
-      creationWorkspace = await activateWorkspaceForSessionCreation(
-        workspace,
-        generation,
-      );
+      creation = await createDraftAfterWorkspaceActivation({
+        workspaceId: workspace.id,
+        activation: activateWorkspaceForSessionCreation(workspace, generation),
+        readDefaults: () => projectModelConfigurationRef.current,
+        createDraft: (creationWorkspace, latestConfiguration) => {
+          const activeBackendMode = backendModeRef.current;
+          return draftSessionForWorkspace(
+            creationWorkspace,
+            createId("draft-session"),
+            activeBackendMode,
+            activeBackendMode === "real" ? latestConfiguration : undefined,
+          );
+        },
+      });
     } catch (error) {
       if (isNavigationCurrent(generation)) {
         setUiMessage(
@@ -7107,31 +7203,18 @@ export function App(): ReactElement {
     }
     if (!isNavigationCurrent(generation)) return;
 
-    // Workspace activation crosses an async barrier. Read the scoped ref now,
-    // not the render-time configuration captured before the await: bootstrap
-    // discovery may have completed while creation was in flight (#156).
-    const latestDraftConfiguration = isRealBackendMode
-      ? draftDefaultsForWorkspace(
-          projectModelConfigurationRef.current,
-          creationWorkspace.id,
-        )
-      : undefined;
-    const next = draftSessionForWorkspace(
-      creationWorkspace,
-      createId("draft-session"),
-      isRealBackendMode ? "real" : "fake",
-      latestDraftConfiguration,
-    );
+    // The helper owns the await boundary: it reads the workspace-keyed ref
+    // only after activation, so bootstrap discovery cannot leave this first
+    // replacement draft with inventory but without Pi's effective defaults.
+    const creationWorkspace = creation.activation;
+    const next = creation.draft;
     setComposerError(null);
     setSessions((items) =>
-      mergeSessions(
-        [next],
-        items.filter(
-          (item) =>
-            item.draftSession !== true ||
-            hasComposerDraft(composerDrafts, item.id) ||
-            item.workspaceId !== creationWorkspace.id,
-        ),
+      replaceWorkspaceDraft(
+        items,
+        next,
+        creationWorkspace.id,
+        composerDraftsRef.current,
       ),
     );
     showSessionDetail(next.id, origin, generation);
@@ -7155,12 +7238,22 @@ export function App(): ReactElement {
       primaryView,
       currentWorkspaceRef.current.id,
     );
-    let creationWorkspace = workspace;
+    let creation: { activation: WorkspaceRef; draft: SessionViewModel };
     try {
-      creationWorkspace = await activateWorkspaceForSessionCreation(
-        workspace,
-        generation,
-      );
+      creation = await createDraftAfterWorkspaceActivation({
+        workspaceId: workspace.id,
+        activation: activateWorkspaceForSessionCreation(workspace, generation),
+        readDefaults: () => projectModelConfigurationRef.current,
+        createDraft: (creationWorkspace, latestConfiguration) => {
+          const activeBackendMode = backendModeRef.current;
+          return draftSessionForWorkspace(
+            creationWorkspace,
+            createId("draft-session"),
+            activeBackendMode,
+            activeBackendMode === "real" ? latestConfiguration : undefined,
+          );
+        },
+      });
     } catch (error) {
       if (isNavigationCurrent(generation)) {
         setUiMessage(
@@ -7171,18 +7264,8 @@ export function App(): ReactElement {
     }
     if (!isNavigationCurrent(generation)) return;
 
-    const latestDraftConfiguration = isRealBackendMode
-      ? draftDefaultsForWorkspace(
-          projectModelConfigurationRef.current,
-          creationWorkspace.id,
-        )
-      : undefined;
-    const next = draftSessionForWorkspace(
-      creationWorkspace,
-      createId("draft-session"),
-      isRealBackendMode ? "real" : "fake",
-      latestDraftConfiguration,
-    );
+    const creationWorkspace = creation.activation;
+    const next = creation.draft;
     next.title = `Revise ${detail.title}`.slice(0, 240);
     const feedback = detail.reviews
       .filter(
@@ -7203,14 +7286,13 @@ export function App(): ReactElement {
 
     setComposerError(null);
     setSessions((items) =>
-      mergeSessions(
-        [next],
-        items.filter(
-          (item) =>
-            item.draftSession !== true ||
-            hasComposerDraft(composerDrafts, item.id) ||
-            item.workspaceId !== creationWorkspace.id,
-        ),
+      replaceWorkspaceDraft(
+        items,
+        next,
+        creationWorkspace.id,
+        // Workspace activation awaits before this callback runs. Read the ref
+        // so text entered during that await retains its existing draft.
+        composerDraftsRef.current,
       ),
     );
     setComposerDrafts((items) =>
@@ -7221,9 +7303,9 @@ export function App(): ReactElement {
     );
     setOutputRevisionTargets((current) => ({
       ...current,
-      [next.id]: {
+      [outputRevisionTargetKey(next)]: {
         outputId: detail.outputId,
-        expectedRevisionId: detail.revisionId,
+        expectedRevisionId: detail.currentRevisionId,
         title: detail.title,
         displayNumber: detail.selectedDisplayNumber,
       },
@@ -7350,8 +7432,10 @@ export function App(): ReactElement {
     }
   }
 
-  const selectedOutputRevisionTarget =
-    outputRevisionTargets[selectedSession.id];
+  const selectedOutputRevisionTarget = outputRevisionTargetForSession(
+    outputRevisionTargets,
+    selectedSession,
+  );
   const composer = (
     <>
       {selectedOutputRevisionTarget === undefined ? null : (
@@ -7382,6 +7466,7 @@ export function App(): ReactElement {
         selectedModel={selectedModel}
         backendLabel={backendLabel(selectedSession)}
         realModels={realModels}
+        activeRealModel={activeRealModel}
         realThinkingLevels={availableRealThinkingLevels}
         selectedSession={selectedSession}
         allowAttachments={true}
@@ -8659,6 +8744,24 @@ function migrateComposerDraftIdentities(
   }, drafts);
 }
 
+/** Replace an empty workspace draft without evicting a draft the user typed in. */
+function replaceWorkspaceDraft(
+  sessions: SessionViewModel[],
+  replacement: SessionViewModel,
+  workspaceId: string,
+  composerDrafts: ComposerDraftsBySession,
+): SessionViewModel[] {
+  return mergeSessions(
+    [replacement],
+    sessions.filter(
+      (session) =>
+        session.draftSession !== true ||
+        hasComposerDraft(composerDrafts, session.id) ||
+        session.workspaceId !== workspaceId,
+    ),
+  );
+}
+
 function mergeSessions(
   primary: SessionViewModel[],
   secondary: SessionViewModel[],
@@ -9780,32 +9883,81 @@ function selectedSessionSupportsImages(
   session: SessionViewModel,
   realModels: ChatModelSummary[],
   selectedModel: ModelOption | undefined,
+  configurations: WorkspaceDraftDefaults,
+  capabilities: RuntimeCapabilitiesById,
 ): boolean {
   if (session.backendMode !== "real") {
     return Boolean(selectedModel?.supportsImages);
   }
-  return realModelSupportsImages(findActiveRealModel(session, realModels));
+  return realModelSupportsImages(
+    findComposerActiveRealModel(
+      session,
+      realModels,
+      configurations,
+      capabilities,
+    ),
+  );
+}
+
+function modelMatchesSessionIdentity(
+  session: SessionViewModel,
+  model: ChatModelSummary,
+): boolean {
+  const normalizedLabel = session.modelLabel?.replace(/\s+\/\s+/, "/");
+  if (!normalizedLabel) return false;
+  const providerModel = `${model.provider ?? ""}/${model.id}`;
+  return providerModel === normalizedLabel || model.id === normalizedLabel;
 }
 
 function findActiveRealModel(
   session: SessionViewModel,
   realModels: ChatModelSummary[],
 ): ChatModelSummary | undefined {
-  const normalizedLabel = session.modelLabel?.replace(/\s+\/\s+/, "/");
-  if (!normalizedLabel) {
-    return undefined;
+  return realModels.find((model) =>
+    modelMatchesSessionIdentity(session, model),
+  );
+}
+
+/**
+ * An authoritative active model can identify the selected model when discovery
+ * returned no matching inventory entry. Keep it out of the catalog; prefer
+ * matching runtime state, then the default owned by this session's workspace.
+ */
+function findComposerActiveRealModel(
+  session: SessionViewModel,
+  realModels: ChatModelSummary[],
+  configurations: WorkspaceDraftDefaults,
+  capabilities: RuntimeCapabilitiesById = {},
+): ChatModelSummary | undefined {
+  const runtime = runtimeCapabilitiesFor(capabilities, session.id);
+  const runtimeInventoryModel = findActiveRealModel(
+    session,
+    runtime?.models ?? [],
+  );
+  if (runtimeInventoryModel !== undefined) return runtimeInventoryModel;
+  const runtimeModel = runtime?.activeModel;
+  if (
+    runtimeModel !== undefined &&
+    modelMatchesSessionIdentity(session, runtimeModel)
+  ) {
+    return runtimeModel;
   }
-  return realModels.find((model) => {
-    const providerModel = `${model.provider ?? ""}/${model.id}`;
-    return providerModel === normalizedLabel || model.id === normalizedLabel;
-  });
+  // realModels can be a workspace fallback when runtime inventory is empty.
+  // Never let that less-specific catalog shadow matching runtime state.
+  const discovered = findActiveRealModel(session, realModels);
+  if (discovered !== undefined) return discovered;
+  const configured = draftDefaultsForWorkspace(
+    configurations,
+    session.workspaceId,
+  )?.activeModel;
+  return configured !== undefined &&
+    modelMatchesSessionIdentity(session, configured)
+    ? configured
+    : undefined;
 }
 
 function realModelSupportsImages(model: ChatModelSummary | undefined): boolean {
-  if (model === undefined) {
-    return true;
-  }
-  return model.input?.some((value) => /image/i.test(value)) ?? false;
+  return model?.input?.some((value) => /image/i.test(value)) ?? false;
 }
 
 function backendLabel(session: SessionViewModel): string {
@@ -14015,6 +14167,7 @@ function Composer(props: {
   selectedModel: ModelOption | undefined;
   backendLabel: string;
   realModels: ChatModelSummary[];
+  activeRealModel: ChatModelSummary | undefined;
   realThinkingLevels: string[];
   selectedSession: SessionViewModel;
   allowAttachments: boolean;
@@ -14045,20 +14198,19 @@ function Composer(props: {
   onRemoveAttachment(id: string): void;
   onSelectCommand(command: SlashCommand): void;
 }): ReactElement {
-  const activeRealModel = findActiveRealModel(
-    props.selectedSession,
-    props.realModels,
-  );
   const selectedModelSupportsImages =
     props.selectedSession.backendMode === "real"
-      ? realModelSupportsImages(activeRealModel)
+      ? realModelSupportsImages(props.activeRealModel)
       : Boolean(props.selectedModel?.supportsImages);
   const hasImageWarning =
     props.attachments.some((attachment) => attachment.kind === "image") &&
     !selectedModelSupportsImages;
   const selectedRealModel =
-    activeRealModel ??
-    (props.realModels.length === 1 ? props.realModels[0] : undefined);
+    props.activeRealModel ??
+    (props.selectedSession.modelLabel === undefined &&
+    props.realModels.length === 1
+      ? props.realModels[0]
+      : undefined);
   const [dragActive, setDragActive] = useState(false);
   const [activeCommandIndex, setActiveCommandIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -15229,6 +15381,7 @@ export const __rendererTestHooks = {
   incomingRuntimeIdentityMigrations,
   migrateComposerDraftIdentities,
   mergeSessions,
+  replaceWorkspaceDraft,
   initialWorkspaceDialogName,
   updateWorkspaceSessionLabels,
   archiveWorkspaceBlockReason,
@@ -15257,6 +15410,8 @@ export const __rendererTestHooks = {
   workspaceForSessionOwner,
   thinkingLevelsForModel,
   clampThinkingLevel,
+  findComposerActiveRealModel,
+  realModelSupportsImages,
   applyPiDefaultsToDraftSessions,
   modelDiscoveryRequestForWorkspace,
   draftSessionForWorkspace,
