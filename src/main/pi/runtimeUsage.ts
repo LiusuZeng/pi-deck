@@ -137,7 +137,12 @@ export function runtimeUsageFromSessionStats(
     contextUsedTokens !== undefined && contextUsedTokens > 0;
   const hasCostEvidence = totalCostUsd !== undefined && totalCostUsd > 0;
   if (!hasTokenEvidence && !hasContextEvidence && !hasCostEvidence) {
-    if (contextWindowTokens === undefined && !contextUsedTokensUnavailable) {
+    if (
+      contextWindowTokens === undefined &&
+      !contextUsedTokensUnavailable &&
+      cacheReadTokens === undefined &&
+      cacheWriteTokens === undefined
+    ) {
       return undefined;
     }
     return {
@@ -148,6 +153,15 @@ export function runtimeUsageFromSessionStats(
       totalTokens: 0,
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
       reportedFields: [
+        // Explicit cache counters can authoritatively be zero even before a
+        // positive token/cost aggregate exists. Do not promote Pi's other
+        // eager zero placeholders into reported fields along with them.
+        ...(cacheReadTokens !== undefined
+          ? (["cacheReadTokens"] as const)
+          : []),
+        ...(cacheWriteTokens !== undefined
+          ? (["cacheWriteTokens"] as const)
+          : []),
         ...(contextUsedTokensUnavailable
           ? (["contextUsedTokens"] as const)
           : []),

@@ -124,6 +124,34 @@ test("keeps partial aggregates sparse for renderer honesty", () => {
   );
 });
 
+test("preserves explicit cache-only zeroes without claiming eager token or cost zeroes", () => {
+  for (const stats of [
+    { tokens: { cacheReadTokens: 0, cacheWriteTokens: 0 } },
+    {
+      tokens: { input: 0, output: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      cost: 0,
+    },
+  ]) {
+    assert.deepEqual(runtimeUsageFromSessionStats(stats), {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      reportedFields: ["cacheReadTokens", "cacheWriteTokens"],
+    });
+  }
+  assert.deepEqual(
+    runtimeUsageFromSessionStats({ tokens: { cacheReadTokens: 0 } })
+      ?.reportedFields,
+    ["cacheReadTokens"],
+  );
+  assert.equal(
+    runtimeUsageFromSessionStats({ tokens: { cacheRead: 0, cacheWrite: 0 } }),
+    undefined,
+  );
+});
+
 test("keeps generic zero cache placeholders sparse but preserves explicit cache zeroes", () => {
   assert.deepEqual(
     runtimeUsageFromSessionStats({
