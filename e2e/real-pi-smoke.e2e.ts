@@ -762,17 +762,44 @@ test("real Pi bridge transport: default workspace prompt, resume, and explicit d
       await expect(savedSession).toHaveCount(1);
       await expect(savedSession).toBeVisible();
       await savedSession.click();
+      const resumedTimeline = secondLaunch.page.getByLabel(
+        "Chat / Agent Timeline",
+      );
+      // Clicking starts an asynchronous attachment. Wait for restored history
+      // before querying its runtime; the default runtime need not exist yet.
+      await expect(
+        resumedTimeline
+          .locator(".assistant-message")
+          .filter({ hasText: token })
+          .first(),
+      ).toBeVisible();
+      const activeActions = secondLaunch.page
+        .getByLabel("Sessions", { exact: true })
+        .locator(".session-item-wrap")
+        .filter({ has: secondLaunch.page.locator(".session-item.active") })
+        .locator('[data-testid^="session-actions-"]');
+      await expect(activeActions).toHaveCount(1);
+      const activeAnchor =
+        (await activeActions.getAttribute("data-testid")) ?? "";
+      expect(activeAnchor).toMatch(/^session-actions-.+/);
+      // Attached runtime IDs are fresh UUIDs, not durable Pi session IDs.
+      const runtimeId = activeAnchor.slice("session-actions-".length);
       await expect
         .poll(async () => {
-          const resumed = await secondLaunch.page.evaluate(async () => {
-            const snapshot = await window.piDeck.chat.getSnapshot();
-            return {
-              backendMode: snapshot.backendMode,
-              workspaceId: snapshot.workspaceId,
-              sessionFile: snapshot.state.sessionFile,
-              sessionId: snapshot.state.sessionId,
-            };
-          });
+          const resumed = await secondLaunch.page.evaluate(
+            async (runtimeId) => {
+              const snapshot = await window.piDeck.chat.getSnapshot({
+                runtimeId,
+              });
+              return {
+                backendMode: snapshot.backendMode,
+                workspaceId: snapshot.workspaceId,
+                sessionFile: snapshot.state.sessionFile,
+                sessionId: snapshot.state.sessionId,
+              };
+            },
+            runtimeId,
+          );
           return {
             ...resumed,
             sessionFile:
@@ -782,15 +809,6 @@ test("real Pi bridge transport: default workspace prompt, resume, and explicit d
           };
         })
         .toEqual({ backendMode: "real", ...originalSession });
-      const resumedTimeline = secondLaunch.page.getByLabel(
-        "Chat / Agent Timeline",
-      );
-      await expect(
-        resumedTimeline
-          .locator(".assistant-message")
-          .filter({ hasText: token })
-          .first(),
-      ).toBeVisible();
     } finally {
       await secondLaunch.app.close();
     }
