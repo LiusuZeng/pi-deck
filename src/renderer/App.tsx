@@ -1451,6 +1451,17 @@ export function App(): ReactElement {
   const projectModelConfigurationRef = useRef<WorkspaceDraftDefaults>(
     new Map([[currentWorkspace.id, projectModelConfiguration]]),
   );
+  // Rehomed drafts can need inventory from a workspace that is not the active
+  // view. Share that probe with first-send so image validation waits for real
+  // target evidence instead of treating an empty target cache as unsupported.
+  const projectModelDiscoveryByWorkspaceRef = useRef<
+    Map<string, WorkspaceModelDiscovery>
+  >(new Map());
+  // A first-send attempt owns the draft synchronously through discovery,
+  // materialization, and rollback. Its token rejects stale continuations.
+  const draftStartAttemptsRef = useRef(new Map<string, string>());
+  const projectModelConfigurationRequestRef = useRef(new Map<string, number>());
+  const nextProjectModelConfigurationRequestRef = useRef(0);
   const [sidebarVisible, setSidebarVisible] = useState(() =>
     loadSidebarVisiblePreference(),
   );
@@ -1582,22 +1593,119 @@ export function App(): ReactElement {
   currentProjectRef.current = currentProject;
   currentWorkspaceRef.current = currentWorkspace;
 
+  function beginProjectModelConfigurationRequest(workspaceId: string): number {
+    const request = ++nextProjectModelConfigurationRequestRef.current;
+    projectModelConfigurationRequestRef.current.set(workspaceId, request);
+    return request;
+  }
+
   function commitProjectModelConfiguration(
     workspaceId: string,
     configuration: ChatListModelsResult,
-  ): void {
+    request?: number,
+  ): boolean {
+    if (
+      rendererDisposedRef.current ||
+      (request !== undefined &&
+        !isCurrentWorkspaceModelConfigurationRequest(
+          projectModelConfigurationRequestRef.current,
+          workspaceId,
+          request,
+        ))
+    ) {
+      return false;
+    }
+    if (request === undefined) {
+      beginProjectModelConfigurationRequest(workspaceId);
+    }
     const next = new Map(projectModelConfigurationRef.current);
     next.set(workspaceId, configuration);
     projectModelConfigurationRef.current = next;
     if (currentWorkspaceRef.current.id === workspaceId) {
       setProjectModelConfiguration(configuration);
     }
+    return true;
   }
 
   function resetProjectModelConfiguration(workspaceId: string): void {
     commitProjectModelConfiguration(
       workspaceId,
       emptyDraftModelConfiguration(),
+    );
+  }
+
+  function startProjectModelDiscovery(
+    workspaceId: string,
+    modelRequest: Parameters<typeof window.piDeck.chat.listModels>[0],
+  ): WorkspaceModelDiscovery {
+    const request = beginProjectModelConfigurationRequest(workspaceId);
+    const completion = window.piDeck.chat
+      .listModels(modelRequest)
+      .then((result) => {
+        // The cache belongs to this workspace, not the initiating view. A later
+        // navigation must neither cancel a draft's readiness nor replace newer
+        // target inventory. Explicit model/thinking choices remain fill-only.
+        if (commitProjectModelConfiguration(workspaceId, result, request)) {
+          setSessions((items) =>
+            applyPiDefaultsToDraftSessions(items, workspaceId, result),
+          );
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        // Do not erase a superseding probe. Completed failures are not cached
+        // as pending forever: a later user attempt may request fresh evidence.
+        if (
+          projectModelDiscoveryByWorkspaceRef.current.get(workspaceId) ===
+          discovery
+        ) {
+          projectModelDiscoveryByWorkspaceRef.current.delete(workspaceId);
+        }
+      });
+    const discovery: WorkspaceModelDiscovery = { request, completion };
+    projectModelDiscoveryByWorkspaceRef.current.set(workspaceId, discovery);
+    return discovery;
+  }
+
+  function currentProjectModelDiscovery(
+    workspaceId: string,
+  ): WorkspaceModelDiscovery | undefined {
+    const discovery =
+      projectModelDiscoveryByWorkspaceRef.current.get(workspaceId);
+    return discovery !== undefined &&
+      isCurrentWorkspaceModelConfigurationRequest(
+        projectModelConfigurationRequestRef.current,
+        workspaceId,
+        discovery.request,
+      )
+      ? discovery
+      : undefined;
+  }
+
+  function ensureDraftModelConfiguration(
+    draftSession: SessionViewModel,
+    workspace: WorkspaceRef,
+  ): Promise<ChatListModelsResult | undefined> {
+    const configurations = projectModelConfigurationRef.current;
+    const existing = draftDefaultsForWorkspace(configurations, workspace.id);
+    if (!draftModelConfigurationNeedsDiscovery(draftSession, configurations)) {
+      return Promise.resolve(existing);
+    }
+    const discovery =
+      currentProjectModelDiscovery(workspace.id) ??
+      startProjectModelDiscovery(
+        workspace.id,
+        modelDiscoveryRequestForWorkspace(workspace),
+      );
+    return waitForLatestWorkspaceModelDiscovery(
+      discovery,
+      () => currentProjectModelDiscovery(workspace.id),
+      () =>
+        draftDefaultsForWorkspace(
+          projectModelConfigurationRef.current,
+          workspace.id,
+        ),
+      () => !rendererDisposedRef.current,
     );
   }
 
@@ -2570,24 +2678,10 @@ export function App(): ReactElement {
         setAppearanceTheme(bootstrap.settings.theme);
 
         if (bootstrap.backendMode === "real") {
-          void api.chat
-            .listModels(modelDiscoveryRequestForWorkspace(bootstrapWorkspace))
-            .then((result) => {
-              if (disposed) return;
-              commitProjectModelConfiguration(bootstrapWorkspace.id, result);
-              setSessions((items) =>
-                applyPiDefaultsToDraftSessions(
-                  items,
-                  bootstrapWorkspace.id,
-                  result,
-                ),
-              );
-            })
-            .catch(() => {
-              if (!disposed) {
-                resetProjectModelConfiguration(bootstrapWorkspace.id);
-              }
-            });
+          startProjectModelDiscovery(
+            bootstrapWorkspace.id,
+            modelDiscoveryRequestForWorkspace(bootstrapWorkspace),
+          );
           const sessionListRequest = ++sessionListGeneration.current;
           const navigationRequest = navigationGeneration.current;
           // Two animation frames guarantee the ready shell has an opportunity
@@ -3864,6 +3958,7 @@ export function App(): ReactElement {
     sessionId: string,
     workspaceId: string,
   ): void {
+    if (draftStartAttemptsRef.current.has(sessionId)) return;
     const workspace = newSessionWorkspaceChoices.find(
       (candidate) => candidate.id === workspaceId,
     );
@@ -3871,6 +3966,9 @@ export function App(): ReactElement {
       setComposerError("That workspace is not available for new sessions.");
       return;
     }
+    const draftSession = sessionsRef.current.find(
+      (session) => session.id === sessionId,
+    );
     setComposerError(null);
     setSessions((items) =>
       items.map((session) =>
@@ -3881,6 +3979,19 @@ export function App(): ReactElement {
           : session,
       ),
     );
+    if (
+      draftSession?.draftSession === true &&
+      !draftSession.runtimeBacked &&
+      draftSession.backendMode === "real"
+    ) {
+      // The target is not necessarily the visible workspace, so its inventory
+      // is not loaded by view activation. Start its probe at rehome and share
+      // it with Send below.
+      void ensureDraftModelConfiguration(
+        rehomeDraftSession(draftSession, workspace),
+        workspace,
+      );
+    }
     setUiMessage(`New session workspace set to ${workspace.name}.`);
   }
 
@@ -4611,6 +4722,18 @@ export function App(): ReactElement {
     promptHistoryStateRef.current = initialPromptHistoryState();
     const prompt = draft.trimEnd();
     const promptAttachments = attachments;
+    // A rehomed draft has no runtime inventory. Let its first-send path await
+    // the target workspace probe before applying the same fail-closed guard.
+    if (selectedSession.draftSession === true) {
+      void startDraftSessionAndSend(
+        selectedSession,
+        prompt,
+        promptAttachments,
+        promptDestination,
+        promptWorkerOverrides,
+      );
+      return;
+    }
     const validationError = validateComposerInput({
       attachments: promptAttachments,
       supportsImages: selectedSessionSupportsImages(
@@ -4630,16 +4753,6 @@ export function App(): ReactElement {
       selectedSession.sessionFile !== undefined
     ) {
       void resumeSessionAndSend(selectedSession, prompt, promptAttachments);
-      return;
-    }
-    if (selectedSession.draftSession === true) {
-      void startDraftSessionAndSend(
-        selectedSession,
-        prompt,
-        promptAttachments,
-        promptDestination,
-        promptWorkerOverrides,
-      );
       return;
     }
     if (!selectedSession.runtimeBacked) {
@@ -4667,21 +4780,32 @@ export function App(): ReactElement {
   ): Promise<void> {
     const generation = navigationGeneration.current;
     if (submissionBlockedByPendingRecovery(draftSession)) return;
-    const validationError = validateComposerInput({
-      attachments: promptAttachments,
-      supportsImages: selectedSessionSupportsImages(
-        draftSession,
-        realModels,
-        selectedModel,
-        projectModelConfigurationRef.current,
-        realCapabilitiesByRuntime,
-      ),
-    });
-    if (validationError !== undefined) {
-      setComposerError(validationError);
-      return;
-    }
-    setComposerError(null);
+    if (draftStartAttemptsRef.current.has(draftSession.id)) return;
+
+    // Fence the original composer before discovery can yield. The starting row
+    // disables text/model/workspace controls, while this owner fence also
+    // rejects picker/import and attachment-removal races.
+    const attempt = createId("draft-start");
+    const attachmentOwnerId = attachmentOwnersBySession.current.get(
+      draftSession.id,
+    );
+    draftStartAttemptsRef.current.set(draftSession.id, attempt);
+    const isCurrentDraftStartAttempt = (): boolean => {
+      const currentDraft = sessionsRef.current.find(
+        (session) => session.id === draftSession.id,
+      );
+      return draftStartAttemptIsCurrent({
+        disposed: rendererDisposedRef.current,
+        attempt,
+        currentAttempt: draftStartAttemptsRef.current.get(draftSession.id),
+        workspaceId: draftSession.workspaceId,
+        currentDraft,
+        attachmentOwnerId,
+        currentAttachmentOwnerId: attachmentOwnersBySession.current.get(
+          draftSession.id,
+        ),
+      });
+    };
     blockAttachmentOwner(draftSession.id);
     setSessions((items) =>
       items.map((session) =>
@@ -4701,13 +4825,55 @@ export function App(): ReactElement {
     let createdRuntimeId: string | undefined;
     let backendSession: SessionViewModel | undefined;
     try {
-      // The draft owns durable workspace membership. Do not let a later
-      // workspace selection redirect first-send materialization elsewhere.
+      // A draft's worker does not exist yet. For image input, query its owner
+      // workspace before validation; an empty target cache is unknown, not
+      // evidence that the selected model rejects images.
       const draftWorkspace = workspaceForSessionOwner(
         draftSession,
         currentWorkspace,
         workspaces,
       );
+      const needsImageReadiness =
+        draftSession.backendMode === "real" &&
+        promptAttachments.some((attachment) => attachment.kind === "image");
+      const discoveredConfiguration = needsImageReadiness
+        ? await ensureDraftModelConfiguration(draftSession, draftWorkspace)
+        : undefined;
+      if (!isCurrentDraftStartAttempt()) {
+        throw new Error("New session draft changed before Pi could start.");
+      }
+      const currentDraft = sessionsRef.current.find(
+        (session) => session.id === draftSession.id,
+      )!;
+      const capabilityDraft =
+        discoveredConfiguration === undefined
+          ? currentDraft
+          : applyPiDefaultsToDraftSessions(
+              [currentDraft],
+              draftWorkspace.id,
+              discoveredConfiguration,
+            )[0]!;
+      const capabilityConfigurations =
+        discoveredConfiguration === undefined
+          ? projectModelConfigurationRef.current
+          : new Map(projectModelConfigurationRef.current).set(
+              draftWorkspace.id,
+              discoveredConfiguration,
+            );
+      const validationError = validateComposerInput({
+        attachments: promptAttachments,
+        supportsImages: selectedSessionSupportsImages(
+          capabilityDraft,
+          discoveredConfiguration?.models ?? realModels,
+          selectedModel,
+          capabilityConfigurations,
+          realCapabilitiesByRuntime,
+        ),
+      });
+      if (validationError !== undefined) throw new Error(validationError);
+      setComposerError(null);
+      // The draft owns durable workspace membership. Do not let a later
+      // workspace selection redirect first-send materialization elsewhere.
       const draftProjectId =
         draftSession.projectId ?? projectIdForWorkspace(draftWorkspace);
       const initialMultitaskMode =
@@ -4722,19 +4888,28 @@ export function App(): ReactElement {
       // registered this worker. Retain the original id so this setup attempt
       // can be rolled back instead of becoming an invisible capacity consumer.
       createdRuntimeId = snapshot.runtimeId;
-      const selectedDraftModel = parseModelLabel(draftSession.modelLabel);
+      if (!isCurrentDraftStartAttempt()) {
+        throw new Error("New session draft changed before Pi could start.");
+      }
+      const selectedDraftModel = parseModelLabel(capabilityDraft.modelLabel);
       if (selectedDraftModel !== undefined) {
         snapshot = await window.piDeck.chat.setModel({
           runtimeId: snapshot.runtimeId,
           provider: selectedDraftModel.provider,
           modelId: selectedDraftModel.modelId,
         });
+        if (!isCurrentDraftStartAttempt()) {
+          throw new Error("New session draft changed before Pi could start.");
+        }
       }
-      if (draftSession.thinkingLevel !== undefined) {
+      if (capabilityDraft.thinkingLevel !== undefined) {
         snapshot = await window.piDeck.chat.setThinking({
           runtimeId: snapshot.runtimeId,
-          level: draftSession.thinkingLevel,
+          level: capabilityDraft.thinkingLevel,
         });
+        if (!isCurrentDraftStartAttempt()) {
+          throw new Error("New session draft changed before Pi could start.");
+        }
       }
       // Draft defaults are local until a runtime exists. Persist them before
       // routing the first prompt so its worker sees the selected defaults.
@@ -4744,6 +4919,9 @@ export function App(): ReactElement {
           runtimeId: snapshot.runtimeId,
           settings: draftWorkerDefaults,
         });
+      if (!isCurrentDraftStartAttempt()) {
+        throw new Error("New session draft changed before Pi could start.");
+      }
       const transferred = await transferComposerAttachmentOwnership(
         draftSession.id,
         snapshot.runtimeId,
@@ -4868,58 +5046,70 @@ export function App(): ReactElement {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      unblockAttachmentOwner(draftSession.id);
-      if (createdRuntimeId !== undefined) {
-        try {
-          await window.piDeck.chat.closeSession({
-            runtimeId: createdRuntimeId,
-          });
-        } catch (cleanupError) {
-          // Preserve the setup failure for the retryable draft; main still
-          // clears its runtime maps in a closeSession finally path.
-          console.error(
-            `Failed to clean up new Pi runtime ${createdRuntimeId}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+      await recoverDraftStartFailure(
+        async () => {
+          if (createdRuntimeId === undefined) return;
+          try {
+            await window.piDeck.chat.closeSession({
+              runtimeId: createdRuntimeId,
+            });
+          } catch (cleanupError) {
+            // Main clears its runtime maps in a closeSession finally path.
+            console.error(
+              `Failed to clean up new Pi runtime ${createdRuntimeId}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+            );
+          }
+        },
+        isCurrentDraftStartAttempt,
+        () => {
+          // Cleanup can yield. Never restore an absent draft or touch a newer
+          // owner's attachments, controls, or failure state after that await.
+          unblockAttachmentOwner(draftSession.id);
+          if (isNavigationCurrent(generation)) setComposerError(message);
+          setComposerDrafts((items) =>
+            updateComposerDraft(items, draftSession.id, (current) => ({
+              ...current,
+              attachments: promptAttachments,
+            })),
           );
-        }
-      }
-      if (isNavigationCurrent(generation)) {
-        setComposerError(message);
-      }
-      setComposerDrafts((items) =>
-        updateComposerDraft(items, draftSession.id, (current) => ({
-          ...current,
-          attachments: promptAttachments,
-        })),
+          setSessions((items) =>
+            items.map((session) =>
+              session.id === draftSession.id
+                ? appendDiagnostic(
+                    {
+                      ...session,
+                      lifecycle: settleLifecycle(
+                        resolveSessionLifecycle(session),
+                        "failed",
+                        Date.now(),
+                      ),
+                      status: "error",
+                      baseState: "error",
+                      subtitle: "Error · unable to start Pi worker",
+                    },
+                    {
+                      tone: "error",
+                      content: `New session failed: ${message}`,
+                    },
+                  )
+                : session,
+            ),
+          );
+          if (isNavigationCurrent(generation)) {
+            setUiMessage(`Failed to start a new Pi session: ${message}`);
+          }
+        },
       );
-      setSessions((items) =>
-        items.map((session) =>
-          session.id === draftSession.id
-            ? appendDiagnostic(
-                {
-                  ...session,
-                  lifecycle: settleLifecycle(
-                    resolveSessionLifecycle(session),
-                    "failed",
-                    Date.now(),
-                  ),
-                  status: "error",
-                  baseState: "error",
-                  subtitle: "Error · unable to start Pi worker",
-                },
-                { tone: "error", content: `New session failed: ${message}` },
-              )
-            : session,
-        ),
-      );
-      if (isNavigationCurrent(generation)) {
-        setUiMessage(`Failed to start a new Pi session: ${message}`);
-      }
       return;
+    } finally {
+      if (draftStartAttemptsRef.current.get(draftSession.id) === attempt) {
+        draftStartAttemptsRef.current.delete(draftSession.id);
+      }
     }
 
     // sendPrompt has its own failure/retry path. Keep it outside the setup
     // transaction so a worker is never closed after Pi accepted a prompt.
-    if (backendSession !== undefined) {
+    if (backendSession !== undefined && !rendererDisposedRef.current) {
       await sendPrompt(
         backendSession.id,
         prompt,
@@ -5261,6 +5451,16 @@ export function App(): ReactElement {
     }
     const prompt = draft.trimEnd();
     const promptAttachments = attachments;
+    if (selectedSession.draftSession === true) {
+      void startDraftSessionAndSend(
+        selectedSession,
+        prompt,
+        promptAttachments,
+        "parent",
+        {},
+      );
+      return;
+    }
     const validationError = validateComposerInput({
       attachments: promptAttachments,
       supportsImages: selectedSessionSupportsImages(
@@ -5273,16 +5473,6 @@ export function App(): ReactElement {
     });
     if (validationError !== undefined) {
       setComposerError(validationError);
-      return;
-    }
-    if (selectedSession.draftSession === true) {
-      void startDraftSessionAndSend(
-        selectedSession,
-        prompt,
-        promptAttachments,
-        "parent",
-        {},
-      );
       return;
     }
     if (!selectedSession.runtimeBacked) {
@@ -5802,6 +5992,14 @@ export function App(): ReactElement {
       resetProjectModelConfiguration(workspace.id);
       setUiMessage(`Opening ${workspace.name}; active Pi work stays attached…`);
     }
+    if (backendModeRef.current === "real") {
+      // Register discovery before activation yields, so first-send can join a
+      // superseding target probe rather than read the reset, empty cache.
+      startProjectModelDiscovery(
+        workspace.id,
+        modelDiscoveryRequestForWorkspace(workspace),
+      );
+    }
     try {
       const creation = await createDraftAfterWorkspaceActivation({
         workspaceId: workspace.id,
@@ -5886,23 +6084,6 @@ export function App(): ReactElement {
         setCurrentProject(workspace.defaultProject);
       }
       setSelectedSessionId(selectedId);
-      if (activeBackendMode === "real") {
-        void window.piDeck.chat
-          .listModels(modelDiscoveryRequestForWorkspace(workspace))
-          .then((result) => {
-            // Model discovery belongs to the activated workspace, not to the
-            // transient route that initiated activation. A user can enter a
-            // session before discovery completes; the latest session-list token
-            // still prevents an older workspace result from winning.
-            if (sessionListRequest === sessionListGeneration.current) {
-              commitProjectModelConfiguration(workspace.id, result);
-              setSessions((items) =>
-                applyPiDefaultsToDraftSessions(items, workspace.id, result),
-              );
-            }
-          })
-          .catch(() => undefined);
-      }
       setUiMessage(
         `Workspace switched to ${workspace.name}. Sessions remain grouped by workspace.`,
       );
@@ -6495,9 +6676,9 @@ export function App(): ReactElement {
     setUiMessage(
       `Opening ${project.displayName}; existing Pi workers stay attached…`,
     );
-    const modelConfigurationPromise = window.piDeck.chat
-      .listModels({ projectId: project.id })
-      .catch(() => undefined);
+    const modelDiscovery = startProjectModelDiscovery(project.id, {
+      projectId: project.id,
+    });
     const listedSessions = await window.piDeck.chat.listSessions({
       projectId: project.id,
     });
@@ -6548,21 +6729,24 @@ export function App(): ReactElement {
     setCurrentProject(project);
     setRecentProjects(projects);
     setSelectedSessionId(selectedId);
-    void modelConfigurationPromise.then((result) => {
+    void modelDiscovery.completion.then(() => {
       if (
         sessionListRequest !== sessionListGeneration.current ||
         !isNavigationCurrent(generation)
       ) {
         return;
       }
-      if (result === undefined) {
-        resetProjectModelConfiguration(project.id);
-        return;
-      }
-      commitProjectModelConfiguration(project.id, result);
-      setSessions((items) =>
-        applyPiDefaultsToDraftSessions(items, project.id, result),
+      // Discovery may finish before this legacy view creates its draft. Apply
+      // the latest owner-bound defaults again without committing an old result.
+      const result = draftDefaultsForWorkspace(
+        projectModelConfigurationRef.current,
+        project.id,
       );
+      if (result !== undefined && !rendererDisposedRef.current) {
+        setSessions((items) =>
+          applyPiDefaultsToDraftSessions(items, project.id, result),
+        );
+      }
     });
     if (existingProjectRuntime?.runtimeBacked) {
       loadRealCapabilities(existingProjectRuntime.id);
@@ -7093,6 +7277,7 @@ export function App(): ReactElement {
 
   function handleRemoveAttachment(id: string): void {
     const ownerId = selectedSession.id;
+    if (draftStartAttemptsRef.current.has(ownerId)) return;
     const attachment = composerDraftForSession(
       composerDraftsRef.current,
       ownerId,
@@ -9877,6 +10062,97 @@ function subagentArgsFromSnapshotMessages(
     }
   }
   return argsByToolCallId;
+}
+
+/**
+ * A workspace-owned catalog is the only evidence used for an unsent draft.
+ * An absent or empty target catalog is incomplete, while a catalog that omits
+ * an explicit model is conclusive enough to keep image input fail-closed.
+ */
+function isCurrentWorkspaceModelConfigurationRequest(
+  requests: ReadonlyMap<string, number>,
+  workspaceId: string,
+  request: number,
+): boolean {
+  return requests.get(workspaceId) === request;
+}
+
+interface WorkspaceModelDiscovery {
+  request: number;
+  completion: Promise<void>;
+}
+
+async function waitForLatestWorkspaceModelDiscovery(
+  initial: WorkspaceModelDiscovery,
+  latest: () => WorkspaceModelDiscovery | undefined,
+  readConfiguration: () => ChatListModelsResult | undefined,
+  isActive: () => boolean,
+): Promise<ChatListModelsResult | undefined> {
+  let discovery = initial;
+  while (isActive()) {
+    await discovery.completion;
+    if (!isActive()) return undefined;
+    const next = latest();
+    if (next === undefined || next === discovery) return readConfiguration();
+    // Join an already-issued newer request; never retry the failed probe or
+    // validate against a cache cleared by that request while it is pending.
+    discovery = next;
+  }
+  return undefined;
+}
+
+function draftStartAttemptIsCurrent(state: {
+  disposed: boolean;
+  attempt: string;
+  currentAttempt: string | undefined;
+  workspaceId: string | undefined;
+  currentDraft:
+    | Pick<SessionViewModel, "draftSession" | "runtimeBacked" | "workspaceId">
+    | undefined;
+  attachmentOwnerId: string | undefined;
+  currentAttachmentOwnerId: string | undefined;
+}): boolean {
+  return (
+    !state.disposed &&
+    state.currentAttempt === state.attempt &&
+    state.currentDraft?.draftSession === true &&
+    !state.currentDraft.runtimeBacked &&
+    state.currentDraft.workspaceId === state.workspaceId &&
+    state.currentAttachmentOwnerId === state.attachmentOwnerId
+  );
+}
+
+async function recoverDraftStartFailure(
+  cleanup: () => Promise<void>,
+  isCurrent: () => boolean,
+  restore: () => void,
+): Promise<void> {
+  await cleanup();
+  if (isCurrent()) restore();
+}
+
+function draftModelConfigurationNeedsDiscovery(
+  session: SessionViewModel,
+  configurations: WorkspaceDraftDefaults,
+): boolean {
+  const configuration = draftDefaultsForWorkspace(
+    configurations,
+    session.workspaceId,
+  );
+  if (configuration === undefined) return true;
+  if (session.modelLabel === undefined) {
+    return (
+      configuration.activeModel === undefined ||
+      (configuration.models.length === 0 &&
+        configuration.activeModel.input === undefined)
+    );
+  }
+  return (
+    configuration.models.length === 0 &&
+    (configuration.activeModel === undefined ||
+      !modelMatchesSessionIdentity(session, configuration.activeModel) ||
+      configuration.activeModel.input === undefined)
+  );
 }
 
 function selectedSessionSupportsImages(
@@ -14314,6 +14590,7 @@ function Composer(props: {
         {props.allowAttachments && props.attachments.length > 0 ? (
           <AttachmentChipRow
             attachments={props.attachments}
+            disabled={isActionPending}
             onRemove={props.onRemoveAttachment}
           />
         ) : null}
@@ -14586,6 +14863,7 @@ function AttachmentExampleStrip(): ReactElement {
 
 function AttachmentChipRow(props: {
   attachments: AttachmentDraft[];
+  disabled?: boolean;
   onRemove(id: string): void;
 }): ReactElement {
   if (props.attachments.length === 0) {
@@ -14614,6 +14892,7 @@ function AttachmentChipRow(props: {
             icon={X}
             label={`Remove ${attachment.fileName}`}
             size="sm"
+            disabled={props.disabled}
             onClick={() => props.onRemove(attachment.id)}
           />
         </span>
@@ -15413,6 +15692,11 @@ export const __rendererTestHooks = {
   findComposerActiveRealModel,
   realModelSupportsImages,
   applyPiDefaultsToDraftSessions,
+  draftModelConfigurationNeedsDiscovery,
+  isCurrentWorkspaceModelConfigurationRequest,
+  waitForLatestWorkspaceModelDiscovery,
+  draftStartAttemptIsCurrent,
+  recoverDraftStartFailure,
   modelDiscoveryRequestForWorkspace,
   draftSessionForWorkspace,
   draftSessionForProject,

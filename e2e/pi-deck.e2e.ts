@@ -82,7 +82,42 @@ function createFakePiBinary(root: string, extraArgs: string[] = []): string {
   const fakePiPath = path.join(root, "fake-pi.js");
   fs.writeFileSync(
     fakePiPath,
-    `#!/usr/bin/env node\nconst cwdLogPath = process.env.PI_DECK_TEST_FAKE_PI_CWD_LOG;\nif (cwdLogPath) {\n  require("fs").appendFileSync(cwdLogPath, process.cwd() + "\\n");\n}\nif (process.argv.includes("--version")) {\n  console.log("v42.5.0");\n  process.exit(0);\n}\nif (process.argv.includes("--list-models")) {\n  console.log("provider  model       context  max-out  thinking  images");\n  console.log("fake-provider  fake-model  128K     32K      yes       yes");\n  process.exit(0);\n}\nprocess.argv.push(...${JSON.stringify(extraArgs)});\nrequire(${JSON.stringify(path.join(repoRoot, "dist/main/pi/fakeRpc/fakeRpcServer.js"))});\n`,
+    `#!/usr/bin/env node
+const fs = require("fs");
+const path = require("path");
+const cwdLogPath = process.env.PI_DECK_TEST_FAKE_PI_CWD_LOG;
+if (cwdLogPath) fs.appendFileSync(cwdLogPath, process.cwd() + "\\n");
+if (process.argv.includes("--version")) {
+  console.log("v42.5.0");
+  process.exit(0);
+}
+const barrierDir = process.env.PI_DECK_TEST_MODEL_DISCOVERY_BARRIER_DIR;
+const isDiscovery = process.argv.includes("--no-session") || process.argv.includes("--list-models");
+const start = () => {
+  if (isDiscovery && barrierDir) {
+    fs.appendFileSync(path.join(barrierDir, "completed"), process.cwd() + "\\n");
+  }
+  if (process.argv.includes("--list-models")) {
+    console.log("provider  model       context  max-out  thinking  images");
+    console.log("fake-provider  fake-model  128K     32K      yes       yes");
+    process.exit(0);
+  }
+  process.argv.push(...${JSON.stringify(extraArgs)});
+  require(${JSON.stringify(path.join(repoRoot, "dist/main/pi/fakeRpc/fakeRpcServer.js"))});
+};
+if (isDiscovery && barrierDir) {
+  fs.mkdirSync(barrierDir, { recursive: true });
+  fs.appendFileSync(path.join(barrierDir, "started"), process.cwd() + "\\n");
+  const timer = setInterval(() => {
+    if (fs.existsSync(path.join(barrierDir, "release"))) {
+      clearInterval(timer);
+      start();
+    }
+  }, 10);
+} else {
+  start();
+}
+`,
     { mode: 0o755 },
   );
   return fakePiPath;
@@ -120,6 +155,7 @@ function fakeRealModeEnv(options: {
   testPickProjectCwds?: string[];
   fakePiArgs?: string[];
   fakePiCwdLog?: string;
+  modelDiscoveryBarrierDir?: string;
 }): NodeJS.ProcessEnv {
   const userDataDir =
     options.userDataDir ?? path.join(options.root, "user-data");
@@ -166,6 +202,12 @@ function fakeRealModeEnv(options: {
     ...(options.fakePiCwdLog
       ? { PI_DECK_TEST_FAKE_PI_CWD_LOG: options.fakePiCwdLog }
       : {}),
+    ...(options.modelDiscoveryBarrierDir === undefined
+      ? {}
+      : {
+          PI_DECK_TEST_MODEL_DISCOVERY_BARRIER_DIR:
+            options.modelDiscoveryBarrierDir,
+        }),
   };
 }
 
@@ -275,7 +317,163 @@ interface TimelineScrollSample {
   bottomDistance: number;
 }
 
-async function withTimelineNavigationFixture(
+interface TimelineNativeKeydownReceipt {
+  key: string;
+  defaultPrevented: boolean;
+}
+
+interface TimelineNativeInputDiagnostics {
+  documentHasFocus: boolean;
+  visibilityState: DocumentVisibilityState;
+  isVisible: boolean;
+  timelineOwnsActiveElement: boolean;
+  activeElement: string | null;
+  overflowY: string;
+  clientHeight: number;
+  scrollHeight: number;
+  scrollTop: number;
+  scrollEvents: number;
+  keydownCount: number;
+  lastKeydown: TimelineNativeKeydownReceipt | null;
+}
+
+const TIMELINE_NATIVE_INPUT_TRACE = "__piDeckTimelineNativeInputTrace";
+
+async function timelineNativeInputDiagnostics(
+  timeline: Locator,
+): Promise<TimelineNativeInputDiagnostics> {
+  return timeline.evaluate((element, traceKey) => {
+    type InputTrace = {
+      scrollEvents: number;
+      keydownCount: number;
+      lastKeydown: TimelineNativeKeydownReceipt | null;
+    };
+    const trace = (element as HTMLElement & { [key: string]: InputTrace })[
+      traceKey
+    ];
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return {
+      documentHasFocus: document.hasFocus(),
+      visibilityState: document.visibilityState,
+      isVisible:
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        rect.width > 0 &&
+        rect.height > 0,
+      timelineOwnsActiveElement: element.contains(document.activeElement),
+      activeElement: document.activeElement?.tagName ?? null,
+      overflowY: style.overflowY,
+      clientHeight: element.clientHeight,
+      scrollHeight: element.scrollHeight,
+      scrollTop: element.scrollTop,
+      scrollEvents: trace?.scrollEvents ?? 0,
+      keydownCount: trace?.keydownCount ?? 0,
+      lastKeydown: trace?.lastKeydown ?? null,
+    };
+  }, TIMELINE_NATIVE_INPUT_TRACE);
+}
+
+async function attachTimelineNativeInputDiagnostics(
+  timeline: Locator,
+  name: string,
+): Promise<void> {
+  await test.info().attach(name, {
+    body: JSON.stringify(
+      await timelineNativeInputDiagnostics(timeline),
+      null,
+      2,
+    ),
+    contentType: "application/json",
+  });
+}
+
+function timelineNativeInputReady(
+  diagnostics: TimelineNativeInputDiagnostics,
+): boolean {
+  const range = diagnostics.scrollHeight - diagnostics.clientHeight;
+  return (
+    diagnostics.documentHasFocus &&
+    diagnostics.visibilityState === "visible" &&
+    diagnostics.isVisible &&
+    diagnostics.timelineOwnsActiveElement &&
+    (diagnostics.overflowY === "auto" || diagnostics.overflowY === "scroll") &&
+    diagnostics.clientHeight > 0 &&
+    range > 50
+  );
+}
+
+async function assertTimelineNativeInputReady(
+  timeline: Locator,
+): Promise<void> {
+  try {
+    await expect
+      .poll(async () =>
+        timelineNativeInputReady(
+          await timelineNativeInputDiagnostics(timeline),
+        ),
+      )
+      .toBe(true);
+  } catch (error) {
+    await attachTimelineNativeInputDiagnostics(
+      timeline,
+      "timeline-native-input-not-ready",
+    );
+    throw error;
+  }
+}
+
+async function pressTimelineNativeKey(
+  page: Page,
+  timeline: Locator,
+  key: "PageUp" | "End",
+): Promise<void> {
+  const before = await timelineNativeInputDiagnostics(timeline);
+  await page.keyboard.press(key);
+  // The document-bubble receipt is committed in a microtask after React's
+  // root-bubble handler has had its final chance to prevent the default.
+  await timeline.evaluate(
+    () => new Promise<void>((resolve) => queueMicrotask(resolve)),
+  );
+  const after = await timelineNativeInputDiagnostics(timeline);
+  const receipt = after.lastKeydown;
+  if (
+    after.keydownCount > before.keydownCount &&
+    receipt?.key === key &&
+    receipt.defaultPrevented === false
+  ) {
+    return;
+  }
+
+  await attachTimelineNativeInputDiagnostics(
+    timeline,
+    `timeline-native-${key.toLowerCase()}-receipt`,
+  );
+  throw new Error(
+    `Timeline did not receive a fresh unprevented native ${key} keydown (before count: ${before.keydownCount}, after count: ${after.keydownCount}, before scroll events: ${before.scrollEvents}, after: ${after.scrollEvents}, receipt: ${JSON.stringify(receipt)}).`,
+  );
+}
+
+async function expectTimelineNativePageUp(
+  page: Page,
+  timeline: Locator,
+  previousTop: number,
+): Promise<void> {
+  await pressTimelineNativeKey(page, timeline, "PageUp");
+  try {
+    await expect
+      .poll(async () => (await timelineScrollSample(timeline)).top)
+      .toBeLessThan(previousTop - 50);
+  } catch (error) {
+    await attachTimelineNativeInputDiagnostics(
+      timeline,
+      "timeline-native-pageup-no-displacement",
+    );
+    throw error;
+  }
+}
+
+async function withTimelineNativeInputFixture(
   fixtureName: string,
   run: (fixture: TimelineNavigationFixture) => Promise<void>,
 ): Promise<void> {
@@ -287,14 +485,18 @@ async function withTimelineNavigationFixture(
   fs.mkdirSync(projectCwd, { recursive: true });
   fs.mkdirSync(agentDir, { recursive: true });
 
-  const { app, page } = await launchPiDeck(
-    fakeRealModeEnv({
+  // This native-input fixture requires a visible, focused renderer. Other E2E
+  // fixtures intentionally use hidden windows; this one is specifically for
+  // real native keyboard and scrollbar input.
+  const { app, page } = await launchPiDeck({
+    ...fakeRealModeEnv({
       root,
       projectCwd,
       agentDir,
       fakePiArgs: ["--prompt-scenario", "tool", "--stream-delay-ms", "1"],
     }),
-  );
+    PI_DECK_E2E_HIDE_WINDOWS: "0",
+  });
   try {
     await page.setViewportSize({ width: 920, height: 500 });
     await expectHealthyPreload(page);
@@ -362,6 +564,44 @@ async function withTimelineNavigationFixture(
       .poll(() => timeline.evaluate((element) => element.scrollHeight))
       .toBeGreaterThan(2_500);
     await expectTimelineAtBottom(timeline);
+
+    // Do not treat DOM focus alone as native-input readiness. The named
+    // keyboard test polls focus, visibility, and a scroll range before it
+    // expects browser-default movement and validates each keydown receipt.
+    await timeline.evaluate((element, traceKey) => {
+      type InputTrace = {
+        scrollEvents: number;
+        keydownCount: number;
+        lastKeydown: TimelineNativeKeydownReceipt | null;
+      };
+      const trace: InputTrace = {
+        scrollEvents: 0,
+        keydownCount: 0,
+        lastKeydown: null,
+      };
+      (element as HTMLElement & { [key: string]: InputTrace })[traceKey] =
+        trace;
+      element.addEventListener("scroll", () => {
+        trace.scrollEvents += 1;
+      });
+      document.addEventListener("keydown", (event) => {
+        if (
+          (event.key !== "PageUp" && event.key !== "End") ||
+          !(event.target instanceof Node) ||
+          !element.contains(event.target)
+        ) {
+          return;
+        }
+        const key = event.key;
+        queueMicrotask(() => {
+          trace.keydownCount += 1;
+          trace.lastKeydown = {
+            key,
+            defaultPrevented: event.defaultPrevented,
+          };
+        });
+      });
+    }, TIMELINE_NATIVE_INPUT_TRACE);
 
     await run({ page, timeline, activityGroup });
   } finally {
@@ -867,6 +1107,8 @@ test("New Session draft shows and commits inline workspace ownership", async () 
   const projectCwd = path.join(root, "default-project");
   const agentDir = path.join(root, "agent");
   const userDataDir = path.join(root, "user-data");
+  const modelDiscoveryBarrierDir = path.join(root, "model-discovery-barrier");
+  const imageTraceFile = path.join(root, "image-delivery-trace.log");
   fs.mkdirSync(projectCwd, { recursive: true });
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.writeFileSync(
@@ -880,12 +1122,23 @@ test("New Session draft shows and commits inline workspace ownership", async () 
       projectCwd,
       agentDir,
       userDataDir,
-      fakePiArgs: ["--include-usage"],
+      // The target inventory stays held until this test explicitly releases
+      // it; no timer can accidentally let first-send materialize early.
+      modelDiscoveryBarrierDir,
+      fakePiArgs: ["--include-usage", "--fixture-trace-file", imageTraceFile],
     }),
   );
   try {
     await expectHealthyPreload(page);
     await expectAllWorkLaunch(page);
+    await expect
+      .poll(() => fs.existsSync(path.join(modelDiscoveryBarrierDir, "started")))
+      .toBe(true);
+    // Ignore the bootstrap project's probe. Rootless Alpha/Beta share the
+    // managed runtime cwd; the marker proves that context, not a unique
+    // workspace ID. Owner-bound request units and committed identity below
+    // separately check workspace routing.
+    fs.rmSync(path.join(modelDiscoveryBarrierDir, "started"));
     await createWorkspaceInUi(page, "Inline Alpha");
     await createWorkspaceInUi(page, "Inline Beta");
     const workspaceIds = await page.evaluate(async () => {
@@ -938,6 +1191,22 @@ test("New Session draft shows and commits inline workspace ownership", async () 
       "aria-label",
       "Back to All Work",
     );
+    const targetCwd = fs.realpathSync(
+      path.join(root, "pideck-home", "runtime-context"),
+    );
+    await expect
+      .poll(() =>
+        fs.existsSync(path.join(modelDiscoveryBarrierDir, "started"))
+          ? fs
+              .readFileSync(
+                path.join(modelDiscoveryBarrierDir, "started"),
+                "utf8",
+              )
+              .trim()
+              .split("\n")
+          : [],
+      )
+      .toContain(targetCwd);
 
     await expect
       .poll(async () =>
@@ -970,10 +1239,48 @@ test("New Session draft shows and commits inline workspace ownership", async () 
       )
       .toEqual({ default: 0, alpha: 0, beta: 0 });
 
+    const removeImage = page.getByRole("button", {
+      name: "Remove draft-image.png",
+    });
     await page.getByRole("button", { name: "Send" }).click();
+    await expect(prompt).toBeDisabled();
+    await expect(
+      page.getByRole("button", { name: "Add attachments" }),
+    ).toBeDisabled();
+    await expect(removeImage).toBeDisabled();
+    await expect(globalWorkspace).toBeDisabled();
+    await expect(prompt).toHaveValue("global draft follows inline ownership");
+    await expect(page.locator(".composer .attachment-chip")).toContainText(
+      "draft-image.png",
+    );
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          async (workspaceId) =>
+            (await window.piDeck.chat.listSessions({ workspaceId })).sessions
+              .length,
+          workspaceIds["Inline Alpha"]!,
+        ),
+      )
+      .toBe(0);
+    // Neither RPC discovery nor the CLI fallback may bypass the held gate.
+    expect(
+      fs.existsSync(path.join(modelDiscoveryBarrierDir, "completed")),
+    ).toBe(false);
+    fs.writeFileSync(
+      path.join(modelDiscoveryBarrierDir, "release"),
+      "release\n",
+    );
     await expect(
       page.getByText(/Fake response to: global draft follows inline ownership/),
     ).toBeVisible({ timeout: 20_000 });
+    await expect
+      .poll(() =>
+        fs.existsSync(imageTraceFile)
+          ? fs.readFileSync(imageTraceFile, "utf8")
+          : "",
+      )
+      .toContain("prompt_images:1");
     await expect(page.getByLabel("New session workspace")).toHaveCount(0);
     await expect(
       page.locator(".topbar .session-workspace-context"),
@@ -1105,6 +1412,60 @@ test("New Session draft shows and commits inline workspace ownership", async () 
       });
     await page.getByTestId("session-origin-back").click();
     await expectWorkRoute(page, workspaceIds["Inline Beta"]!);
+  } finally {
+    fs.mkdirSync(modelDiscoveryBarrierDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(modelDiscoveryBarrierDir, "release"),
+      "release\n",
+    );
+    await app.close().catch(() => undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("text-only inventory rejects an image first send without creating a worker", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-e2e-text-only-first-send-"),
+  );
+  const projectCwd = path.join(root, "project");
+  const agentDir = path.join(root, "agent");
+  fs.mkdirSync(projectCwd, { recursive: true });
+  fs.mkdirSync(agentDir, { recursive: true });
+  const { app, page } = await launchPiDeck(
+    fakeRealModeEnv({
+      root,
+      projectCwd,
+      agentDir,
+      fakePiArgs: ["--text-only-model"],
+    }),
+  );
+  try {
+    await expectHealthyPreload(page);
+    await enterSessionDetail(page);
+    const prompt = page.getByLabel("Prompt text");
+    await prompt.fill("reject this image without starting Pi");
+    await pasteTinyImageAttachment(page);
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(
+      page.getByText("Selected model does not support image input.", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(prompt).toHaveValue("reject this image without starting Pi");
+    await expect(page.locator(".composer .attachment-chip")).toContainText(
+      "draft-image.png",
+    );
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          async () => (await window.piDeck.chat.listSessions()).sessions.length,
+        ),
+      )
+      .toBe(0);
+    await expect(prompt).toBeEnabled();
+    await expect(
+      page.getByRole("button", { name: "Remove draft-image.png" }),
+    ).toBeEnabled();
   } finally {
     await app.close().catch(() => undefined);
     fs.rmSync(root, { recursive: true, force: true });
@@ -3012,16 +3373,14 @@ test("expanded tool details stay scrollable above the composer", async () => {
 });
 
 test("focused timeline keyboard navigation releases follow, yields detail reveal, and End reacquires", async () => {
-  await withTimelineNavigationFixture("keyboard-scroll", async (fixture) => {
+  await withTimelineNativeInputFixture("keyboard-scroll", async (fixture) => {
     const { page, timeline, activityGroup } = fixture;
 
     await timeline.focus();
     await expect(timeline).toBeFocused();
+    await assertTimelineNativeInputReady(timeline);
     const bottom = await timelineScrollSample(timeline);
-    await page.keyboard.press("PageUp");
-    await expect
-      .poll(async () => (await timelineScrollSample(timeline)).top)
-      .toBeLessThan(bottom.top - 50);
+    await expectTimelineNativePageUp(page, timeline, bottom.top);
     await waitForTimelineScrollToSettle(timeline);
 
     const readerGrowth = await appendTimelineGrowthAndSample(
@@ -3035,7 +3394,8 @@ test("focused timeline keyboard navigation releases follow, yields detail reveal
     // would not exercise ownership reacquisition.
     await timeline.focus();
     await expect(timeline).toBeFocused();
-    await page.keyboard.press("End");
+    await assertTimelineNativeInputReady(timeline);
+    await pressTimelineNativeKey(page, timeline, "End");
     await expectTimelineAtBottom(timeline);
     const followedGrowth = await appendTimelineGrowthAndSample(
       timeline,
@@ -3050,11 +3410,9 @@ test("focused timeline keyboard navigation releases follow, yields detail reveal
 
     let detailIsBelowViewport = false;
     for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
+      await assertTimelineNativeInputReady(timeline);
       const beforePageUp = await timelineScrollSample(timeline);
-      await page.keyboard.press("PageUp");
-      await expect
-        .poll(async () => (await timelineScrollSample(timeline)).top)
-        .toBeLessThan(beforePageUp.top - 50);
+      await expectTimelineNativePageUp(page, timeline, beforePageUp.top);
       await waitForTimelineScrollToSettle(timeline);
       detailIsBelowViewport = await activityGroup.evaluate((details) => {
         const timelineElement =
@@ -3100,7 +3458,7 @@ test("focused timeline keyboard navigation releases follow, yields detail reveal
 });
 
 test("scrollbar navigation releases follow and reacquires only toward the end", async () => {
-  await withTimelineNavigationFixture("scrollbar-scroll", async (fixture) => {
+  await withTimelineNativeInputFixture("scrollbar-scroll", async (fixture) => {
     const { page, timeline } = fixture;
 
     // This fixture deliberately standardizes Chromium's native scrollbar.
