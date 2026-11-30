@@ -8,7 +8,7 @@ import {
 } from "./runtimeUsage.js";
 
 test("maps the current Pi get_session_stats aggregate with field provenance", () => {
-  // Shape verified from installed Pi 0.87 source. Values are sanitized and are
+  // Shape verified from bundled Pi 0.85 source. Values are sanitized and are
   // not represented as a captured authenticated-provider payload.
   const usage = runtimeUsageFromSessionStats({
     tokens: {
@@ -121,6 +121,63 @@ test("keeps partial aggregates sparse for renderer honesty", () => {
       cost: 0,
     })?.reportedFields,
     ["inputTokens", "outputTokens"],
+  );
+});
+
+test("keeps generic zero cache placeholders sparse but preserves explicit cache zeroes", () => {
+  assert.deepEqual(
+    runtimeUsageFromSessionStats({
+      tokens: { input: 12, output: 1, cacheRead: 0, cacheWrite: 0 },
+      cost: 0.001,
+    }),
+    {
+      inputTokens: 12,
+      outputTokens: 1,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 13,
+      totalCostUsd: 0.001,
+      reportedFields: ["inputTokens", "outputTokens", "totalCostUsd"],
+    },
+  );
+  assert.deepEqual(
+    runtimeUsageFromSessionStats({
+      tokens: {
+        input: 12,
+        output: 1,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      cost: 0.001,
+    }),
+    {
+      inputTokens: 12,
+      outputTokens: 1,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 13,
+      totalCostUsd: 0.001,
+      reportedFields: [
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "totalCostUsd",
+      ],
+    },
+  );
+  assert.deepEqual(
+    runtimeUsageFromState({
+      usage: { input: 12, output: 1, cacheRead: 0, cacheWrite: 0 },
+    }),
+    {
+      inputTokens: 12,
+      outputTokens: 1,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 13,
+      reportedFields: ["inputTokens", "outputTokens"],
+    },
   );
 });
 

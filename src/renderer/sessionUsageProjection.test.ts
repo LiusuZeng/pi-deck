@@ -44,6 +44,61 @@ describe("usage projection", () => {
     ).toEqual({ totalCostUsd: 2 });
   });
 
+  it("keeps Pi's generic zero cache placeholders unavailable while preserving explicit zeroes", () => {
+    const genericZeroes = {
+      id: "pi-usage",
+      role: "assistant",
+      usage: {
+        input: 1265,
+        output: 17,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: { total: 0.0054 },
+      },
+    };
+
+    expect(extractMessageUsage(genericZeroes)).toEqual({
+      inputTokens: 1265,
+      outputTokens: 17,
+      totalCostUsd: 0.0054,
+    });
+    expect(getMessageUsageFromEvent({ message: genericZeroes } as any)).toEqual(
+      {
+        inputTokens: 1265,
+        outputTokens: 17,
+        totalCostUsd: 0.0054,
+      },
+    );
+    expect(
+      usageFromMessages([genericZeroes] as any, 272000).usageStats,
+    ).toEqual({
+      inputTokens: 1265,
+      outputTokens: 17,
+      totalTokens: 1282,
+      contextUsedTokens: 1265,
+      contextWindowTokens: 272000,
+      totalCostUsd: 0.0054,
+    });
+
+    expect(
+      extractMessageUsage({
+        usage: {
+          input: 1265,
+          output: 17,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalCostUsd: 0.0054,
+        },
+      }),
+    ).toEqual({
+      inputTokens: 1265,
+      outputTokens: 17,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalCostUsd: 0.0054,
+    });
+  });
+
   it("aggregates latest message usage, peak context, and optional cost", () => {
     const projection = usageFromMessages(
       [
@@ -314,6 +369,61 @@ describe("usage projection", () => {
       outputTokens: 40,
       totalTokens: 230,
       totalCostUsd: 0.06,
+    });
+  });
+
+  it("retains explicit zero cache counters through sparse status and navigation snapshots", () => {
+    const settled = {
+      id: "runtime-1",
+      usageStats: {
+        inputTokens: 12,
+        outputTokens: 1,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 13,
+        totalCostUsd: 0.0054,
+      },
+    };
+    const sparseStatus = mergeSessionUsageFromRuntimeStatus(settled, {
+      runtimeId: "runtime-1",
+      state: { isAgentActive: false },
+      usage: {
+        inputTokens: 20,
+        outputTokens: 2,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 22,
+        totalCostUsd: 0.01,
+        reportedFields: [
+          "inputTokens",
+          "outputTokens",
+          "totalTokens",
+          "totalCostUsd",
+        ],
+      },
+    } as any);
+    expect(sparseStatus.usageStats).toEqual({
+      inputTokens: 20,
+      outputTokens: 2,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 22,
+      totalCostUsd: 0.01,
+    });
+
+    expect(
+      mergeSessionUsageFromSnapshot(sparseStatus, {
+        id: "runtime-1",
+        usageStats: { contextWindowTokens: 272000 },
+      }).usageStats,
+    ).toEqual({
+      inputTokens: 20,
+      outputTokens: 2,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 22,
+      contextWindowTokens: 272000,
+      totalCostUsd: 0.01,
     });
   });
 
