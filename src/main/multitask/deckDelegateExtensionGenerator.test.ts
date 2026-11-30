@@ -109,9 +109,9 @@ async function waitFor(
   condition: () => boolean | Promise<boolean>,
   message: string,
 ): Promise<void> {
-  const deadline = Date.now() + 2_000;
+  const deadline = performance.now() + 2_000;
   while (!(await condition())) {
-    if (Date.now() >= deadline) throw new Error(message);
+    if (performance.now() >= deadline) throw new Error(message);
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
@@ -215,7 +215,8 @@ describe("Deck delegate extension source generator", () => {
       PI_DECK_E2E_ACTIVE_PARENT_FIXTURE: "1",
       PI_DECK_E2E_PARENT_ACTIVE_MARKER_FILE: marker,
       PI_DECK_E2E_PARENT_ACTIVE_RELEASE_FILE: release,
-      PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS: "20",
+      // Release is coordinated, not raced against a 20 ms filesystem deadline.
+      PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS: "45000",
     });
     const activePi = createHarnessPi();
     active(activePi);
@@ -252,22 +253,27 @@ describe("Deck delegate extension source generator", () => {
     void Promise.resolve(provider).then(() => {
       providerFinished = true;
     });
-    await waitFor(
-      () =>
-        fs
-          .readFile(marker, "utf8")
-          .then((contents) => contents.includes("tool-started"))
-          .catch(() => false),
-      "generated barrier did not start",
-    );
-    expect(providerFinished).toBe(false);
-    await fs.writeFile(release, "release\n");
-    await provider;
-    expect(providerFinished).toBe(true);
-    expect((await fs.readFile(marker, "utf8")).trim().split("\n")).toEqual([
-      "tool-started",
-      "tool-released",
-    ]);
+    try {
+      await waitFor(
+        () =>
+          fs
+            .readFile(marker, "utf8")
+            .then((contents) => contents.includes("tool-started"))
+            .catch(() => false),
+        "generated barrier did not start",
+      );
+      expect(providerFinished).toBe(false);
+      await fs.writeFile(release, "release\n");
+      await provider;
+      expect(providerFinished).toBe(true);
+      expect((await fs.readFile(marker, "utf8")).trim().split("\n")).toEqual([
+        "tool-started",
+        "tool-released",
+      ]);
+    } finally {
+      controller.abort();
+      await provider;
+    }
 
     const bounded = await loadGeneratedHarness(
       path.join(directory, "bounded"),
@@ -292,6 +298,8 @@ describe("Deck delegate extension source generator", () => {
     let now = 0;
     let poll: (() => void) | undefined;
     let timerCleared = false;
+    const boundedController = new AbortController();
+    let providerWait: Promise<void> | undefined;
     Date.now = () => now;
     globalThis.setInterval = ((callback: () => void) => {
       poll = callback;
@@ -303,18 +311,23 @@ describe("Deck delegate extension source generator", () => {
     try {
       const boundedInput = boundedPi.handlers.get("input")!;
       boundedInput({ text: "PI_DECK_E2E_ACTIVE_PARENT_TOOL" });
-      boundedPi.handlers.get("agent_start")!({}, { signal: undefined });
-      const providerWait = boundedPi.handlers.get("before_provider_request")!(
+      boundedPi.handlers.get("agent_start")!(
         {},
+        { signal: boundedController.signal },
       );
-      for (let attempt = 0; !poll && attempt < 20; attempt++)
-        await new Promise((resolve) => setTimeout(resolve, 1));
+      providerWait = boundedPi.handlers.get("before_provider_request")!({});
+      await waitFor(
+        () => poll !== undefined,
+        "bounded barrier did not install its timer",
+      );
       expect(poll).toBeTypeOf("function");
       now = 45_000;
       poll!();
       await expect(providerWait).resolves.toBeUndefined();
       expect(timerCleared).toBe(true);
     } finally {
+      boundedController.abort();
+      await providerWait;
       Date.now = originalNow;
       globalThis.setInterval = originalSetInterval;
       globalThis.clearInterval = originalClearInterval;
@@ -333,7 +346,7 @@ describe("Deck delegate extension source generator", () => {
           directory,
           "missing-release",
         ),
-        PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS: "20",
+        PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS: "45000",
       },
     );
     const brokenPi = createHarnessPi();
@@ -364,6 +377,7 @@ describe("Deck delegate extension source generator", () => {
         () => abortListener !== undefined,
         "abort listener was not installed",
       );
+      expect(removedAbortListener).toBe(false);
       (signal as { aborted: boolean }).aborted = true;
       abortListener!();
       await expect(abortedProvider).resolves.toBeUndefined();
@@ -371,6 +385,8 @@ describe("Deck delegate extension source generator", () => {
       expect(removedAbortListener).toBe(true);
       expect(unhandled).toEqual([]);
     } finally {
+      (signal as { aborted: boolean }).aborted = true;
+      abortListener?.();
       process.off("unhandledRejection", onUnhandled);
     }
   });
