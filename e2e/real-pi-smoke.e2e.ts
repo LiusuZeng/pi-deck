@@ -1074,7 +1074,7 @@ test("real Pi: draft parallel opt-in delegates from its first prompt", async () 
   }
 });
 
-test("real Pi starts a task session while the parent turn is active", async () => {
+test("real Pi starts a task session while the parent turn is active", async ({}, testInfo) => {
   test.setTimeout(
     Number(process.env.PI_DECK_E2E_REAL_SMOKE_TIMEOUT_MS ?? 300_000),
   );
@@ -1089,6 +1089,56 @@ test("real Pi starts a task session while the parent turn is active", async () =
   const projectCwd = path.join(root, "project");
   const fixture = path.join(root, "parent-active-task-plan.json");
   const parentActiveMarker = path.join(root, "parent-active-marker.log");
+  const parentActiveRelease = path.join(root, "parent-active-release");
+  const taskSessionState = path.join(userDataDir, "task-session-state.json");
+  const diagnostics: {
+    action: "not-clicked" | "plan-task-clicked";
+    state: Array<{
+      activeCount: number;
+      mode: string;
+      taskLifecycles: string[];
+      taskNumbers: number[];
+    }>;
+    acceptedPlan?: {
+      mode?: string;
+      nextTaskNumber?: number;
+      planCount: number;
+      taskCount: number;
+      taskLifecycles: string[];
+    };
+  } = { action: "not-clicked", state: [] };
+  const persistedPlanSummary = (): typeof diagnostics.acceptedPlan => {
+    if (!fs.existsSync(taskSessionState)) return undefined;
+    try {
+      const entries = Object.values(
+        JSON.parse(fs.readFileSync(taskSessionState, "utf8")) as Record<
+          string,
+          { state?: Record<string, unknown> }
+        >,
+      );
+      const state = entries[0]?.state;
+      const plans = Array.isArray(state?.plans) ? state.plans : [];
+      const tasks = plans.flatMap((plan) => {
+        const candidate = plan as { tasks?: unknown };
+        return Array.isArray(candidate.tasks) ? candidate.tasks : [];
+      });
+      return {
+        ...(typeof state?.mode === "string" ? { mode: state.mode } : {}),
+        ...(typeof state?.nextTaskNumber === "number"
+          ? { nextTaskNumber: state.nextTaskNumber }
+          : {}),
+        planCount: plans.length,
+        taskCount: tasks.length,
+        taskLifecycles: tasks
+          .map((task) => (task as { lifecycle?: unknown }).lifecycle)
+          .filter(
+            (lifecycle): lifecycle is string => typeof lifecycle === "string",
+          ),
+      };
+    } catch {
+      return undefined;
+    }
+  };
   for (const directory of [userDataDir, piDeckHome, sessionDir, projectCwd])
     fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(
@@ -1118,6 +1168,7 @@ test("real Pi starts a task session while the parent turn is active", async () =
     PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS:
       process.env.PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS ?? "45000",
     PI_DECK_E2E_PARENT_ACTIVE_MARKER_FILE: parentActiveMarker,
+    PI_DECK_E2E_PARENT_ACTIVE_RELEASE_FILE: parentActiveRelease,
     PI_DECK_E2E_TASK_SESSION_ACCEPTANCE: "1",
     PI_DECK_TEST_TASK_ROUTING_FIXTURE: fixture,
     NODE_ENV: "test",
@@ -1144,7 +1195,9 @@ test("real Pi starts a task session while the parent turn is active", async () =
       await page.evaluate(() => {
         const testWindow = window as typeof window & {
           __realParentActiveTaskStates?: Array<{
-            tasks: Array<{ lifecycle: string }>;
+            activeCount: number;
+            mode: string;
+            tasks: Array<{ lifecycle: string; taskNumber: number }>;
           }>;
           __stopRealParentActiveTaskStates?: () => void;
         };
@@ -1152,13 +1205,20 @@ test("real Pi starts a task session while the parent turn is active", async () =
         testWindow.__realParentActiveTaskStates = [];
         testWindow.__stopRealParentActiveTaskStates =
           window.piDeck.multitask.onState((state) =>
-            testWindow.__realParentActiveTaskStates?.push(state),
+            testWindow.__realParentActiveTaskStates?.push({
+              activeCount: state.activeCount,
+              mode: state.mode,
+              tasks: state.tasks.map((task) => ({
+                lifecycle: task.lifecycle,
+                taskNumber: task.taskNumber,
+              })),
+            }),
           );
       });
 
       await page
         .getByLabel("Prompt text")
-        .fill("/deck-e2e-parent-active-sleep");
+        .fill("PI_DECK_E2E_ACTIVE_PARENT_TOOL");
       await page.getByRole("button", { name: "Send" }).click();
       await expect
         .poll(
@@ -1168,17 +1228,33 @@ test("real Pi starts a task session while the parent turn is active", async () =
               : "",
           { timeout: 30_000 },
         )
-        .toContain("started");
-      expect(fs.readFileSync(parentActiveMarker, "utf8")).not.toContain(
-        "finished",
-      );
+        .toContain("tool-started");
+      await expect(page.getByText(/Working in .*…/)).toBeVisible();
+      await expect(page.getByRole("button", { name: "Abort" })).toBeVisible();
+      await expect
+        .poll(() =>
+          page.evaluate(async () => {
+            const snapshot = await window.piDeck.chat.getSnapshot();
+            const state = snapshot.state as Record<string, unknown>;
+            return Boolean(
+              snapshot.state.isAgentActive ??
+              (typeof state.isStreaming === "boolean"
+                ? state.isStreaming
+                : false),
+            );
+          }),
+        )
+        .toBe(true);
       await destination.selectOption("newTaskSession");
       await expect(destination).toHaveValue("newTaskSession");
 
       await page
         .getByLabel("Prompt text")
         .fill("Start one private task while the parent is still active.");
-      await page.getByRole("button", { name: "Send" }).click();
+      const planTask = page.getByRole("button", { name: "Plan task" });
+      await expect(planTask).toBeVisible();
+      diagnostics.action = "plan-task-clicked";
+      await planTask.click();
 
       const panel = page.getByRole("region", {
         name: "Parallel task sessions",
@@ -1189,32 +1265,54 @@ test("real Pi starts a task session while the parent turn is active", async () =
       await expect(panel.getByRole("listitem").first()).toContainText(
         "Real child while parent active",
       );
-      expect(fs.readFileSync(parentActiveMarker, "utf8")).not.toContain(
-        "finished",
-      );
+      await expect
+        .poll(() => persistedPlanSummary(), {
+          timeout: 30_000,
+        })
+        .toMatchObject({
+          mode: "parallel",
+          nextTaskNumber: 2,
+          planCount: 1,
+          taskCount: 1,
+        });
+      diagnostics.acceptedPlan = persistedPlanSummary();
+      expect(diagnostics.acceptedPlan?.taskLifecycles).toHaveLength(1);
       await expect
         .poll(
           async () => {
-            const lifecycles = await page.evaluate(() => {
-              const states =
-                (
-                  window as typeof window & {
-                    __realParentActiveTaskStates?: Array<{
-                      tasks: Array<{ lifecycle: string }>;
-                    }>;
-                  }
-                ).__realParentActiveTaskStates ?? [];
-              return states.flatMap((state) =>
-                state.tasks.map((task) => task.lifecycle),
-              );
+            const state = await page.evaluate(async () => {
+              const testWindow = window as typeof window & {
+                __realParentActiveTaskStates?: Array<{
+                  activeCount: number;
+                  mode: string;
+                  tasks: Array<{ lifecycle: string; taskNumber: number }>;
+                }>;
+              };
+              const snapshot = await window.piDeck.chat.getSnapshot();
+              const runtime = snapshot.state as Record<string, unknown>;
+              return {
+                parentActive: Boolean(
+                  snapshot.state.isAgentActive ??
+                  (typeof runtime.isStreaming === "boolean"
+                    ? runtime.isStreaming
+                    : false),
+                ),
+                states: testWindow.__realParentActiveTaskStates ?? [],
+              };
             });
-            const marker = fs.existsSync(parentActiveMarker)
-              ? fs.readFileSync(parentActiveMarker, "utf8")
-              : "";
+            diagnostics.state = state.states.slice(-8).map((entry) => ({
+              activeCount: entry.activeCount,
+              mode: entry.mode,
+              taskLifecycles: entry.tasks.map((task) => task.lifecycle),
+              taskNumbers: entry.tasks.map((task) => task.taskNumber),
+            }));
+            const lifecycles = state.states.flatMap((entry) =>
+              entry.tasks.map((task) => task.lifecycle),
+            );
             return (
+              state.parentActive &&
               lifecycles.includes("queued") &&
-              lifecycles.includes("running") &&
-              !marker.includes("finished")
+              lifecycles.includes("running")
             );
           },
           {
@@ -1224,7 +1322,13 @@ test("real Pi starts a task session while the parent turn is active", async () =
           },
         )
         .toBe(true);
+      expect(fs.readFileSync(parentActiveMarker, "utf8")).not.toContain(
+        "tool-released",
+      );
     } finally {
+      // Always release the bounded test-only tool before closing Pi so a failed
+      // assertion cannot leave an active parent barrier behind.
+      fs.writeFileSync(parentActiveRelease, "release\n");
       await page.evaluate(() => {
         (
           window as typeof window & {
@@ -1235,6 +1339,11 @@ test("real Pi starts a task session while the parent turn is active", async () =
       await app.close();
     }
   } finally {
+    diagnostics.acceptedPlan ??= persistedPlanSummary();
+    await testInfo.attach("active-parent-acceptance-diagnostics", {
+      body: JSON.stringify(diagnostics),
+      contentType: "application/json",
+    });
     if (process.env.PI_DECK_E2E_KEEP_REAL_SMOKE_ARTIFACTS !== "1") {
       fs.rmSync(root, { recursive: true, force: true });
     }

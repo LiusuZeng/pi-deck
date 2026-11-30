@@ -68,10 +68,20 @@ describe("Deck delegate extension source generator", () => {
     expect(source).toContain("createDeckDelegateTool(pi).execute");
     expect(source).toContain("PI_DECK_E2E_INVOKE_DECK_DELEGATE");
     expect(source).toContain("PI_DECK_E2E_ASSERT_DECK_DELEGATE_ABSENT");
-    expect(source).toContain("PI_DECK_E2E_KEEP_PARENT_ACTIVE");
-    expect(source).toContain("PI_DECK_E2E_PARENT_ACTIVE_STARTED");
-    expect(source).toContain('pi.on("input"');
-    expect(source).toContain('action: "handled"');
+    expect(source).toContain("PI_DECK_E2E_ACTIVE_PARENT_TOOL");
+    expect(source).toContain("deck_e2e_parent_active_barrier");
+    expect(source).toContain("pi.registerTool(parentActiveTool)");
+    expect(source).toContain('pi.on("agent_start"');
+    expect(source).toContain('pi.on("before_provider_request"');
+    expect(source).toContain('.execute("pi-deck-e2e-active-parent"');
+    expect(source).toContain("if (barrier) await barrier");
+    expect(source).not.toContain("await parentActiveTool.execute");
+    expect(source).toContain("ctx.signal");
+    expect(source).toContain("PI_DECK_E2E_PARENT_ACTIVE_RELEASE_FILE");
+    expect(source).toContain("Math.min(requestedParentActiveLimit, 45000)");
+    expect(source).toContain("finally");
+    expect(source).not.toContain("deck-e2e-parent-active-sleep");
+    expect(source).not.toContain('action: "handled"');
     expect(source).toContain("pi.getAllTools()");
     expect(source).toContain("PI_DECK_E2E_DECK_DELEGATE_NOT_REGISTERED");
   });
@@ -108,10 +118,10 @@ describe("Deck delegate extension source generator", () => {
     expect(DECK_DELEGATE_EXTENSION_SOURCE).toContain(
       'appendEntry("deck_task_prompt"',
     );
-    expect(DECK_DELEGATE_EXTENSION_SOURCE).toContain(
-      'registerCommand("deck-e2e-parent-active-sleep"',
+    expect(DECK_DELEGATE_EXTENSION_SOURCE).not.toContain(
+      "deck-e2e-parent-active-sleep",
     );
-    expect(DECK_DELEGATE_EXTENSION_SOURCE).toContain(
+    expect(DECK_DELEGATE_EXTENSION_SOURCE).not.toContain(
       "PI_DECK_E2E_PARENT_ACTIVE_MARKER_FILE",
     );
     expect(DECK_DELEGATE_EXTENSION_SOURCE).toContain(
