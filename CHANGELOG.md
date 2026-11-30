@@ -7,15 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.5] - UNRELEASED / PENDING RELEASE
+## [0.6.5] - 2026-11-30
 
-Fifth pre-1.0 stabilization release after Unified Work. This planned release
-adds a manual text Outputs MVP and several backward-compatible supervision tools
-while substantially hardening session recovery, durable metadata, Pi transport,
-workflow retries, usage accounting, and macOS launch behavior. It has not been
-published or tagged; final-candidate release validation is still required.
-See the [release readiness record](docs/reviews/v0.6.5-release-readiness.md).
-The v0.6.5 comparison link below becomes available only after publication.
+Fifth pre-1.0 stabilization release after Unified Work. This release adds a manual
+text Outputs MVP and several backward-compatible supervision tools while
+substantially hardening session recovery, durable metadata, Pi transport,
+workflow retries, usage accounting, and macOS launch behavior.
 
 ### Added
 
@@ -756,7 +753,7 @@ coding-agent sessions.
   crash; persisted sessions can be reopened, but unsaved partial stream text may
   be lost.
 
-[Unreleased]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.4...HEAD
+[Unreleased]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.5...HEAD
 [0.6.5]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.2...v0.6.3
