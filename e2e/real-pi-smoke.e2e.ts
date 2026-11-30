@@ -1165,6 +1165,10 @@ test("real Pi starts a task session while the parent turn is active", async ({},
     PI_CODING_AGENT_SESSION_DIR: sessionDir,
     PI_DECK_PROJECT_CWD: projectCwd,
     PI_DECK_E2E_DELEGATE_HARNESS: "1",
+    // The companion's direct real-turn barrier is isolated to this fixture.
+    // It invokes the registered test tool at agent_start; it does not test
+    // model tool selection or normal tool-wrapper execution.
+    PI_DECK_E2E_ACTIVE_PARENT_FIXTURE: "1",
     PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS:
       process.env.PI_DECK_E2E_PARENT_ACTIVE_DELAY_MS ?? "45000",
     PI_DECK_E2E_PARENT_ACTIVE_MARKER_FILE: parentActiveMarker,
@@ -1328,15 +1332,21 @@ test("real Pi starts a task session while the parent turn is active", async ({},
     } finally {
       // Always release the bounded test-only tool before closing Pi so a failed
       // assertion cannot leave an active parent barrier behind.
-      fs.writeFileSync(parentActiveRelease, "release\n");
-      await page.evaluate(() => {
-        (
-          window as typeof window & {
-            __stopRealParentActiveTaskStates?: () => void;
-          }
-        ).__stopRealParentActiveTaskStates?.();
-      });
-      await app.close();
+      try {
+        fs.writeFileSync(parentActiveRelease, "release\n");
+      } finally {
+        try {
+          await page.evaluate(() => {
+            (
+              window as typeof window & {
+                __stopRealParentActiveTaskStates?: () => void;
+              }
+            ).__stopRealParentActiveTaskStates?.();
+          });
+        } finally {
+          await app.close();
+        }
+      }
     }
   } finally {
     diagnostics.acceptedPlan ??= persistedPlanSummary();
