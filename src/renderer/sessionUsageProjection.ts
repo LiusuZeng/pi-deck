@@ -1,4 +1,5 @@
 import { extractPiMessageText } from "../shared/piMessageNormalization.js";
+import { reportedCacheUsageFromRecord } from "../shared/usageProvenance.js";
 import type {
   ChatMessage,
   ChatModelSummary,
@@ -229,18 +230,8 @@ export function extractMessageUsage(value: unknown): MessageUsage | undefined {
     "completionTokens",
     "completion_tokens",
   ]);
-  const cacheReadTokens = readNumber(usageRecord, [
-    "cacheRead",
-    "cacheReadTokens",
-    "cache_read",
-    "cache_read_tokens",
-  ]);
-  const cacheWriteTokens = readNumber(usageRecord, [
-    "cacheWrite",
-    "cacheWriteTokens",
-    "cache_write",
-    "cache_write_tokens",
-  ]);
+  const { cacheReadTokens, cacheWriteTokens } =
+    reportedCacheUsageFromRecord(usageRecord);
   const totalCostUsd = readCostUsd(usageRecord);
 
   if (

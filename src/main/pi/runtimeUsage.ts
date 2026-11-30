@@ -1,3 +1,4 @@
+import { reportedCacheUsageFromRecord } from "../../shared/usageProvenance.js";
 import type { ChatRuntimeStatus } from "../../shared/types.js";
 import type { PiState } from "./types.js";
 
@@ -62,11 +63,11 @@ export function runtimeTotalTokensFromSessionStats(
 }
 
 /**
- * Maps the cumulative shape returned by Pi 0.87 get_session_stats. Pi always
+ * Maps the cumulative shape returned by Pi 0.85 get_session_stats. Pi always
  * initializes aggregate counters (and cost) to zero, including before any
  * provider usage exists. Therefore an all-zero aggregate is unavailable, not
  * evidence of a zero-token model turn. This shape was verified against the
- * installed Pi source and a no-provider/offline RPC response; it is not claimed
+ * bundled Pi source and a no-provider/offline RPC response; it is not claimed
  * to be a captured authenticated-provider payload.
  */
 export function runtimeUsageFromSessionStats(
@@ -81,8 +82,8 @@ export function runtimeUsageFromSessionStats(
 
   const inputTokens = readTokenNumber(source, "input");
   const outputTokens = readTokenNumber(source, "output");
-  const cacheReadTokens = readTokenNumber(source, "cacheRead");
-  const cacheWriteTokens = readTokenNumber(source, "cacheWrite");
+  const { cacheReadTokens, cacheWriteTokens } =
+    reportedCacheUsageFromRecord(source);
   const explicitTotal = readNonnegativeNumber(source, [
     "total",
     "totalTokens",
@@ -136,7 +137,12 @@ export function runtimeUsageFromSessionStats(
     contextUsedTokens !== undefined && contextUsedTokens > 0;
   const hasCostEvidence = totalCostUsd !== undefined && totalCostUsd > 0;
   if (!hasTokenEvidence && !hasContextEvidence && !hasCostEvidence) {
-    if (contextWindowTokens === undefined && !contextUsedTokensUnavailable) {
+    if (
+      contextWindowTokens === undefined &&
+      !contextUsedTokensUnavailable &&
+      cacheReadTokens === undefined &&
+      cacheWriteTokens === undefined
+    ) {
       return undefined;
     }
     return {
@@ -147,6 +153,15 @@ export function runtimeUsageFromSessionStats(
       totalTokens: 0,
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
       reportedFields: [
+        // Explicit cache counters can authoritatively be zero even before a
+        // positive token/cost aggregate exists. Do not promote Pi's other
+        // eager zero placeholders into reported fields along with them.
+        ...(cacheReadTokens !== undefined
+          ? (["cacheReadTokens"] as const)
+          : []),
+        ...(cacheWriteTokens !== undefined
+          ? (["cacheWriteTokens"] as const)
+          : []),
         ...(contextUsedTokensUnavailable
           ? (["contextUsedTokens"] as const)
           : []),
@@ -160,11 +175,8 @@ export function runtimeUsageFromSessionStats(
   const reportedFields: RuntimeUsageField[] = [];
   if (inputTokens !== undefined) reportedFields.push("inputTokens");
   if (outputTokens !== undefined) reportedFields.push("outputTokens");
-  // Zero cache aggregates do not prove provider cache reporting. Once either
-  // side is non-zero, both counters in Pi's aggregate are meaningful.
-  if ((cacheReadTokens ?? 0) > 0 || (cacheWriteTokens ?? 0) > 0) {
-    reportedFields.push("cacheReadTokens", "cacheWriteTokens");
-  }
+  if (cacheReadTokens !== undefined) reportedFields.push("cacheReadTokens");
+  if (cacheWriteTokens !== undefined) reportedFields.push("cacheWriteTokens");
   if (explicitTotal !== undefined) reportedFields.push("totalTokens");
   if (contextUsedTokens !== undefined || contextUsedTokensUnavailable) {
     reportedFields.push("contextUsedTokens");
@@ -193,8 +205,8 @@ function runtimeUsageFromFlatRecord(
 ): ChatRuntimeStatus["usage"] | undefined {
   const inputTokens = readTokenNumber(record, "input");
   const outputTokens = readTokenNumber(record, "output");
-  const cacheReadTokens = readTokenNumber(record, "cacheRead");
-  const cacheWriteTokens = readTokenNumber(record, "cacheWrite");
+  const { cacheReadTokens, cacheWriteTokens } =
+    reportedCacheUsageFromRecord(record);
   const explicitTotal = readNonnegativeNumber(record, [
     "totalTokens",
     "total",
