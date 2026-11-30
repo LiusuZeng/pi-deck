@@ -405,6 +405,9 @@ test("real Pi bridge transport: default workspace prompt, resume, and explicit d
   fs.mkdirSync(projectCwd, { recursive: true });
 
   const token = `PI_DECK_REAL_GUI_P0_${Date.now()}`;
+  let originalSession:
+    | { workspaceId: string; sessionFile: string; sessionId: string }
+    | undefined;
   const baseEnv: NodeJS.ProcessEnv = {
     PI_DECK_BACKEND: "real",
     PI_DECK_PI_BINARY: piBinary,
@@ -539,8 +542,9 @@ test("real Pi bridge transport: default workspace prompt, resume, and explicit d
         return {
           source: {
             runtimeId: source.runtimeId,
-            sessionFile: source.state.sessionFile,
-            sessionId: source.state.sessionId,
+            workspaceId: source.workspaceId!,
+            sessionFile: source.state.sessionFile!,
+            sessionId: source.state.sessionId!,
           },
           fork: {
             runtimeId: fork.runtimeId,
@@ -559,6 +563,13 @@ test("real Pi bridge transport: default workspace prompt, resume, and explicit d
       expect(forked.fork.sessionFile).not.toBe(forked.source.sessionFile);
       expect(forked.fork.sessionId).not.toBe(forked.source.sessionId);
       expect(forked.copiedUserText).toBe(true);
+      expect(forked.source.workspaceId).toBeTruthy();
+      expect(forked.source.sessionId).toBeTruthy();
+      originalSession = {
+        workspaceId: forked.source.workspaceId,
+        sessionFile: fs.realpathSync(forked.source.sessionFile),
+        sessionId: forked.source.sessionId,
+      };
 
       // The parent exists before enabling its parent-scoped mode. The explicit
       // instruction is also the deterministic harness trigger; that harness
@@ -735,15 +746,69 @@ test("real Pi bridge transport: default workspace prompt, resume, and explicit d
         secondLaunch.page.locator(".session-list .session-item").first(),
       ).toBeVisible();
 
-      const savedSession = secondLaunch.page.getByRole("button", {
-        name: `Session: Reply with exactly: ${token}`,
-      });
+      if (originalSession === undefined) {
+        throw new Error("Missing original durable session identity");
+      }
+      // Native forks retain the source title. Select the original's existing
+      // durable-ID action anchor, never an arbitrary same-title row.
+      const savedSession = secondLaunch.page
+        .getByLabel("Sessions", { exact: true })
+        .getByTestId(`session-actions-${originalSession.sessionId}`)
+        .locator("..")
+        .getByRole("button", {
+          name: `Session: Reply with exactly: ${token}`,
+          exact: true,
+        });
+      await expect(savedSession).toHaveCount(1);
       await expect(savedSession).toBeVisible();
       await savedSession.click();
       const resumedTimeline = secondLaunch.page.getByLabel(
         "Chat / Agent Timeline",
       );
-      await expect(resumedTimeline.getByText(token).first()).toBeVisible();
+      // Clicking starts an asynchronous attachment. Wait for restored history
+      // before querying its runtime; the default runtime need not exist yet.
+      await expect(
+        resumedTimeline
+          .locator(".assistant-message")
+          .filter({ hasText: token })
+          .first(),
+      ).toBeVisible();
+      const activeActions = secondLaunch.page
+        .getByLabel("Sessions", { exact: true })
+        .locator(".session-item-wrap")
+        .filter({ has: secondLaunch.page.locator(".session-item.active") })
+        .locator('[data-testid^="session-actions-"]');
+      await expect(activeActions).toHaveCount(1);
+      const activeAnchor =
+        (await activeActions.getAttribute("data-testid")) ?? "";
+      expect(activeAnchor).toMatch(/^session-actions-.+/);
+      // Attached runtime IDs are fresh UUIDs, not durable Pi session IDs.
+      const runtimeId = activeAnchor.slice("session-actions-".length);
+      await expect
+        .poll(async () => {
+          const resumed = await secondLaunch.page.evaluate(
+            async (runtimeId) => {
+              const snapshot = await window.piDeck.chat.getSnapshot({
+                runtimeId,
+              });
+              return {
+                backendMode: snapshot.backendMode,
+                workspaceId: snapshot.workspaceId,
+                sessionFile: snapshot.state.sessionFile,
+                sessionId: snapshot.state.sessionId,
+              };
+            },
+            runtimeId,
+          );
+          return {
+            ...resumed,
+            sessionFile:
+              resumed.sessionFile && fs.existsSync(resumed.sessionFile)
+                ? fs.realpathSync(resumed.sessionFile)
+                : undefined,
+          };
+        })
+        .toEqual({ backendMode: "real", ...originalSession });
     } finally {
       await secondLaunch.app.close();
     }
