@@ -387,15 +387,31 @@ describe("ParallelPromptSettings", () => {
       "",
     ]);
 
+    rerender({ thinkingLevels: ["medium", "high"] });
+    expect(optionValues(workerSelect("Worker thinking override"))).toEqual([
+      "",
+      "medium",
+      "high",
+    ]);
+    expect(optionValues(workerSelect("Persistent worker thinking"))).toEqual([
+      "",
+      "medium",
+      "high",
+    ]);
+
     rerender({
       defaults: { model: unresolvedModel },
       overrides: { model: unresolvedModel },
     });
     expect(optionValues(workerSelect("Worker thinking override"))).toEqual([
       "",
+      "medium",
+      "high",
     ]);
     expect(optionValues(workerSelect("Persistent worker thinking"))).toEqual([
       "",
+      "medium",
+      "high",
     ]);
   });
 
