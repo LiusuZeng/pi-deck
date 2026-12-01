@@ -92,6 +92,13 @@ the fake E2E run and authenticated real-Pi smoke run:
 A harness that invokes `deck_delegate` directly validates the bridge only. It
 is not sufficient release evidence for deterministic prompt routing.
 
+The maintained [release acceptance tooling](release-acceptance-tooling.md)
+provides a provider-free headless proof and an explicitly opted-in authenticated
+Parallel flow for these criteria. Its native hold/exit/confirmation/crash fixtures
+are qualified evidence, not proof of graceful active-work quit or completion of
+interrupted workers. Preserve failed runs and independently review screenshots;
+SM-016 and other acceptance requirements remain separate.
+
 ## Enforcement
 
 The `Verify desktop app` GitHub Actions check from `.github/workflows/ci.yml`

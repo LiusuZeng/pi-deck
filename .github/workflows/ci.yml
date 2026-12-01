@@ -37,6 +37,8 @@ jobs:
           echo "PI_DECK_PI_BINARY=$PI_BINARY" >> "$GITHUB_ENV"
           "$PI_BINARY" --version
       - name: Run authoritative validation
+        env:
+          PI_DECK_RELEASE_ACCEPTANCE_OUTPUT: ${{ runner.temp }}/pi-deck-release-tooling
         run: npm run verify:ci
       - name: Upload Playwright diagnostics
         if: failure()
@@ -46,4 +48,11 @@ jobs:
           path: |
             playwright-report/
             test-results/
+          if-no-files-found: ignore
+      - name: Upload provider-free release tooling diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tooling-diagnostics
+          path: ${{ runner.temp }}/pi-deck-release-tooling/
           if-no-files-found: ignore
