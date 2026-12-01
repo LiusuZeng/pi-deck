@@ -6,12 +6,10 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import {
-  chmodSync,
   closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   realpathSync,
@@ -20,6 +18,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertNoTestEnvironment } from "./contracts.mjs";
+import { prepareEvidenceDirectory } from "./evidence-directory.mjs";
+
+export { prepareEvidenceDirectory };
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const repositoryRoot = realpathSync(path.resolve(here, "../.."));
@@ -114,29 +115,6 @@ export function assertPlatformRequirements(
     throw new Error("RELEASE_NODE_22_12_REQUIRED");
 }
 
-function isInside(parent, candidate) {
-  const relative = path.relative(parent, candidate);
-  return (
-    relative === "" ||
-    (!relative.startsWith(`..${path.sep}`) &&
-      relative !== ".." &&
-      !path.isAbsolute(relative))
-  );
-}
-
-function prospectiveRealpath(value) {
-  const missing = [];
-  let current = path.resolve(value);
-  while (!existsSync(current)) {
-    const parent = path.dirname(current);
-    if (parent === current)
-      throw new Error("RELEASE_CLI_EVIDENCE_BASE_INVALID");
-    missing.unshift(path.basename(current));
-    current = parent;
-  }
-  return path.join(realpathSync(current), ...missing);
-}
-
 /** Create, but never remove, one private evidence root outside the repository. */
 export function createEvidenceRoot({
   evidenceBase,
@@ -147,18 +125,7 @@ export function createEvidenceRoot({
     evidenceBase ??
     env.PI_DECK_RELEASE_ACCEPTANCE_OUTPUT ??
     path.join(os.tmpdir(), "pi-deck-release-acceptance");
-  const base = path.resolve(requested);
-  const canonicalRepo = realpathSync(repo);
-  if (isInside(canonicalRepo, prospectiveRealpath(base)))
-    throw new Error("RELEASE_CLI_EVIDENCE_INSIDE_REPOSITORY");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const canonicalBase = realpathSync(base);
-  if (!lstatSync(canonicalBase).isDirectory())
-    throw new Error("RELEASE_CLI_EVIDENCE_BASE_INVALID");
-  if (isInside(canonicalRepo, canonicalBase))
-    throw new Error("RELEASE_CLI_EVIDENCE_INSIDE_REPOSITORY");
-  const root = mkdtempSync(path.join(canonicalBase, "release-acceptance-"));
-  chmodSync(root, 0o700);
+  const root = prepareEvidenceDirectory(requested, repo);
   mkdirSync(path.join(root, "private"), { mode: 0o700 });
   return root;
 }
