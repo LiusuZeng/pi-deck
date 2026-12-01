@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { runWithFlow } from "./parallel-runtime.mjs";
 import { launchProofInputHashes } from "./electron-launch.mjs";
 import { distributionHashes, validateProviderFreeProof } from "./contracts.mjs";
+import { admitProfile, profileHashes } from "./profile-admission.mjs";
 import {
   observeNativeInput,
   assertNativeKeys,
@@ -133,13 +134,6 @@ function jsonlFiles(root) {
           : [],
     );
 }
-function profileHashes(root) {
-  return Object.fromEntries(
-    ["auth.json", "settings.json", "models.json"]
-      .filter((name) => fs.existsSync(path.join(root, name)))
-      .map((name) => [name, fileHash(path.join(root, name))]),
-  );
-}
 function parseHarnessArgs(values) {
   const required = [
     "--repo",
@@ -218,22 +212,8 @@ const result = await runWithFlow({
     privateRoot = owned;
     workingProfile = path.join(privateRoot, "agent");
     fs.mkdirSync(workingProfile, { mode: 0o700 });
-    for (const name of ["auth.json", "settings.json", "models.json"]) {
-      const source = path.join(context.agentDir, name);
-      if (fs.existsSync(source)) {
-        const sourceStat = fs.lstatSync(source);
-        assert(
-          sourceStat.isFile() && !sourceStat.isSymbolicLink(),
-          "profile file is not regular",
-        );
-        const target = path.join(workingProfile, name);
-        fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
-        fs.chmodSync(target, 0o600);
-      }
-    }
-    profileSettingsBytes = fs.readFileSync(
-      path.join(workingProfile, "settings.json"),
-    );
+    const admittedProfile = admitProfile(context.agentDir, workingProfile);
+    profileSettingsBytes = admittedProfile.settingsBytes;
     controlFile = path.join(privateRoot, "probe-control.json");
     auditFile = path.join(evidence, "native-probe-audit.jsonl");
     control("capacity", false);
@@ -295,11 +275,11 @@ const result = await runWithFlow({
     frozen[setupProofPath] = fileHash(setupProofPath);
     matrix.input_hashes = frozen;
     matrix.profile_is_run_owned_copy = true;
-    matrix.source_profile_hashes = profileHashes(context.agentDir);
-    matrix.run_profile_hashes = profileHashes(workingProfile);
+    matrix.source_profile_hashes = admittedProfile.sourceHashes;
+    matrix.run_profile_hashes = admittedProfile.runHashes;
     saveMatrix();
   },
-  async postflight() {
+  async postflight(context) {
     for (const gate of gates) clearInterval(gate.timer);
     assert.deepEqual(
       distributionHashes(path.join(repo, "dist")),
