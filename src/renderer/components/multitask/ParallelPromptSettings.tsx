@@ -3,6 +3,7 @@ import type {
   ParallelWorkerSettings,
 } from "../../../shared/types.js";
 import { modelPickerLabelParts } from "../../modelPickerLabels.js";
+import { thinkingLevelsForModel as sharedThinkingLevelsForModel } from "../../sessionUsageProjection.js";
 import { Menu } from "../ui/Menu.js";
 
 export interface ParallelPromptSettingsProps {
@@ -217,9 +218,5 @@ function thinkingLevelsForModel(
       candidate.id === selected.modelId,
   );
   if (!model) return fallback;
-  if (model.reasoning === false) return ["off"];
-  const mapped = Object.entries(model.thinkingLevelMap ?? {})
-    .filter(([, providerLevel]) => providerLevel !== null)
-    .map(([level]) => level);
-  return mapped.length > 0 ? mapped : fallback;
+  return sharedThinkingLevelsForModel(model, [...fallback]);
 }

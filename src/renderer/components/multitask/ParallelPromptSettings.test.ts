@@ -25,6 +25,21 @@ const model: ChatModelSummary = {
   name: "Claude Sonnet 4.5",
 };
 const selectedModel = { provider: model.provider!, modelId: model.id };
+const nativeSol: ChatModelSummary = {
+  provider: "openai-codex",
+  id: "gpt-5.6-sol",
+  name: "GPT-5.6 Sol",
+  reasoning: true,
+  thinkingLevelMap: {
+    xhigh: "xhigh",
+    max: "max",
+    minimal: "low",
+  },
+};
+const selectedNativeSol = {
+  provider: nativeSol.provider!,
+  modelId: nativeSol.id,
+};
 const modelWithControlCharacters: ChatModelSummary = {
   provider: 'provider\u0000with"quotes',
   id: "model\u0000with\\slashes",
@@ -103,6 +118,10 @@ function selectValue(select: HTMLSelectElement, value: string) {
     select.value = value;
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
+}
+
+function optionValues(select: HTMLSelectElement): string[] {
+  return Array.from(select.options, (option) => option.value);
 }
 
 describe("ParallelPromptSettings", () => {
@@ -202,6 +221,182 @@ describe("ParallelPromptSettings", () => {
       model: undefined,
       thinkingLevel: undefined,
     });
+  });
+
+  it("uses sparse native Sol capabilities for both worker thinking selectors", () => {
+    const { props } = renderSettings({
+      defaults: { model: selectedNativeSol },
+      models: [nativeSol],
+      overrides: { model: selectedNativeSol },
+      thinkingLevels: ["fallback"],
+    });
+    openWorkerSettings();
+
+    const expectedLevels = [
+      "",
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ];
+    const overrideThinking = workerSelect("Worker thinking override");
+    const persistentThinking = workerSelect("Persistent worker thinking");
+    expect(optionValues(overrideThinking)).toEqual(expectedLevels);
+    expect(optionValues(persistentThinking)).toEqual(expectedLevels);
+
+    for (const level of ["low", "medium", "high"]) {
+      selectValue(overrideThinking, level);
+      expect(props.onOverrideThinking).toHaveBeenLastCalledWith(level);
+
+      selectValue(persistentThinking, level);
+      expect(props.onUpdateDefaults).toHaveBeenLastCalledWith({
+        model: selectedNativeSol,
+        thinkingLevel: level,
+      });
+    }
+  });
+
+  it("uses the override and persistent default models independently", () => {
+    const nonReasoningModel: ChatModelSummary = {
+      provider: "test-provider",
+      id: "non-reasoning",
+      name: "Non-reasoning",
+      reasoning: false,
+      thinkingLevelMap: { low: "low", xhigh: "xhigh" },
+    };
+    const selectedNonReasoningModel = {
+      provider: nonReasoningModel.provider!,
+      modelId: nonReasoningModel.id,
+    };
+    const { props } = renderSettings({
+      defaults: { model: selectedNativeSol },
+      models: [nativeSol, nonReasoningModel],
+      overrides: { model: selectedNonReasoningModel },
+    });
+    openWorkerSettings();
+
+    expect(optionValues(workerSelect("Worker thinking override"))).toEqual([
+      "",
+      "off",
+    ]);
+    expect(optionValues(workerSelect("Persistent worker thinking"))).toEqual([
+      "",
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+
+    selectValue(workerSelect("Worker thinking override"), "off");
+    expect(props.onOverrideThinking).toHaveBeenCalledWith("off");
+    selectValue(workerSelect("Persistent worker thinking"), "high");
+    expect(props.onUpdateDefaults).toHaveBeenCalledWith({
+      model: selectedNativeSol,
+      thinkingLevel: "high",
+    });
+  });
+
+  it("excludes explicit null levels and only opts into extended levels", () => {
+    const explicitNullModel: ChatModelSummary = {
+      provider: "test-provider",
+      id: "explicit-null",
+      name: "Explicit null",
+      reasoning: true,
+      thinkingLevelMap: {
+        minimal: null,
+        low: null,
+        high: null,
+        xhigh: null,
+        max: null,
+      },
+    };
+    const standardOnlyModel: ChatModelSummary = {
+      provider: "test-provider",
+      id: "standard-only",
+      name: "Standard only",
+      reasoning: true,
+      thinkingLevelMap: { minimal: "minimal" },
+    };
+    const selectedExplicitNullModel = {
+      provider: explicitNullModel.provider!,
+      modelId: explicitNullModel.id,
+    };
+    const selectedStandardOnlyModel = {
+      provider: standardOnlyModel.provider!,
+      modelId: standardOnlyModel.id,
+    };
+    const { rerender } = renderSettings({
+      defaults: { model: selectedExplicitNullModel },
+      models: [explicitNullModel, standardOnlyModel],
+      overrides: { model: selectedExplicitNullModel },
+      thinkingLevels: ["fallback"],
+    });
+    openWorkerSettings();
+
+    expect(optionValues(workerSelect("Worker thinking override"))).toEqual([
+      "",
+      "off",
+      "medium",
+    ]);
+    expect(optionValues(workerSelect("Persistent worker thinking"))).toEqual([
+      "",
+      "off",
+      "medium",
+    ]);
+
+    rerender({
+      defaults: { model: selectedStandardOnlyModel },
+      overrides: { model: selectedStandardOnlyModel },
+    });
+    expect(optionValues(workerSelect("Worker thinking override"))).toEqual([
+      "",
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(optionValues(workerSelect("Persistent worker thinking"))).toEqual([
+      "",
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+    ]);
+  });
+
+  it("preserves fallback levels for unset and unresolved worker models", () => {
+    const unresolvedModel = { provider: "missing", modelId: "missing" };
+    const { rerender } = renderSettings({
+      models: [],
+      thinkingLevels: [],
+    });
+    openWorkerSettings();
+
+    expect(optionValues(workerSelect("Worker thinking override"))).toEqual([
+      "",
+    ]);
+    expect(optionValues(workerSelect("Persistent worker thinking"))).toEqual([
+      "",
+    ]);
+
+    rerender({
+      defaults: { model: unresolvedModel },
+      overrides: { model: unresolvedModel },
+    });
+    expect(optionValues(workerSelect("Worker thinking override"))).toEqual([
+      "",
+    ]);
+    expect(optionValues(workerSelect("Persistent worker thinking"))).toEqual([
+      "",
+    ]);
   });
 
   it("treats malformed worker model values as no selection", () => {
