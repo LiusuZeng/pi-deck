@@ -83,7 +83,7 @@ function proof() {
     appValidationClaimed: false,
     headlessChecks: {
       windowsHidden: true,
-      nativeDialogsBlocked: true,
+      nativeDialogGuardsInstalled: true,
       nativeInputDelivery: true,
     },
     detachedSession: { pid: 123, sid: 123, pgid: 123 },
@@ -100,6 +100,16 @@ function validate(value) {
     now,
   });
 }
+
+test("proof claims installed dialog guards, never an unexercised real dialog rejection", () => {
+  const value = proof();
+  delete value.headlessChecks.nativeDialogGuardsInstalled;
+  value.headlessChecks.nativeDialogsBlocked = true;
+  assert.throws(() => validate(value));
+  const uninstalled = proof();
+  uninstalled.headlessChecks.nativeDialogGuardsInstalled = false;
+  assert.throws(() => validate(uninstalled));
+});
 
 test("provider-free proof binds exact head, distribution, and inputs", () => {
   assert.strictEqual(validate(proof()).outcome, "passed");

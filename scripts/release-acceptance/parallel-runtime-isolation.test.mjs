@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -12,8 +13,31 @@ import path from "node:path";
 import test from "node:test";
 import {
   makeRunEnvironment,
+  assertIsolatedProfile,
   prepareEvidenceDirectory,
 } from "./parallel-runtime.mjs";
+
+test("normal profiles remain forbidden through a symlinked default directory", (t) => {
+  const root = realpathSync(
+    mkdtempSync(path.join(os.tmpdir(), "profile-default-")),
+  );
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, "actual-agent");
+  mkdirSync(target);
+  mkdirSync(path.join(root, ".pi"));
+  symlinkSync(target, path.join(root, ".pi", "agent"));
+  assert.throws(
+    () => assertIsolatedProfile(target, root),
+    /NORMAL_PROFILE_REFUSED/,
+  );
+  assert.throws(
+    () => assertIsolatedProfile(path.join(target, "nested"), root),
+    /NORMAL_PROFILE_REFUSED/,
+  );
+  assert.doesNotThrow(() =>
+    assertIsolatedProfile(path.join(root, "actual-agent-isolated"), root),
+  );
+});
 
 function environment(root, sourceEnv) {
   return makeRunEnvironment({
@@ -82,7 +106,32 @@ test("run environment is an allowlist with private home and profile roots", () =
     assert.equal(env.TMPDIR, path.join(privateRoot, "tmp"));
     assert.equal(env.TMP, env.TMPDIR);
     assert.equal(env.TEMP, env.TMPDIR);
-    assert.equal(env.PATH, path.dirname(process.execPath));
+    assert.deepEqual(env.PATH.split(path.delimiter), [
+      path.dirname(process.execPath),
+      "/usr/bin",
+      "/bin",
+      "/usr/sbin",
+      "/sbin",
+    ]);
+    assert.ok(
+      !env.PATH.includes("/caller/bin"),
+      "never inherit a caller-controlled search path",
+    );
+    const tools = execFileSync(
+      "/bin/sh",
+      ["-c", "command -v node; command -v sleep; command -v cat"],
+      {
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 1000,
+      },
+    )
+      .trim()
+      .split("\n");
+    assert.equal(tools[0], process.execPath);
+    assert.match(tools[1], /\/sleep$/);
+    assert.match(tools[2], /\/cat$/);
     assert.equal(env.PI_DECK_HOME, path.join(privateRoot, "app-home"));
     assert.equal(
       env.PI_CODING_AGENT_DIR,

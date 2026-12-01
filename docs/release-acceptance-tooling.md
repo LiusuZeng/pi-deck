@@ -23,10 +23,14 @@ provider/auth/profile access. It exercises actual preload delivery, hidden and
 unfocused windows, trusted Chromium-delivered Enter/Space/wheel input, viewport
 screenshots, original IPC response preservation, a controlled owned-main crash,
 hidden relaunch, and a separate clean final close. Trusted Chromium input is not
-proof of physical keyboard/mouse delivery.
+proof of physical keyboard/mouse delivery. The live fixture checks that native
+dialog guards are installed; it does not attempt a native dialog. Blocking and
+audit behavior are exercised separately by the offline mock tests.
 
 `verify:ci` includes this provider-free command in the existing **Verify desktop
-app** contract. The authenticated command below is deliberately excluded.
+app** contract. These `node:test` files are excluded only from Vitest discovery;
+both test runners remain mandatory in `verify:ci`. The authenticated command below
+is deliberately excluded.
 CI failure artifacts retain only this provider-free fixture's diagnostics; no
 provider profiles or authenticated runs enter that artifact path.
 
@@ -69,9 +73,13 @@ those inputs invalidates the proof. A successful provider-free proof is not an
 authenticated acceptance pass.
 
 Only `auth.json`, `settings.json`, and optional `models.json` from the **explicitly
-supplied isolated profile** are copied into a private per-run profile. This avoids
-mutating the caller's settings and excludes installed packages/extensions. The
-native probe extension is an explicit test fixture. Credentials are never printed
+supplied isolated profile** are copied into a private per-run profile. Auth and
+settings must be regular, non-symlink files. Settings that configure external
+packages/extensions are rejected. Native children receive an allowlisted
+environment with run-owned HOME/config/cache/tmp roots, not ambient provider
+credentials or the caller's home/search path. This avoids mutating the caller's
+settings and excludes installed packages/extensions. The native probe extension
+is an explicit test fixture. Credentials are never printed
 or added to the repository. A temporary project/data directory is isolation of
 test data, **not an operating-system security sandbox**.
 

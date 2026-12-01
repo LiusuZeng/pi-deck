@@ -319,7 +319,9 @@ try {
   assert.equal(fs.readFileSync(env.PD_ACCEPT_HEADLESS_AUDIT, "utf8"), "");
   result.headlessChecks = {
     windowsHidden: true,
-    nativeDialogsBlocked: true,
+    // Descriptor/installation checks above, not a claim that a real native
+    // dialog was attempted. Blocking behavior is exercised by offline mocks.
+    nativeDialogGuardsInstalled: true,
     nativeInputDelivery: true,
   };
   result.outcome = "passed";

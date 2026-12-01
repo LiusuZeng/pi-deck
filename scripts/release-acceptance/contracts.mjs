@@ -234,13 +234,13 @@ export function validateProviderFreeProof(
     throw new Error("RELEASE_PROOF_INPUTS_INVALID");
 
   assertExactObject(proof.headlessChecks, [
-    "nativeDialogsBlocked",
+    "nativeDialogGuardsInstalled",
     "nativeInputDelivery",
     "windowsHidden",
   ]);
   if (
     proof.headlessChecks.windowsHidden !== true ||
-    proof.headlessChecks.nativeDialogsBlocked !== true ||
+    proof.headlessChecks.nativeDialogGuardsInstalled !== true ||
     proof.headlessChecks.nativeInputDelivery !== true
   )
     throw new Error("RELEASE_PROOF_HEADLESS_INVALID");

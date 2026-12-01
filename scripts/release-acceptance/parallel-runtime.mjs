@@ -510,7 +510,13 @@ export function makeRunEnvironment({
   );
   return {
     ...locale,
-    PATH: path.dirname(process.execPath),
+    PATH: [
+      path.dirname(process.execPath),
+      "/usr/bin",
+      "/bin",
+      "/usr/sbin",
+      "/sbin",
+    ].join(path.delimiter),
     HOME: path.join(privateRoot, "home"),
     XDG_CONFIG_HOME: path.join(privateRoot, "config"),
     XDG_CACHE_HOME: path.join(privateRoot, "cache"),
@@ -956,9 +962,14 @@ async function assertPostflight(value) {
   )
     throw new Error("SM016_PI_VERSION_CHANGED");
 }
-function assertIsolatedProfile(agentDir) {
-  const normal = path.join(realpathSync(os.homedir()), ".pi", "agent");
-  if (agentDir === normal || agentDir.startsWith(`${normal}${path.sep}`))
+export function assertIsolatedProfile(agentDir, home = os.homedir()) {
+  const normal = path.join(realpathSync(home), ".pi", "agent");
+  const roots = [normal, ...(existsSync(normal) ? [realpathSync(normal)] : [])];
+  if (
+    roots.some(
+      (root) => agentDir === root || agentDir.startsWith(`${root}${path.sep}`),
+    )
+  )
     throw new Error("RELEASE_NORMAL_PROFILE_REFUSED");
 }
 function assertPrivateProfile(agentDir) {
