@@ -23,6 +23,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   acceptanceElectronArgs,
   privateFailureDetails,
@@ -41,6 +42,7 @@ import {
   assertNoTestEnvironment,
   distributionHashes,
 } from "./contracts.mjs";
+import { profileHashes } from "./profile-admission.mjs";
 
 const FLOW_TIMEOUT_MS = 240_000;
 const VERSION_TIMEOUT_MS = 15_000;
@@ -55,6 +57,9 @@ let evidence;
 let summary;
 let stage = "preflight";
 let context;
+// This is deliberately runtime-owned rather than flow-owned: a rejected
+// configure callback must not be able to trigger provider postflight work.
+let admissionComplete = false;
 
 // Reuse the reviewed containment/cleanup code without auto-launch on import.
 let acceptanceFlow;
@@ -132,7 +137,7 @@ async function main() {
     }
   }
   try {
-    if (context) {
+    if (context && admissionComplete) {
       await assertPostflight(context);
       await acceptanceFlow?.postflight?.(context);
     }
@@ -182,6 +187,7 @@ async function main() {
 }
 
 async function run() {
+  admissionComplete = false;
   assertNoTestEnvironment();
   const detachedSession = assertDetachedProcess();
   const args = parseArgs(process.argv.slice(2));
@@ -233,14 +239,12 @@ async function run() {
   // This is an owned, per-run binary. It reads only proc_pidinfo metadata and
   // is hash-verified by both the harness and observer before every snapshot.
   const processHelper = compileProcessSnapshotHelper(privateRoot);
-  const profileSettings = path.join(agentDir, "settings.json");
   const baseline = {
     head: git(repo, ["rev-parse", "HEAD"]),
     packageSha256: sha256(readFileSync(packageJson)),
     mainEntrySha256: sha256(readFileSync(mainEntry)),
     buildManifestSha256: sha256(readFileSync(manifest)),
     piEntrySha256: piHash,
-    profileSettingsSha256: hashOptionalFile(profileSettings),
   };
   context = {
     repo,
@@ -249,7 +253,6 @@ async function run() {
     packageJson,
     mainEntry,
     manifest,
-    profileSettings,
     baseline,
     expectedHead: args.expectedHead,
     expectedPiVersion: args.expectedPiVersion,
@@ -292,6 +295,7 @@ async function run() {
     userData,
     nativeSessions,
   });
+  completeProfileAdmission(context);
   // Establish bounded preflight evidence before the first external process runs.
   summary = {
     schemaVersion: 2,
@@ -311,7 +315,7 @@ async function run() {
       expectedEntrySha256: expectedPiHash,
       entrySha256: piHash,
     },
-    profile: { settingsSha256: baseline.profileSettingsSha256 },
+    profile: { hashes: baseline.profileHashes },
     detachedSession,
     processIdentity: {
       helperSha256: processHelper.sha256,
@@ -347,7 +351,7 @@ async function run() {
       expectedEntrySha256: expectedPiHash,
       entrySha256: piHash,
     },
-    profile: { settingsSha256: baseline.profileSettingsSha256 },
+    profile: { hashes: baseline.profileHashes },
     detachedSession,
     processIdentity: {
       helperSha256: processHelper.sha256,
@@ -946,6 +950,10 @@ function assertPinnedCheckout(repo, expectedHead, packageJson) {
   if (typeof pkg.version !== "string" || !pkg.version)
     throw new Error("SM016_PACKAGE_VERSION_MISSING");
 }
+function completeProfileAdmission(value) {
+  value.baseline.profileHashes = profileHashes(value.agentDir);
+  admissionComplete = true;
+}
 async function assertPostflight(value) {
   assertPinnedCheckout(value.repo, value.expectedHead, value.packageJson);
   if (
@@ -953,8 +961,10 @@ async function assertPostflight(value) {
     sha256(readFileSync(value.manifest)) !==
       value.baseline.buildManifestSha256 ||
     sha256(readFileSync(value.pi)) !== value.baseline.piEntrySha256 ||
-    hashOptionalFile(value.profileSettings) !==
-      value.baseline.profileSettingsSha256
+    !isDeepStrictEqual(
+      profileHashes(value.agentDir),
+      value.baseline.profileHashes,
+    )
   )
     throw new Error("SM016_INPUT_MUTATED");
   if (
@@ -1016,9 +1026,6 @@ export function prepareEvidenceDirectory(value, repo) {
   // Defend against a changed symlink after the prospective check.
   assertOutsideRepository(evidenceBase, canonicalRepo, code);
   return evidenceBase;
-}
-function hashOptionalFile(file) {
-  return existsSync(file) ? sha256(readFileSync(file)) : undefined;
 }
 function git(repo, gitArgs) {
   return execFileSync("git", ["-C", repo, ...gitArgs], {
