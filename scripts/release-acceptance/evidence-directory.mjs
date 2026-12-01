@@ -118,3 +118,23 @@ export function prepareEvidenceDirectory(value, repo, overrides = {}) {
   chmod(root, 0o700);
   return root;
 }
+
+/** Create one new fixed-name child under an already private trusted parent.
+ * Used by the internal proof entry; it never reuses an existing proof directory.
+ * The same owner/ancestor trust contract above applies.
+ */
+export function createEvidenceLeaf(value, repo) {
+  const uid = process.getuid?.();
+  if (typeof value !== "string" || !value || !Number.isInteger(uid))
+    throw invalid();
+  const requested = path.resolve(value);
+  const parent = realpathSync(path.dirname(requested));
+  const leaf = path.join(parent, path.basename(requested));
+  if (isInside(realpathSync(repo), leaf)) throw contained();
+  assertTrustedAncestry(parent, uid, lstatSync);
+  const stat = lstatSync(parent);
+  if (stat.uid !== uid || (stat.mode & 0o777) !== 0o700) throw untrusted();
+  mkdirSync(leaf, { mode: 0o700 });
+  chmodSync(leaf, 0o700);
+  return leaf;
+}

@@ -12,7 +12,37 @@ import {
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { prepareEvidenceDirectory } from "./evidence-directory.mjs";
+import {
+  prepareEvidenceDirectory,
+  createEvidenceLeaf,
+} from "./evidence-directory.mjs";
+
+test("internal proof leaves require trusted parents, no containment, and no reuse", (t) => {
+  const directory = temporaryDirectory(t);
+  const repo = path.join(directory, "repo");
+  const base = path.join(directory, "base");
+  ownerOnly(repo, base);
+  const inside = path.join(repo, "proof");
+  assert.throws(
+    () => createEvidenceLeaf(inside, repo),
+    /EVIDENCE_INSIDE_REPOSITORY/,
+  );
+  assert.equal(existsSync(inside), false);
+  const proof = createEvidenceLeaf(path.join(base, "proof"), repo);
+  assert.equal(lstatSync(proof).mode & 0o777, 0o700);
+  assert.throws(() => createEvidenceLeaf(proof, repo), /EEXIST/);
+  const alias = path.join(base, "alias");
+  symlinkSync(repo, alias);
+  assert.throws(() => createEvidenceLeaf(alias, repo), /EEXIST/);
+  assert.equal(lstatSync(alias).isSymbolicLink(), true);
+  chmodSync(base, 0o755);
+  const rejected = path.join(base, "untrusted-proof");
+  assert.throws(
+    () => createEvidenceLeaf(rejected, repo),
+    /EVIDENCE_BASE_UNTRUSTED/,
+  );
+  assert.equal(existsSync(rejected), false);
+});
 
 function temporaryDirectory(t) {
   const directory = mkdtempSync(

@@ -27,6 +27,8 @@ import {
   PROVIDER_FREE_PROOF_SCHEMA_VERSION,
 } from "./contracts.mjs";
 
+import { createEvidenceLeaf } from "./evidence-directory.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const [repoArg, evidenceArg] = process.argv.slice(2);
 assert(
@@ -47,8 +49,7 @@ const repository = {
   dirty: status.length > 0,
   statusSha256: createHash("sha256").update(status).digest("hex"),
 };
-const evidence = path.resolve(evidenceArg);
-fs.mkdirSync(evidence, { mode: 0o700 });
+const evidence = createEvidenceLeaf(evidenceArg, repo);
 const privateRoot = path.join(evidence, "private");
 const controlFile = path.join(privateRoot, "control.json");
 const auditFile = path.join(evidence, "archive-response-audit.jsonl");

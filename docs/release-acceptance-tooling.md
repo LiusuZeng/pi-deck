@@ -40,6 +40,14 @@ It prints the private evidence directory rather than raw child logs. Use
 `node scripts/release-acceptance/cli.mjs proof --evidence /absolute/private/output`,
 or set `PI_DECK_RELEASE_ACCEPTANCE_OUTPUT` to select an output base. Each invocation
 creates a new private run directory; it never reuses or overwrites a prior run.
+An existing base must be owned by the current user, non-symlink, and mode `0700`.
+One missing base leaf may be created under an existing trusted parent; missing
+ancestor trees are not recursively created. Canonical ancestors must be owned by
+root/current user and not group/world-writable (root-owned sticky system temp
+parents are allowed). These are POSIX UID/mode checks, not an ACL audit: the
+operator must provision a trusted private base without access-granting ACLs and
+keep it and its ancestors stable. Same-UID processes are trusted, not sandboxed;
+there is no atomic-containment claim against a hostile same-UID rename race.
 Standalone proof is allowed on a dirty checkout and does **not** certify the app.
 
 ## Authenticated Parallel acceptance — explicit opt-in

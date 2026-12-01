@@ -43,6 +43,7 @@ import {
   distributionHashes,
 } from "./contracts.mjs";
 import { profileHashes } from "./profile-admission.mjs";
+import { prepareEvidenceDirectory } from "./evidence-directory.mjs";
 
 const FLOW_TIMEOUT_MS = 240_000;
 const VERSION_TIMEOUT_MS = 15_000;
@@ -63,7 +64,7 @@ let admissionComplete = false;
 
 // Reuse the reviewed containment/cleanup code without auto-launch on import.
 let acceptanceFlow;
-export { captureProcess, assertHeadlessElectron };
+export { captureProcess, assertHeadlessElectron, prepareEvidenceDirectory };
 export async function runWithFlow(flow) {
   if (acceptanceFlow) throw new Error("Acceptance runtime is single-use");
   acceptanceFlow = flow;
@@ -181,7 +182,7 @@ async function main() {
   } else if (failure) {
     process.exitCode = 1;
     process.stderr.write(
-      "Parallel release acceptance failed before an evidence directory was created.\n",
+      "Parallel release acceptance failed before runtime evidence was initialized; any setup directories were retained.\n",
     );
   }
 }
@@ -999,34 +1000,6 @@ function assertOutsideRepository(candidate, repo, code) {
   )
     throw new Error(code);
 }
-export function assertProspectiveOutsideRepository(value, repo, code) {
-  const canonicalRepo = realpathSync(repo);
-  let ancestor = path.resolve(value);
-  const suffix = [];
-  // Resolve the nearest existing ancestor before mkdir can follow a symlink
-  // into the checkout. `suffix` is then interpreted relative to that canonical
-  // ancestor, which also covers a non-existent final evidence directory.
-  while (!existsSync(ancestor)) {
-    const parent = path.dirname(ancestor);
-    if (parent === ancestor) throw new Error(`${code}_INVALID`);
-    suffix.unshift(path.basename(ancestor));
-    ancestor = parent;
-  }
-  assertOutsideRepository(
-    path.resolve(realpathSync(ancestor), ...suffix),
-    canonicalRepo,
-    code,
-  );
-}
-export function prepareEvidenceDirectory(value, repo) {
-  const code = "SM016_EVIDENCE_INSIDE_REPOSITORY";
-  const canonicalRepo = realpathSync(repo);
-  assertProspectiveOutsideRepository(value, canonicalRepo, code);
-  const evidenceBase = realpathOrCreateDirectory(value, "--evidence");
-  // Defend against a changed symlink after the prospective check.
-  assertOutsideRepository(evidenceBase, canonicalRepo, code);
-  return evidenceBase;
-}
 function git(repo, gitArgs) {
   return execFileSync("git", ["-C", repo, ...gitArgs], {
     encoding: "utf8",
@@ -1042,12 +1015,6 @@ function realpathFile(value, name) {
   const resolved = path.resolve(value);
   if (!existsSync(resolved) || !statSync(resolved).isFile())
     throw new Error(`${name}_INVALID`);
-  return realpathSync(resolved);
-}
-function realpathOrCreateDirectory(value, name) {
-  const resolved = path.resolve(value);
-  mkdirSync(resolved, { recursive: true, mode: 0o700 });
-  if (!statSync(resolved).isDirectory()) throw new Error(`${name}_INVALID`);
   return realpathSync(resolved);
 }
 function remaining(startedAt) {

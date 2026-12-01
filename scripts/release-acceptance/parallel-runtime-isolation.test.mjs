@@ -159,7 +159,7 @@ test("inside evidence paths are rejected before directory creation, including sy
 
     assert.throws(
       () => prepareEvidenceDirectory(evidence, repo),
-      /SM016_EVIDENCE_INSIDE_REPOSITORY/,
+      /EVIDENCE_INSIDE_REPOSITORY/,
     );
     assert.equal(existsSync(evidence), false, "rejected path was created");
   } finally {
@@ -167,18 +167,18 @@ test("inside evidence paths are rejected before directory creation, including sy
   }
 });
 
-test("a valid outside evidence path is created after prospective containment", () => {
+test("a trusted outside base gets a fresh private run directory", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pi-deck-runtime-path-"));
   try {
     const repo = path.join(root, "checkout");
-    const evidence = path.join(root, "evidence", "new-run");
+    const evidence = path.join(root, "evidence");
     mkdirSync(repo);
 
-    assert.equal(
-      prepareEvidenceDirectory(evidence, repo),
-      realpathSync(evidence),
-    );
-    assert.equal(existsSync(evidence), true);
+    const first = prepareEvidenceDirectory(evidence, repo);
+    const second = prepareEvidenceDirectory(evidence, repo);
+    assert.notEqual(first, second);
+    assert.equal(path.dirname(first), realpathSync(evidence));
+    assert.equal(existsSync(first), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
