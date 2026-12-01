@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  makeRunEnvironment,
+  prepareEvidenceDirectory,
+} from "./parallel-runtime.mjs";
+
+function environment(root, sourceEnv) {
+  return makeRunEnvironment({
+    pi: path.join(root, "pi"),
+    agentDir: path.join(root, "provided-private-agent"),
+    observerLog: path.join(root, "evidence", "rpc-observer.jsonl"),
+    observerRegistry: path.join(root, "private", "observer.jsonl"),
+    allowedTexts: ["controlled acceptance input"],
+    project: path.join(root, "private", "project"),
+    evidenceRoot: path.join(root, "evidence"),
+    privateRoot: path.join(root, "private"),
+    appHome: path.join(root, "private", "app-home"),
+    userData: path.join(root, "private", "user-data"),
+    nativeSessions: path.join(root, "private", "native-sessions"),
+    processHelper: {
+      path: path.join(root, "private", "snapshot"),
+      sha256: "a".repeat(64),
+      root: path.join(root, "private"),
+    },
+    sourceEnv,
+  });
+}
+
+test("run environment is an allowlist with private home and profile roots", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "pi-deck-runtime-env-"));
+  try {
+    const sourceEnv = {
+      LANG: "en_US.UTF-8",
+      HOME: "/caller/home",
+      PATH: "/caller/bin",
+      OPENAI_API_KEY: "secret",
+      ANTHROPIC_API_KEY: "secret",
+      PI_API_KEY: "secret",
+      ARBITRARY_PROVIDER_CREDENTIAL: "secret",
+      NODE_OPTIONS: "--require /caller/unsafe.js",
+      PD_ACCEPT_CONTROL: "/caller/control",
+      UNLISTED_VALUE: "must-not-cross-boundary",
+    };
+    const before = structuredClone(sourceEnv);
+    const env = environment(root, sourceEnv);
+
+    assert.deepEqual(sourceEnv, before, "caller environment was mutated");
+    assert.equal(env.LANG, "en_US.UTF-8");
+    for (const name of [
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "PI_API_KEY",
+      "ARBITRARY_PROVIDER_CREDENTIAL",
+      "NODE_OPTIONS",
+      "PD_ACCEPT_CONTROL",
+      "UNLISTED_VALUE",
+    ])
+      assert.equal(
+        env[name],
+        undefined,
+        `${name} crossed the environment boundary`,
+      );
+    assert.notEqual(env.HOME, sourceEnv.HOME);
+    assert.notEqual(env.PATH, sourceEnv.PATH);
+
+    const privateRoot = path.join(root, "private");
+    assert.equal(env.HOME, path.join(privateRoot, "home"));
+    assert.equal(env.XDG_CONFIG_HOME, path.join(privateRoot, "config"));
+    assert.equal(env.XDG_CACHE_HOME, path.join(privateRoot, "cache"));
+    assert.equal(env.XDG_DATA_HOME, path.join(privateRoot, "data"));
+    assert.equal(env.TMPDIR, path.join(privateRoot, "tmp"));
+    assert.equal(env.TMP, env.TMPDIR);
+    assert.equal(env.TEMP, env.TMPDIR);
+    assert.equal(env.PATH, path.dirname(process.execPath));
+    assert.equal(env.PI_DECK_HOME, path.join(privateRoot, "app-home"));
+    assert.equal(
+      env.PI_CODING_AGENT_DIR,
+      path.join(root, "provided-private-agent"),
+    );
+    assert.equal(
+      env.PI_CODING_AGENT_SESSION_DIR,
+      path.join(privateRoot, "native-sessions"),
+    );
+    assert.equal(env.PD_ACCEPT_ROOT, path.join(root, "evidence"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("inside evidence paths are rejected before directory creation, including symlink ancestors", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "pi-deck-runtime-path-"));
+  try {
+    const repo = path.join(root, "checkout");
+    const outside = path.join(root, "outside");
+    mkdirSync(repo);
+    mkdirSync(outside);
+    symlinkSync(repo, path.join(outside, "checkout-link"));
+    const evidence = path.join(outside, "checkout-link", "new-evidence");
+
+    assert.throws(
+      () => prepareEvidenceDirectory(evidence, repo),
+      /SM016_EVIDENCE_INSIDE_REPOSITORY/,
+    );
+    assert.equal(existsSync(evidence), false, "rejected path was created");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a valid outside evidence path is created after prospective containment", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "pi-deck-runtime-path-"));
+  try {
+    const repo = path.join(root, "checkout");
+    const evidence = path.join(root, "evidence", "new-run");
+    mkdirSync(repo);
+
+    assert.equal(
+      prepareEvidenceDirectory(evidence, repo),
+      realpathSync(evidence),
+    );
+    assert.equal(existsSync(evidence), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

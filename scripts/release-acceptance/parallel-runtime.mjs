@@ -191,12 +191,7 @@ async function run() {
   assertIsolatedProfile(agentDir);
   assertPrivateProfile(agentDir);
   assertOutsideRepository(agentDir, repo, "SM016_PROFILE_INSIDE_REPOSITORY");
-  const evidenceBase = realpathOrCreateDirectory(args.evidence, "--evidence");
-  assertOutsideRepository(
-    evidenceBase,
-    repo,
-    "SM016_EVIDENCE_INSIDE_REPOSITORY",
-  );
+  const evidenceBase = prepareEvidenceDirectory(args.evidence, repo);
   const packageJson = path.join(repo, "package.json");
   const mainEntry = path.join(repo, "dist", "main", "main.js");
   const manifest = path.join(repo, "dist", ".pi-deck-build.json");
@@ -215,6 +210,11 @@ async function run() {
   const appHome = path.join(privateRoot, "app-home");
   const userData = path.join(privateRoot, "user-data");
   const nativeSessions = path.join(privateRoot, "native-sessions");
+  const runHome = path.join(privateRoot, "home");
+  const runConfig = path.join(privateRoot, "config");
+  const runCache = path.join(privateRoot, "cache");
+  const runData = path.join(privateRoot, "data");
+  const runTmp = path.join(privateRoot, "tmp");
   for (const directory of [
     evidence,
     privateRoot,
@@ -222,6 +222,11 @@ async function run() {
     appHome,
     userData,
     nativeSessions,
+    runHome,
+    runConfig,
+    runCache,
+    runData,
+    runTmp,
   ])
     mkdirSync(directory, { recursive: true, mode: 0o700 });
   const canonicalNativeSessions = realpathSync(nativeSessions);
@@ -260,13 +265,15 @@ async function run() {
     privateRoot,
     "observer-owned-processes.jsonl",
   );
-  const launchEnv = productionEnv({
+  const launchEnv = makeRunEnvironment({
     pi,
     agentDir,
     observerLog,
     observerRegistry,
     allowedTexts: [],
     project,
+    evidenceRoot: evidence,
+    privateRoot,
     appHome,
     userData,
     nativeSessions,
@@ -477,42 +484,45 @@ function parseArgs(values) {
   };
 }
 
-function productionEnv({
+export function makeRunEnvironment({
   pi,
   agentDir,
   observerLog,
   observerRegistry,
   allowedTexts,
   project,
+  evidenceRoot,
+  privateRoot,
   appHome,
   userData,
   nativeSessions,
   processHelper,
+  sourceEnv = process.env,
 }) {
-  const env = { ...process.env };
-  for (const name of [
-    "PI_DECK_ENABLE_LEGACY_DELEGATE_BRIDGE",
-    "PI_DECK_BACKEND",
-    "PI_DECK_PI_BINARY",
-    "PI_DECK_PROJECT_CWD",
-    "PI_DECK_HOME",
-    "PI_DECK_USER_DATA_DIR",
-    "PI_CODING_AGENT_DIR",
-    "PI_CODING_AGENT_SESSION_DIR",
-    "PI_DECK_SM016_OBSERVER_REGISTRY",
-    "PI_DECK_SM016_PROCESS_SNAPSHOT",
-    "PI_DECK_SM016_PROCESS_SNAPSHOT_SHA256",
-    "PI_DECK_SM016_PROCESS_SNAPSHOT_ROOT",
-  ])
-    delete env[name];
+  // Native Pi, the version probe, and Electron all receive this same object.
+  // Never clone the caller environment: it may contain provider credentials or
+  // point at the caller's home/profile. Locale is the only ambient input that
+  // is safe and useful to preserve.
+  const locale = Object.fromEntries(
+    ["LANG", "LC_ALL", "LC_CTYPE", "TZ"]
+      .filter((name) => typeof sourceEnv[name] === "string" && sourceEnv[name])
+      .map((name) => [name, sourceEnv[name]]),
+  );
   return {
-    ...env,
-    PD_ACCEPT_ROOT: evidence,
+    ...locale,
+    PATH: path.dirname(process.execPath),
+    HOME: path.join(privateRoot, "home"),
+    XDG_CONFIG_HOME: path.join(privateRoot, "config"),
+    XDG_CACHE_HOME: path.join(privateRoot, "cache"),
+    XDG_DATA_HOME: path.join(privateRoot, "data"),
+    TMPDIR: path.join(privateRoot, "tmp"),
+    TMP: path.join(privateRoot, "tmp"),
+    TEMP: path.join(privateRoot, "tmp"),
+    PD_ACCEPT_ROOT: evidenceRoot,
     PD_ACCEPT_HEADLESS_AUDIT: path.join(
-      evidence,
+      evidenceRoot,
       "headless-policy-audit.jsonl",
     ),
-    PATH: `${path.dirname(process.execPath)}${path.delimiter}${env.PATH ?? ""}`,
     PI_DECK_BACKEND: "real",
     PI_DECK_PI_BINARY: observerPath,
     PI_DECK_PROJECT_CWD: project,
@@ -967,6 +977,34 @@ function assertOutsideRepository(candidate, repo, code) {
       !path.isAbsolute(relative))
   )
     throw new Error(code);
+}
+export function assertProspectiveOutsideRepository(value, repo, code) {
+  const canonicalRepo = realpathSync(repo);
+  let ancestor = path.resolve(value);
+  const suffix = [];
+  // Resolve the nearest existing ancestor before mkdir can follow a symlink
+  // into the checkout. `suffix` is then interpreted relative to that canonical
+  // ancestor, which also covers a non-existent final evidence directory.
+  while (!existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) throw new Error(`${code}_INVALID`);
+    suffix.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+  assertOutsideRepository(
+    path.resolve(realpathSync(ancestor), ...suffix),
+    canonicalRepo,
+    code,
+  );
+}
+export function prepareEvidenceDirectory(value, repo) {
+  const code = "SM016_EVIDENCE_INSIDE_REPOSITORY";
+  const canonicalRepo = realpathSync(repo);
+  assertProspectiveOutsideRepository(value, canonicalRepo, code);
+  const evidenceBase = realpathOrCreateDirectory(value, "--evidence");
+  // Defend against a changed symlink after the prospective check.
+  assertOutsideRepository(evidenceBase, canonicalRepo, code);
+  return evidenceBase;
 }
 function hashOptionalFile(file) {
   return existsSync(file) ? sha256(readFileSync(file)) : undefined;
