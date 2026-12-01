@@ -19,6 +19,7 @@ import {
   withProviderFreeElectron,
   assertHeadlessElectron,
 } from "./parallel-runtime.mjs";
+import { createProviderFreeEnvironment } from "./provider-free-environment.mjs";
 import {
   assertDetachedProcess,
   assertNoTestEnvironment,
@@ -49,12 +50,16 @@ const repository = {
 const evidence = path.resolve(evidenceArg);
 fs.mkdirSync(evidence, { mode: 0o700 });
 const privateRoot = path.join(evidence, "private");
-fs.mkdirSync(privateRoot, { mode: 0o700 });
-for (const name of ["home", "tmp", "user-data"])
-  fs.mkdirSync(path.join(privateRoot, name), { mode: 0o700 });
 const controlFile = path.join(privateRoot, "control.json");
 const auditFile = path.join(evidence, "archive-response-audit.jsonl");
 const releaseFile = path.join(privateRoot, "release");
+const { env } = createProviderFreeEnvironment({
+  evidence,
+  privateRoot,
+  controlFile,
+  auditFile,
+  headlessAuditFile: path.join(evidence, "headless-policy-audit.jsonl"),
+});
 const control = {
   runId: randomUUID(),
   armed: false,
@@ -83,17 +88,6 @@ const result = {
   acceptanceEvidence: false,
   productionAppLoaded: false,
   appValidationClaimed: false,
-};
-const env = {
-  PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`,
-  HOME: path.join(privateRoot, "home"),
-  TMPDIR: path.join(privateRoot, "tmp"),
-  LANG: "en_US.UTF-8",
-  PD_SETUP_HOME: path.join(privateRoot, "user-data"),
-  PD_ACCEPT_ROOT: evidence,
-  PD_ACCEPT_ARCHIVE_CONTROL: controlFile,
-  PD_ACCEPT_ARCHIVE_AUDIT: auditFile,
-  PD_ACCEPT_HEADLESS_AUDIT: path.join(evidence, "headless-policy-audit.jsonl"),
 };
 const rows = () =>
   fs.existsSync(auditFile)
