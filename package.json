@@ -31,6 +31,9 @@
     "test:e2e:headed": "PI_DECK_E2E_HIDE_WINDOWS=0 npm run test:e2e",
     "pretest:e2e:real-smoke": "node scripts/check-macos-gui-launch.mjs",
     "test:e2e:real-smoke": "npm run build && PI_DECK_E2E_REAL_SMOKE=1 playwright test -c e2e/playwright.config.ts e2e/real-pi-smoke.e2e.ts",
+    "test:release-tooling:unit": "node --test scripts/release-acceptance/*.test.mjs scripts/release-acceptance/*.test.cjs && node scripts/release-acceptance/sm016-process-identity-self-test.mjs && node scripts/release-acceptance/sm016-observer-self-test.mjs",
+    "test:release-tooling": "npm run test:release-tooling:unit && node scripts/release-acceptance/cli.mjs proof",
+    "test:acceptance:parallel": "node scripts/release-acceptance/cli.mjs parallel",
     "docs:capture": "npm run build && node scripts/capture-doc-screenshots.mjs",
     "docs:capture:real-workflows": "npm run build && node scripts/capture-real-workflow-screenshots.mjs",
     "docs:render-social-preview": "node scripts/render-social-preview.mjs",
@@ -38,9 +41,9 @@
     "smoke:real": "node scripts/smoke-real-pi.mjs",
     "smoke:real:prompt": "node scripts/smoke-real-pi.mjs --prompt \"Reply with exactly: PI_DECK_REAL_SMOKE_OK\"",
     "lint": "npm run typecheck && npm run check:site",
-    "verify:ci": "npm run format && npm run typecheck && npm test && npm run build && npm run check:built && npm run check:site && npm run smoke:real && npm run test:e2e",
+    "verify:ci": "npm run format && npm run typecheck && npm test && npm run build && npm run check:built && npm run test:release-tooling && npm run check:site && npm run smoke:real && npm run test:e2e",
     "verify:release": "npm run verify:ci && npm run test:e2e:real-smoke",
-    "format": "prettier --check \"index.html\" \"package*.json\" \"*.config.ts\" \"tsconfig*.json\" \"scripts/**/*.mjs\" \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.ts\""
+    "format": "prettier --check \"index.html\" \"package*.json\" \"*.config.ts\" \"tsconfig*.json\" \"scripts/**/*.{mjs,cjs,ts}\" \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.ts\""
   },
   "dependencies": {
     "@dagrejs/dagre": "^3.1.1",
