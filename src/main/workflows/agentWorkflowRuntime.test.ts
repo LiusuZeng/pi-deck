@@ -375,12 +375,20 @@ describe("agentWorkflow occurrence runtime", () => {
       );
 
       expect(run.status).toBe("needsAttention");
-      expect(run.occurrences.filter((item) => item.nodeId === join)).toEqual([
-        expect.objectContaining({
-          status: "failed",
-          error: expect.stringContaining(unavailable),
-        }),
-      ]);
+      const failedJoin = run.occurrences.find((item) => item.nodeId === join)!;
+      expect(failedJoin).toMatchObject({
+        status: "failed",
+        // An empty explicit snapshot is persisted as an unresolved obligation,
+        // rather than allowing retry/prompt fallback to the selected parent.
+        resolvedInputBindings: [],
+        error: expect.stringContaining(unavailable),
+      });
+      expect(() => renderWorkflowOccurrencePrompt(run, failedJoin)).toThrow(
+        "explicit input bindings are unresolved",
+      );
+      expect(() => retryWorkflowOccurrence(run, failedJoin.id, 6)).toThrow(
+        "Workflow input bindings are still unresolved",
+      );
       expect(run.occurrences.some((item) => item.nodeId === unavailable)).toBe(
         false,
       );

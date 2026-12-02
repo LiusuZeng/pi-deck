@@ -1362,26 +1362,50 @@ export class WorkflowOccurrenceScheduler {
           );
         }
         const prompt = renderWorkflowOccurrencePrompt(run, occurrence);
-        run = await this.save(
-          startWorkflowOccurrence(
-            run,
-            occurrence.id,
-            runtimeId,
-            session.state.sessionId,
-            this.now(),
-            sessionFile,
-          ),
-        );
-        if (this.hasStopIntent(run)) {
-          await this.closeAndReleaseQuietly(runtimeId, { claim });
-          return run;
-        }
+        // Own the allocated runtime before committing Running. If notification
+        // fails after that commit, the current durable record still has an
+        // owner that can prompt, receive worker_exit, or be stopped; never
+        // close it as though the start had rolled back.
         owner = {
           runId,
           occurrenceId: occurrence.id,
           claim,
         };
         this.active.set(runtimeId, owner);
+        let startEmissionError: WorkflowPostCommitEmissionError | undefined;
+        try {
+          run = await this.save(
+            startWorkflowOccurrence(
+              run,
+              occurrence.id,
+              runtimeId,
+              session.state.sessionId,
+              this.now(),
+              sessionFile,
+            ),
+          );
+        } catch (error) {
+          if (!(error instanceof WorkflowPostCommitEmissionError)) throw error;
+          // save() records its resolved persist result before emit(). Verify
+          // that exact current durable transition rather than reconstructing
+          // one from the stale ready snapshot.
+          const committed = this.runs.get(runId);
+          const committedOccurrence = committed?.occurrences.find(
+            (item) => item.id === occurrence.id,
+          );
+          if (
+            !committed ||
+            committedOccurrence?.status !== "running" ||
+            committedOccurrence.runtimeId !== runtimeId
+          )
+            throw error;
+          run = committed;
+          startEmissionError = error;
+        }
+        if (this.hasStopIntent(run)) {
+          await this.closeActiveRuntime(runtimeId, owner);
+          return run;
+        }
         const node = run.definition.nodes.find(
           (item) => item.id === occurrence.nodeId,
         );
@@ -1408,7 +1432,17 @@ export class WorkflowOccurrenceScheduler {
         }
         if (this.active.get(runtimeId) !== owner) return run;
         await this.dependencies.prompt(runtimeId, prompt);
+        // The prompt is now owned and cancellable. Report the lost start
+        // notification without abandoning the committed Running occurrence.
+        if (startEmissionError) throw startEmissionError;
       } catch (error) {
+        if (
+          error instanceof WorkflowPostCommitEmissionError &&
+          runtimeId &&
+          owner &&
+          this.active.get(runtimeId) === owner
+        )
+          throw error;
         if (runtimeId) {
           if (owner) await this.closeActiveRuntime(runtimeId, owner);
           else await this.closeAndReleaseQuietly(runtimeId, { claim });

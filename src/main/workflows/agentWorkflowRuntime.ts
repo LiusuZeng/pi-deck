@@ -287,7 +287,11 @@ export function retryWorkflowOccurrence(
   if (isCompletedFanoutAny(parentBeforeRetry, parentNode))
     throw new Error("Cannot retry a child after its fan-out owner completed.");
   const retry = {
-    ...newOccurrence(retryCreationSnapshot(prior), now, highestAttempt + 1),
+    ...newOccurrence(
+      retryCreationSnapshot(run, prior),
+      now,
+      highestAttempt + 1,
+    ),
     // Human checkpoints never enter scheduler admission. Retain the
     // checkpoint status so an explicit Stop -> Retry remains answerable.
     ...(workflowNode.role === "human" ? {} : { status: retryStatus }),
@@ -639,6 +643,11 @@ function route(
               creationSnapshot(target, {
                 parentOccurrenceIds: [source.id],
                 context: [],
+                // An empty explicit snapshot is a durable unresolved-input
+                // obligation. It is deliberately distinct from an unbound
+                // node (which leaves this field undefined), so retries and
+                // prompt rendering cannot inherit an incidental parent.
+                resolvedInputBindings: [],
                 iteration: 1,
               }),
               now,
@@ -694,25 +703,64 @@ function creationSnapshot(
 /** Copy every creation-time input from the replaced attempt, and nothing that
  * belongs to that attempt's execution. This is the sole retry clone boundary. */
 function retryCreationSnapshot(
+  run: WorkflowRoleRun,
   prior: WorkflowOccurrence,
 ): WorkflowOccurrenceCreationSnapshot {
+  const target = node(run.definition, prior.nodeId);
+  let resolvedInputBindings = prior.resolvedInputBindings;
+  let parentOccurrenceIds = [...prior.parentOccurrenceIds];
+  if (
+    target.inputBindings !== undefined &&
+    !hasCompleteBindingSnapshot(target, prior)
+  ) {
+    // Failed activated joins retain an empty snapshot as an obligation, not a
+    // runnable partial child. A retry may only re-resolve it from this exact
+    // iteration/container lineage; it can never borrow a direct parent.
+    const scope = bindingScopeForOccurrence(run, prior);
+    if (!bindingsAreReady(run, prior.nodeId, scope))
+      throw new Error(
+        "Workflow input bindings are still unresolved for this execution lineage.",
+      );
+    resolvedInputBindings = resolveInputBindings(run, prior.nodeId, scope);
+    parentOccurrenceIds = uniqueIds([
+      ...parentOccurrenceIds,
+      ...bindingSourceOccurrenceIds(resolvedInputBindings),
+    ]);
+  }
   return {
     nodeId: prior.nodeId,
     role: prior.role,
     ...(prior.parentOrchestratorRunId
       ? { parentOrchestratorRunId: prior.parentOrchestratorRunId }
       : {}),
-    parentOccurrenceIds: [...prior.parentOccurrenceIds],
+    parentOccurrenceIds,
     context: [...prior.context],
-    ...(prior.resolvedInputBindings
+    ...(resolvedInputBindings !== undefined
       ? {
-          resolvedInputBindings: prior.resolvedInputBindings.map((binding) => ({
+          resolvedInputBindings: resolvedInputBindings.map((binding) => ({
             ...binding,
           })),
         }
       : {}),
     iteration: prior.iteration,
   };
+}
+
+function hasCompleteBindingSnapshot(
+  target: AgentWorkflowNode,
+  occurrence: WorkflowOccurrence,
+): boolean {
+  if (target.inputBindings === undefined) return true;
+  const resolved = occurrence.resolvedInputBindings;
+  return (
+    resolved !== undefined &&
+    resolved.length === target.inputBindings.length &&
+    resolved.every(
+      (binding, index) =>
+        binding.sourceNodeId === target.inputBindings![index]?.sourceNodeId &&
+        binding.sourceValue === target.inputBindings![index]?.sourceValue,
+    )
+  );
 }
 
 function newOccurrence(
@@ -794,6 +842,30 @@ function bindingScope(
     ...(fanoutOrchestratorRunId ? { fanoutOrchestratorRunId } : {}),
     iteration,
   };
+}
+
+function bindingScopeForOccurrence(
+  run: WorkflowRoleRun,
+  occurrence: WorkflowOccurrence,
+): BindingScope {
+  // A routed fan-out successor has the completed container as a direct parent,
+  // rather than as parentOrchestratorRunId. Retain that immutable container
+  // when retrying an unresolved legacy/failed snapshot.
+  const fanoutParent = occurrence.parentOccurrenceIds
+    .map((id) => run.occurrences.find((item) => item.id === id))
+    .find((parent) => {
+      if (!parent || parent.role !== "orchestrator") return false;
+      const parentNode = node(run.definition, parent.nodeId);
+      return (
+        parentNode.role === "orchestrator" &&
+        parentNode.config.mode === "fanout"
+      );
+    });
+  return bindingScope(
+    occurrence.parentOrchestratorRunId,
+    occurrence.iteration,
+    fanoutParent?.id,
+  );
 }
 
 function bindingCandidates(
