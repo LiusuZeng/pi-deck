@@ -8,6 +8,7 @@ import type {
   SavedAnswerDetail,
   WorkspaceRef,
 } from "../../shared/types.js";
+import { resetOutputReviewDraftsForTesting } from "../outputReviewDrafts.js";
 import { SavedAnswers } from "./SavedAnswers.js";
 
 (
@@ -144,7 +145,11 @@ function setFeedback(value: string): void {
     throw new Error("Review feedback is unavailable");
   }
   act(() => {
-    feedback.value = value;
+    const valueSetter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+    valueSetter?.call(feedback, value);
     feedback.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
@@ -162,6 +167,11 @@ function selectAllWorkspaces(): void {
 }
 
 beforeEach(() => {
+  resetOutputReviewDraftsForTesting();
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: vi.fn(() => Promise.resolve()) },
+  });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -302,6 +312,193 @@ describe("SavedAnswers review mutations", () => {
 
     expect(list).toHaveBeenCalledWith({});
     expect(list).not.toHaveBeenCalledWith({ workspaceId: "workspace-a" });
+  });
+
+  it("does not let a stale Reveal rejection affect B", async () => {
+    const reveal = deferred<{ revealed: true }>();
+    installApi({ reveal: vi.fn(() => reveal.promise) });
+
+    render("output-a");
+    await flush();
+    click("Reveal files");
+    render(undefined);
+    await flush();
+    render("output-b");
+    await flush();
+
+    await act(async () => {
+      reveal.reject(new Error("A reveal failed"));
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(container?.querySelector("h1")?.textContent).toBe("Output B");
+    expect(container?.querySelector("[role=alert]")).toBeNull();
+  });
+
+  it("does not let a stale Reveal completion enable B's pending review", async () => {
+    const reveal = deferred<{ revealed: true }>();
+    const review = deferred<SavedAnswerDetail>();
+    installApi({
+      reveal: vi.fn(() => reveal.promise),
+      review: vi.fn(() => review.promise),
+    });
+
+    render("output-a");
+    await flush();
+    click("Reveal files");
+    render(undefined);
+    await flush();
+    render("output-b");
+    await flush();
+    click("Accept");
+
+    await act(async () => {
+      reveal.resolve({ revealed: true });
+      await reveal.promise;
+    });
+    await flush();
+
+    expect(
+      Array.from(container?.querySelectorAll("button") ?? []).find(
+        (candidate) => candidate.textContent === "Accept",
+      )?.disabled,
+    ).toBe(true);
+  });
+
+  it("keeps drafts per revision and output across detail navigation", async () => {
+    installApi({});
+    render("output-a");
+    await flush();
+    setFeedback("Revision one draft");
+    click("Revision 2Unreviewed");
+    await flush();
+    setFeedback("Revision two draft");
+    click("Revision 1Unreviewed");
+    await flush();
+    expect(container?.querySelector("textarea")?.value).toBe(
+      "Revision one draft",
+    );
+
+    render("output-b");
+    await flush();
+    setFeedback("Output B draft");
+    render("output-a");
+    await flush();
+    expect(container?.querySelector("textarea")?.value).toBe(
+      "Revision one draft",
+    );
+  });
+
+  it("retains drafts after the detail component remounts", async () => {
+    installApi({});
+    render("output-a");
+    await flush();
+    setFeedback("Draft through remount");
+    act(() => root?.unmount());
+    root = createRoot(container!);
+    render("output-a");
+    await flush();
+
+    expect(container?.querySelector("textarea")?.value).toBe(
+      "Draft through remount",
+    );
+  });
+
+  it("does not clear newer same-revision feedback after review succeeds", async () => {
+    const review = deferred<SavedAnswerDetail>();
+    installApi({ review: vi.fn(() => review.promise) });
+    render("output-a");
+    await flush();
+    setFeedback("Submitted draft");
+    click("Add note");
+    setFeedback("Newer draft");
+
+    await act(async () => {
+      review.resolve(detail("output-a"));
+      await review.promise;
+    });
+    await flush();
+
+    expect(container?.querySelector("textarea")?.value).toBe("Newer draft");
+  });
+
+  it("retains feedback after review failure", async () => {
+    const review = deferred<SavedAnswerDetail>();
+    installApi({ review: vi.fn(() => review.promise) });
+    render("output-a");
+    await flush();
+    setFeedback("Keep this draft");
+    click("Add note");
+
+    await act(async () => {
+      review.reject(new Error("review failed"));
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(container?.querySelector("textarea")?.value).toBe("Keep this draft");
+  });
+
+  it("copies the selected historical revision and scopes delayed feedback", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    installApi({});
+    render("output-a");
+    await flush();
+    click("Revision 2Unreviewed");
+    await flush();
+    click("Copy text");
+    await flush();
+
+    expect(writeText).toHaveBeenCalledWith("Content for output-a revision 2");
+    expect(container?.textContent).toContain("Copied output text.");
+  });
+
+  it("disables copy for a damaged selected revision", async () => {
+    const damaged = detail("output-a");
+    damaged.revisions = damaged.revisions.map((revision, index) =>
+      index === 0 ? { ...revision, integrity: "damaged" } : revision,
+    );
+    installApi({ read: vi.fn(() => Promise.resolve(damaged)) });
+    render("output-a");
+    await flush();
+
+    expect(
+      Array.from(container?.querySelectorAll("button") ?? []).find(
+        (candidate) => candidate.textContent === "Copy text",
+      )?.disabled,
+    ).toBe(true);
+  });
+
+  it("keeps drafts and current detail clean when clipboard fails after navigation", async () => {
+    const copy = deferred<void>();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(() => copy.promise) },
+    });
+    installApi({});
+    render("output-a");
+    await flush();
+    setFeedback("A draft");
+    click("Copy text");
+    render("output-b");
+    await flush();
+
+    await act(async () => {
+      copy.reject(new Error("clipboard denied"));
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(container?.querySelector("h1")?.textContent).toBe("Output B");
+    expect(container?.textContent).not.toContain("clipboard denied");
+    render("output-a");
+    await flush();
+    expect(container?.querySelector("textarea")?.value).toBe("A draft");
   });
 
   it("does not refresh state after unmounting during a review", async () => {
