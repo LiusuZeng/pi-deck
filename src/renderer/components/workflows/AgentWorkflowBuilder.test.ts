@@ -483,6 +483,66 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     });
   });
 
+  it("keeps input bindings editable while an unrelated incomplete decision blocks strict saving", async () => {
+    const definition = addRole(
+      defaultAgentWorkflowDefinition(),
+      "worker",
+    ).definition;
+    const [a, b] = definition.nodes;
+    definition.nodes = [
+      { ...a!, name: "A" },
+      { ...b!, name: "B" },
+    ];
+    definition.relationships = [
+      {
+        id: crypto.randomUUID(),
+        from: a!.id,
+        to: { nodeId: b!.id },
+      },
+    ];
+    expect(validateJsonDraft(definitionJson(definition)).definition).toEqual(
+      definition,
+    );
+
+    const onSave = render(vi.fn(), { initialDefinition: definition });
+    click("+ Add step");
+    click("Add decisionDecision");
+
+    const card = (name: string) =>
+      [
+        ...container!.querySelectorAll<HTMLButtonElement>(
+          ".agent-workflow-step-card",
+        ),
+      ].find(
+        (element) => element.querySelector("strong")?.textContent === name,
+      )!;
+    act(() => card("B").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      '[aria-label="Use A final output as input"]',
+    )!;
+    expect(input).not.toBeNull();
+    act(() => input.click());
+    expect(input.checked).toBe(true);
+    act(() => input.click());
+    expect(input.checked).toBe(false);
+
+    await act(async () => click("Save workflow"));
+    expect(onSave).not.toHaveBeenCalled();
+
+    click("BUILD");
+    act(() => card("New decision").click());
+    select("True destination", "end:completed");
+    select("False destination", "end:rejected");
+    act(() => card("B").click());
+    select(
+      "Choose the next workflow step",
+      card("New decision").dataset.workflowNodeId!,
+    );
+
+    await act(async () => click("Save workflow"));
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
   it("generates a UUID relationship ID when a route is added", async () => {
     const onSave = render();
     click("+ Add step");

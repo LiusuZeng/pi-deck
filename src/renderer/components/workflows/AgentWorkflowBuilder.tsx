@@ -639,15 +639,14 @@ export function AgentWorkflowBuilder(props: {
     } as AgentWorkflowNode);
   };
   const canSetInputBinding = (sourceNodeId: string, checked: boolean) =>
-    validateJsonDraft(
-      definitionJson(inputBindingDefinition(sourceNodeId, checked)),
-    ).definition !== undefined;
+    validateBuildDraft(inputBindingDefinition(sourceNodeId, checked))
+      .repairable;
   const inputSourceOptions = topLevel.filter(
     (node) => node.id !== selected.id && canSetInputBinding(node.id, true),
   );
   const setInputBinding = (sourceNodeId: string, checked: boolean) => {
     const next = inputBindingDefinition(sourceNodeId, checked);
-    if (validateJsonDraft(definitionJson(next)).definition) update(next);
+    if (validateBuildDraft(next).repairable) update(next);
   };
   return (
     <div className="agent-workflow-builder">
