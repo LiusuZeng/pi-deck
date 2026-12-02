@@ -3593,9 +3593,14 @@ test("scrollbar navigation releases follow and reacquires only toward the end", 
     );
     expectTimelineReaderKeptPosition(readerGrowth);
 
-    // Stop within the app's bottom threshold instead of aiming at the final
-    // sub-pixel of the track; bottom-follow completes the gesture.
-    await dragBrowserScrollbarTo(0.98);
+    // Aim 32 content pixels from the end, safely inside the app's 80px
+    // threshold even after native thumb rounding. A fixed 98% target can stop
+    // outside that threshold as transcript/viewport geometry changes (CI
+    // measured 89px remaining), which correctly does not reacquire follow.
+    const towardEndGeometry = await readScrollbarGeometry();
+    await dragBrowserScrollbarTo(
+      Math.max(0, 1 - 32 / towardEndGeometry.maxScrollTop),
+    );
     await expectTimelineAtBottom(timeline);
     const followedGrowth = await appendTimelineGrowthAndSample(
       timeline,

@@ -4406,14 +4406,11 @@ body {
   animation: status-message-dismiss 180ms ease 5s forwards;
 }
 
+/* Keep the reserved row stable: dismissal must not move the reader's
+   transcript or change native scrollbar geometry mid-gesture. */
 @keyframes status-message-dismiss {
   to {
     visibility: hidden;
-    max-height: 0;
-    border-top-width: 0;
-    border-bottom-width: 0;
-    padding-top: 0;
-    padding-bottom: 0;
     opacity: 0;
   }
 }

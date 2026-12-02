@@ -47,7 +47,16 @@ it("keeps timed status in workspace flow rather than over action surfaces", () =
   );
   expect(statusRule).not.toContain("position: fixed;");
   expect(statusRule).toContain("text-overflow: ellipsis;");
-  expect(styles).toContain("max-height: 0;");
+  const dismissal = styles.slice(
+    styles.indexOf("@keyframes status-message-dismiss"),
+    styles.indexOf(
+      ".starter-page {",
+      styles.indexOf("@keyframes status-message-dismiss"),
+    ),
+  );
+  expect(dismissal).toContain("visibility: hidden;");
+  expect(dismissal).toContain("opacity: 0;");
+  expect(dismissal).not.toMatch(/(?:height|padding|border)/);
 });
 
 it("spins active Work row icons and disables the animation for reduced motion", () => {

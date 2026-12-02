@@ -86,6 +86,32 @@ test("timed workflow status never overlaps Save or Cancel at supported widths", 
       await expect(
         page.getByRole("button", { name: /New workflow/i }),
       ).toBeVisible();
+
+      // Timed dismissal must not resize the active surface. Collapsing this
+      // row changed timeline scroll positions and native scrollbar hit targets.
+      const dismissal = await toast.evaluate(async (element) => {
+        const surface = document.querySelector(".workflow-surface");
+        if (!surface) throw new Error("Missing workflow surface");
+        const bounds = () => {
+          const rect = surface.getBoundingClientRect();
+          return { top: rect.top, height: rect.height };
+        };
+        const before = bounds();
+        const focused = document.activeElement;
+        for (const animation of element.getAnimations()) animation.finish();
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve()),
+        );
+        return {
+          before,
+          after: bounds(),
+          visibility: getComputedStyle(element).visibility,
+          focusUnchanged: document.activeElement === focused,
+        };
+      });
+      expect(dismissal.visibility).toBe("hidden");
+      expect(dismissal.after).toEqual(dismissal.before);
+      expect(dismissal.focusUnchanged).toBe(true);
     }
   } finally {
     await app.close();
