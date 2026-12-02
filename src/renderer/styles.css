@@ -3180,6 +3180,15 @@ h3 {
   text-align: center;
 }
 
+.activity-inbox-empty--first-run {
+  max-width: 480px;
+}
+
+.activity-inbox-empty--first-run .activity-inbox-empty-action {
+  min-height: 42px;
+  padding-inline: 18px;
+}
+
 .activity-inbox-empty h2 {
   margin-bottom: 5px;
   color: var(--color-text-strong);

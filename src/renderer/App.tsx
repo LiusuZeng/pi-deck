@@ -1372,6 +1372,8 @@ const fakeAttachmentFixture: AttachmentDraft[] = [
 
 export function App(): ReactElement {
   const [loadState, setLoadState] = useState<LoadState>({ state: "loading" });
+  const [activityDiscoverySettled, setActivityDiscoverySettled] =
+    useState(false);
   const [backendMode, setBackendMode] = useState<BackendMode>("real");
   const [sessions, setSessions] = useState<SessionViewModel[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState("");
@@ -2516,6 +2518,8 @@ export function App(): ReactElement {
             `Saved-session refresh failed: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+      } finally {
+        if (canReportRefresh()) setActivityDiscoverySettled(true);
       }
     }
 
@@ -2705,6 +2709,7 @@ export function App(): ReactElement {
         setAppearanceTheme(bootstrap.settings.theme);
 
         if (bootstrap.backendMode === "real") {
+          setActivityDiscoverySettled(false);
           startProjectModelDiscovery(
             bootstrapWorkspace.id,
             modelDiscoveryRequestForWorkspace(bootstrapWorkspace),
@@ -2724,6 +2729,8 @@ export function App(): ReactElement {
               );
             });
           });
+        } else {
+          setActivityDiscoverySettled(true);
         }
       } catch (error) {
         if (!disposed) {
@@ -8315,6 +8322,10 @@ export function App(): ReactElement {
               onScopeChange={handleActivityScopeChange}
               onOpenActivityItem={handleOpenActivityItem}
               onNewSession={() => void handleNewSession()}
+              discoverySettled={activityDiscoverySettled}
+              hasSavedSessions={sessions.some(
+                (session) => !session.draftSession,
+              )}
               openAiCodexAuthRequiredCount={openAiCodexAuthRequiredCount}
               onRepairOpenAiCodexAuth={() => void handleOpenPiCodexLogin()}
             />

@@ -168,6 +168,10 @@ export interface ActivityInboxProps {
   onSearchQueryChange?: (query: string) => void;
   /** Optional for compatibility with pre-CTA embedders. */
   onNewSession?: () => void;
+  /** Discovery must settle before an empty All Work surface is simplified. */
+  discoverySettled?: boolean;
+  /** Saved idle sessions remain discoverable outside the activity projection. */
+  hasSavedSessions?: boolean;
   openAiCodexAuthRequiredCount?: number;
   onRepairOpenAiCodexAuth?: () => void;
 }
@@ -185,6 +189,8 @@ export function ActivityInbox({
   searchQuery = "",
   onSearchQueryChange = () => undefined,
   onNewSession,
+  discoverySettled = true,
+  hasSavedSessions = false,
   openAiCodexAuthRequiredCount = 0,
   onRepairOpenAiCodexAuth,
 }: ActivityInboxProps) {
@@ -266,6 +272,16 @@ export function ActivityInbox({
   );
   const showWorkspaceControls = workspaces.length > 0;
   const showWorkspaceContext = scope.type === "all" && workspaces.length > 0;
+  // Only simplify the first-run All Work surface once discovery has finished
+  // and there is no saved idle session whose sidebar entry still matters.
+  const showGenuinelyEmptyAllWork =
+    discoverySettled &&
+    openAiCodexAuthRequiredCount === 0 &&
+    !hasSavedSessions &&
+    scope.type === "all" &&
+    selectedFilter === "all" &&
+    !searchActive &&
+    availableCount === 0;
 
   return (
     <main
@@ -399,63 +415,67 @@ export function ActivityInbox({
         Current scope: {scopeLabel}.
       </span>
 
-      <div className="activity-inbox-search">
-        <label htmlFor="activity-inbox-search">Search Work</label>
-        <div className="activity-inbox-search-control">
-          <input
-            aria-controls="activity-inbox-content"
-            ref={searchInputRef}
-            aria-describedby="activity-inbox-scope-status"
-            id="activity-inbox-search"
-            onChange={(event) => onSearchQueryChange(event.target.value)}
-            placeholder="Search title or workspace"
-            type="search"
-            value={searchQuery}
-          />
-          {searchQuery.length > 0 ? (
-            <button onClick={clearSearch} type="button">
-              Clear search
-            </button>
-          ) : null}
-        </div>
-      </div>
+      {!showGenuinelyEmptyAllWork ? (
+        <>
+          <div className="activity-inbox-search">
+            <label htmlFor="activity-inbox-search">Search Work</label>
+            <div className="activity-inbox-search-control">
+              <input
+                aria-controls="activity-inbox-content"
+                ref={searchInputRef}
+                aria-describedby="activity-inbox-scope-status"
+                id="activity-inbox-search"
+                onChange={(event) => onSearchQueryChange(event.target.value)}
+                placeholder="Search title or workspace"
+                type="search"
+                value={searchQuery}
+              />
+              {searchQuery.length > 0 ? (
+                <button onClick={clearSearch} type="button">
+                  Clear search
+                </button>
+              ) : null}
+            </div>
+          </div>
 
-      <div
-        aria-controls="activity-inbox-content"
-        aria-describedby="activity-inbox-scope-status"
-        aria-label="Filter Work by status"
-        className="activity-inbox-filters"
-        role="group"
-      >
-        <button
-          aria-pressed={selectedFilter === "all"}
-          className="activity-inbox-filter"
-          onClick={() => onSelectedFilterChange("all")}
-          type="button"
-        >
-          <span>All</span>
-          <span className="activity-inbox-filter-count">
-            {searchedItems.length}
-          </span>
-        </button>
-        {ACTIVITY_STATUSES.map((kind) => {
-          const meta = ACTIVITY_META[kind];
-          return (
+          <div
+            aria-controls="activity-inbox-content"
+            aria-describedby="activity-inbox-scope-status"
+            aria-label="Filter Work by status"
+            className="activity-inbox-filters"
+            role="group"
+          >
             <button
-              aria-pressed={selectedFilter === kind}
+              aria-pressed={selectedFilter === "all"}
               className="activity-inbox-filter"
-              key={kind}
-              onClick={() => onSelectedFilterChange(kind)}
+              onClick={() => onSelectedFilterChange("all")}
               type="button"
             >
-              <span>{meta.label}</span>
+              <span>All</span>
               <span className="activity-inbox-filter-count">
-                {counts[kind]}
+                {searchedItems.length}
               </span>
             </button>
-          );
-        })}
-      </div>
+            {ACTIVITY_STATUSES.map((kind) => {
+              const meta = ACTIVITY_META[kind];
+              return (
+                <button
+                  aria-pressed={selectedFilter === kind}
+                  className="activity-inbox-filter"
+                  key={kind}
+                  onClick={() => onSelectedFilterChange(kind)}
+                  type="button"
+                >
+                  <span>{meta.label}</span>
+                  <span className="activity-inbox-filter-count">
+                    {counts[kind]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </>
+      ) : null}
 
       <p
         aria-live="polite"
@@ -469,6 +489,7 @@ export function ActivityInbox({
         {visibleItems.length === 0 ? (
           <EmptyState
             filter={selectedFilter}
+            genuinelyEmptyAllWork={showGenuinelyEmptyAllWork}
             {...(onNewSession === undefined ? {} : { onNewSession })}
             {...(searchActive ? { searchQuery } : {})}
             scopeLabel={scopeLabel}
@@ -494,11 +515,13 @@ export function ActivityInbox({
 
 function EmptyState({
   filter,
+  genuinelyEmptyAllWork,
   onNewSession,
   scopeLabel,
   searchQuery,
 }: {
   filter: ActivityInboxFilter;
+  genuinelyEmptyAllWork: boolean;
   onNewSession?: () => void;
   scopeLabel: string;
   searchQuery?: string;
@@ -511,7 +534,9 @@ function EmptyState({
       : `No ${ACTIVITY_META[filter].emptyLabel.toLowerCase()} work in ${scopeLabel}.`;
 
   return (
-    <div className="activity-inbox-empty">
+    <div
+      className={`activity-inbox-empty${genuinelyEmptyAllWork ? " activity-inbox-empty--first-run" : ""}`}
+    >
       <h2>
         {searching
           ? "No search matches"
