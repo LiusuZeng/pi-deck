@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "status": "preparation_only_not_release_certification",
+  "prepared_on": "2026-12-02",
+  "intended_publication_date": "2026-12-02",
+  "repository": "LiusuZeng/pi-deck",
+  "version": "0.6.6",
+  "proposed_tag": "v0.6.6",
+  "previous_published_tag": "v0.6.5",
+  "previous_published_sha": "15c528e3f4ae18c1128a6ae74d062131fd5d7422",
+  "included_prs_since_previous_tag": [235, 250],
+  "closed_review_issues": [
+    236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249
+  ],
+  "code_baseline": {
+    "sha": "b0d5067212d6fb1a9279d2bc607b8ff2f689235d",
+    "tree": "0e2aa02fb247d96196e59ed594ef6d17020b5bee",
+    "main_ci_run": 46940769159,
+    "main_ci_url": "https://github.com/LiusuZeng/pi-deck/actions/runs/46940769159",
+    "observed_conclusion": "success",
+    "certifies_release_preparation_commit": false
+  },
+  "final_candidate": {
+    "sha": null,
+    "tree": null,
+    "pr_ci_run": null,
+    "main_ci_run": null,
+    "verify_release_result": "not_run",
+    "sm016_result": "not_run",
+    "parallel_acceptance_result": "not_run",
+    "visual_acceptance_result": "not_run",
+    "immutable_evidence_url": null
+  },
+  "required_ci": {
+    "workflow_id": 340414574,
+    "workflow_name": "CI",
+    "workflow_path": ".github/workflows/ci.yml",
+    "main_event": "push",
+    "main_branch": "main",
+    "check_name": "Verify desktop app",
+    "check_app_id": 15368,
+    "strict_current_base": true,
+    "normal_reviewed_pr_merge": true,
+    "admin_bypass_allowed": false
+  },
+  "version_markers": {
+    "package.json": "version",
+    "package-lock.json": ["version", "packages[\"\"].version"],
+    "site/index.html": "data-release-version"
+  },
+  "artifacts": {
+    "notes": "docs/reviews/v0.6.6-github-release-notes.md",
+    "changelog": "CHANGELOG.md",
+    "readiness": "docs/reviews/v0.6.6-release-readiness.md",
+    "checklist": "docs/release-checklist.md",
+    "smoke_matrix": "docs/real-pi-smoke-test-matrix.md",
+    "acceptance_tooling": "docs/release-acceptance-tooling.md",
+    "site": "site/index.html",
+    "operator_evidence": "external_not_tracked"
+  },
+  "release_gate": {
+    "command": ["npm", "run", "verify:release"],
+    "requires_macos_gui_and_authenticated_provider_approval": true,
+    "approval_status": "requested_not_yet_granted",
+    "pi_cli_version": "0.85.0",
+    "node_requirement": ">=22.12.0",
+    "ci_node_major": 22,
+    "skipped_authenticated_tests_are_success": false,
+    "additional_acceptance": [
+      "SM-016 authenticated Steer and Follow-up evidence",
+      "production Parallel routing, privacy, capacity, retry, restart and archive contract",
+      "candidate-specific workflow/configuration/Outputs/session-summary/menu/Work acceptance",
+      "screenshots, traces and HTML reports, including failure/retry disposition"
+    ]
+  },
+  "open_decisions": [
+    {
+      "decision": "publication_date_final_public_wording_and_candidate_freeze",
+      "status": "pending_final_confirmation"
+    },
+    {
+      "decision": "github_prerelease_and_latest_flags",
+      "status": "pending_owner_confirmation",
+      "proposed_prerelease": false,
+      "proposed_latest_on_publication": true
+    },
+    {
+      "decision": "tag_and_publication_approval",
+      "status": "not_granted_by_preparation_request"
+    }
+  ],
+  "distribution": {
+    "source_only": true,
+    "platform": "macOS",
+    "packaged_installer": false,
+    "signed_or_notarized": false,
+    "npm_publication": false,
+    "automatic_tag_and_release_creation": false
+  },
+  "pages": {
+    "workflow_path": ".github/workflows/pages.yml",
+    "public_url": "https://liusuzeng.github.io/pi-deck/",
+    "tag_triggers_deployment": false,
+    "deployment_confirmation": "pending"
+  },
+  "excluded_scope": [
+    "automatic agent publication or arbitrary multi-file Outputs",
+    "unapproved Local Output Library implementation or revision comparison",
+    "unapproved Agent Workflow GitHub/worktree delivery automation",
+    "application headless mode or release-publishing automation"
+  ]
+}

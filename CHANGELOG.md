@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-02
+
+Patch-release preparation focused on workflow editing and execution,
+model/thinking changes, saved-session metadata, and manual Outputs usability.
+This entry records the intended release date and source changes, not publication
+or final-candidate certification; see the
+[v0.6.6 readiness record](docs/reviews/v0.6.6-release-readiness.md).
+
+### Added
+
+- Added model-catalog search by display name, stable model ID, and provider
+  ([#249](https://github.com/LiusuZeng/pi-deck/issues/249)).
+- Added **Copy text** for the selected, integrity-verified Output revision
+  ([#248](https://github.com/LiusuZeng/pi-deck/issues/248)).
+
+### Changed
+
+- Showed the current model and thinking level directly on compact configuration
+  controls ([#245](https://github.com/LiusuZeng/pi-deck/issues/245)).
+- Simplified genuinely empty All Work around the existing **New session**
+  action, while keeping discovery progress, populated work and filtered-empty
+  states distinct ([#246](https://github.com/LiusuZeng/pi-deck/issues/246)).
+- Preserved unsent Output-review feedback during in-app navigation and protected
+  newer drafts from stale review completions. These drafts are retained for the
+  renderer lifetime, not across app restart
+  ([#247](https://github.com/LiusuZeng/pi-deck/issues/247)).
+
+### Fixed
+
+- Allowed workflow routes and explicit input bindings to be edited incrementally
+  in repairable Build drafts without requiring every unrelated route to be
+  complete. Saved, imported and runnable definitions remain strictly validated
+  ([#236](https://github.com/LiusuZeng/pi-deck/issues/236)).
+- Applied valid current workflow JSON on Save, blocked invalid drafts instead of
+  saving older content, and retained unresolved Build/JSON edits across in-app
+  navigation and failed saves. Save callbacks cannot overwrite a replacement
+  editor ([#238](https://github.com/LiusuZeng/pi-deck/issues/238)).
+- Prevented false workflow completion when an activated step cannot resolve its
+  declared inputs. Explicit-binding retries retain their execution lineage;
+  routing/binding and notification failures no longer leave ownerless Running
+  state or invite duplicate retries of an already committed Start
+  ([#237](https://github.com/LiusuZeng/pi-deck/issues/237),
+  [#240](https://github.com/LiusuZeng/pi-deck/issues/240)).
+- Ordered model/thinking changes and confirmed workspace defaults so stale
+  completions do not replace newer choices. Unsent choices remain draft-local;
+  an unconfirmed mutation stays visibly quarantined until a fresh runtime is
+  attached rather than being replayed unsafely
+  ([#239](https://github.com/LiusuZeng/pi-deck/issues/239)).
+- Kept bounded saved-session discovery honest: fresh metadata is used where
+  available, incomplete counts and filesystem-derived times are qualified, and
+  stale previews/accuracy flags can be cleared
+  ([#241](https://github.com/LiusuZeng/pi-deck/issues/241)).
+- Kept model/thinking menus within the viewport and outside scrolling-inspector
+  clipping, preserving keyboard focus and Escape behavior. Timed status messages
+  no longer visually obscure workflow actions or resize the active surface when
+  they dismiss ([#242](https://github.com/LiusuZeng/pi-deck/issues/242),
+  [#243](https://github.com/LiusuZeng/pi-deck/issues/243)).
+- Ignored stale Reveal-files success/error callbacks after Output navigation
+  instead of changing the newly selected detail's error or pending state
+  ([#244](https://github.com/LiusuZeng/pi-deck/issues/244)).
+
+### Tests
+
+- Added regression coverage for draft ownership/editing, workflow joins and
+  exception safety, configuration ordering, capped metadata, Outputs navigation,
+  menu focus/geometry, and stable status dismissal
+  ([#250](https://github.com/LiusuZeng/pi-deck/pull/250)).
+- Retained portable release-acceptance tooling with a provider-free proof in CI
+  and separately opted-in authenticated Parallel acceptance. Tooling availability
+  does not certify a release or add an application headless mode
+  ([#235](https://github.com/LiusuZeng/pi-deck/pull/235)).
+
 ## [0.6.5] - 2026-11-30
 
 Fifth pre-1.0 stabilization release after Unified Work. This release adds a manual
@@ -753,7 +825,8 @@ coding-agent sessions.
   crash; persisted sessions can be reopened, but unsaved partial stream text may
   be lost.
 
-[Unreleased]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.5...HEAD
+[Unreleased]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.6...HEAD
+[0.6.6]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/LiusuZeng/pi-deck/compare/v0.6.2...v0.6.3
