@@ -111,8 +111,12 @@ class WorkflowPersistenceError extends Error {
 }
 
 /** Persistence committed; retrying or rolling it back after notification fails is unsafe. */
-class WorkflowPostCommitEmissionError extends Error {
-  constructor(readonly original: unknown) {
+export class WorkflowPostCommitEmissionError extends Error {
+  constructor(
+    readonly original: unknown,
+    /** Present only when the canonical start owns the exact committed record. */
+    readonly committedRun?: WorkflowRoleRun,
+  ) {
     super(
       `Workflow transition committed but notification failed: ${original instanceof Error ? original.message : String(original)}`,
     );
@@ -1400,7 +1404,10 @@ export class WorkflowOccurrenceScheduler {
           )
             throw error;
           run = committed;
-          startEmissionError = error;
+          startEmissionError = new WorkflowPostCommitEmissionError(
+            error.original,
+            committed,
+          );
         }
         if (this.hasStopIntent(run)) {
           await this.closeActiveRuntime(runtimeId, owner);

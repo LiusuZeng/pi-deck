@@ -323,6 +323,7 @@ import {
 } from "./workflows/workflowRehydration.js";
 import { WorkflowStore } from "./workflows/workflowStore.js";
 import { createWorkflowRoleRun } from "./workflows/agentWorkflowRuntime.js";
+import { startCanonicalWorkflowRun } from "./workflows/canonicalWorkflowStart.js";
 import {
   initializeWorkflows,
   requireAgentWorkflows,
@@ -2092,16 +2093,23 @@ function registerIpcHandlers(
     responseSchema: workflowRunEnvelopeSchema,
     diagnostics: diagnosticsService,
     handler: async ({ workflowId, workspaceId, inputs }) =>
-      withChatWorkspaceCreation(workspaceId, async () => {
-        const definition = await ensureWorkflowStore().getWorkflowForWorkspace(
-          workflowId,
-          workspaceId,
-        );
-        const run = createWorkflowRoleRun(definition, workspaceId, inputs);
-        const persisted = await ensureWorkflowStore().createWorkflowRun(run);
-        emitCanonicalWorkflowRunEvent(persisted);
-        return ensureWorkflowOccurrenceScheduler().schedule(persisted);
-      }),
+      withChatWorkspaceCreation(workspaceId, () =>
+        startCanonicalWorkflowRun({
+          createAndPersistRun: async () => {
+            const definition =
+              await ensureWorkflowStore().getWorkflowForWorkspace(
+                workflowId,
+                workspaceId,
+              );
+            const run = createWorkflowRoleRun(definition, workspaceId, inputs);
+            return ensureWorkflowStore().createWorkflowRun(run);
+          },
+          emitCommittedRun: emitCanonicalWorkflowRunEvent,
+          schedule: (run) => ensureWorkflowOccurrenceScheduler().schedule(run),
+          recordNotificationWarning: (message) =>
+            diagnosticsService.recordError(message),
+        }),
+      ),
   });
   registerValidatedIpc({
     channel: ipcChannels.canonicalWorkflowStopRun,
