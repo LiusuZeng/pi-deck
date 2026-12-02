@@ -5954,8 +5954,12 @@ test("portalled model menus remain visible and selectable at supported viewport 
     await expectHealthyPreload(page);
     await enterSessionDetail(page);
     const trigger = page.locator(".pi-configuration-trigger");
-    for (const width of [900, 1200]) {
-      await page.setViewportSize({ width, height: 800 });
+    for (const [width, height] of [
+      [390, 600],
+      [900, 800],
+      [1200, 800],
+    ] as const) {
+      await page.setViewportSize({ width, height });
       await trigger.click();
       const primaryMenu = page.getByRole("menu", {
         name: "Model and thinking options",
@@ -5969,7 +5973,7 @@ test("portalled model menus remain visible and selectable at supported viewport 
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.y).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(width);
-      expect(box.y + box.height).toBeLessThanOrEqual(800);
+      expect(box.y + box.height).toBeLessThanOrEqual(height);
       await page
         .getByRole("menuitemradio", {
           name: "Claude Opus 4.5 — global.anthropic.claude-opus-4-5-20251101-v1:0 [llm-gateway-bedrock]",

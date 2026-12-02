@@ -11029,7 +11029,8 @@ function SessionSidebar(props: {
       <div className="session-item-wrap" key={session.id}>
         <Button
           className={`session-item ${session.id === props.selectedSessionId ? "active" : ""}`}
-          aria-label={`Session: ${session.title}. ${savedSessionTimeDescription(session)}`}
+          aria-label={`Session: ${session.title}`}
+          aria-description={savedSessionTimeDescription(session)}
           onClick={() => props.onSelect(session.id)}
         >
           <StateIndicator session={session} />
