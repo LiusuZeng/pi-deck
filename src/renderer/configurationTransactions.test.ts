@@ -25,6 +25,7 @@ function intent(
     current: () => boolean;
     confirmed: (value: Snapshot, ownsDefaults: boolean) => void;
     uncertain: () => void;
+    pending: (value: boolean) => void;
   }> = {},
 ) {
   return {
@@ -35,6 +36,7 @@ function intent(
     onConfirmed: (value: Snapshot, state: { ownsWorkspaceDefaults: boolean }) =>
       options.confirmed?.(value, state.ownsWorkspaceDefaults),
     onUncertain: () => options.uncertain?.(),
+    onPendingChange: (pending) => options.pending?.(pending),
     onFailure: () => undefined,
   };
 }
@@ -139,47 +141,122 @@ describe("RuntimeConfigurationTransactions", () => {
     expect(defaults).toEqual(["last-known-good"]);
   });
 
-  it("does not replay uncertain delivery and permits a new intent only after reconciliation", async () => {
+  it("keeps an uncertain runtime quarantined after a stale read while its timed-out mutation can still apply", async () => {
     const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    const response = deferred<Snapshot>();
+    const pending: boolean[] = [];
     let calls = 0;
+    let backendValue = "high";
     const failed = transactions.submit(
       intent({
-        execute: async () => {
+        execute: () => {
           calls += 1;
-          throw new Error("response lost");
+          return response.promise;
         },
+        pending: (value) => pending.push(value),
       }),
     );
-    // This arrives before React can disable the menu. It must be rejected at
-    // the transaction boundary rather than blindly replayed after the failure.
     const queuedBeforeFailure = transactions.submit(
       intent({
         execute: async () => {
           calls += 1;
           return { value: "must-not-replay" };
         },
+        pending: (value) => pending.push(value),
       }),
     );
+
+    await Promise.resolve();
+    // getSnapshot can observe this value before the timed-out JSONL command is
+    // processed; it is evidence, not transport-settlement proof.
+    const staleSnapshot = backendValue;
+    response.reject(new Error("response lost"));
     await expect(failed).rejects.toThrow("response lost");
+    backendValue = "low"; // Pi processes the timed-out mutation after the read.
     await expect(queuedBeforeFailure).rejects.toBeInstanceOf(
       RuntimeConfigurationUncertainError,
     );
-
     await expect(transactions.submit(intent())).rejects.toBeInstanceOf(
       RuntimeConfigurationUncertainError,
     );
-    expect(calls).toBe(1);
 
-    transactions.reconcile("runtime-a");
-    await transactions.submit(
+    expect(staleSnapshot).toBe("high");
+    expect(backendValue).toBe("low");
+    expect(calls).toBe(1);
+    expect(pending.at(-1)).toBe(false);
+  });
+
+  it("settles pending when retirement rejects queued work before execution", async () => {
+    const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    const first = deferred<Snapshot>();
+    const pending: boolean[] = [];
+    const active = transactions.submit(
       intent({
-        execute: async () => {
-          calls += 1;
-          return { value: "reconciled-next-choice" };
+        execute: () => first.promise,
+        pending: (value) => pending.push(value),
+      }),
+    );
+    const queued = transactions.submit(
+      intent({ pending: (value) => pending.push(value) }),
+    );
+
+    await Promise.resolve();
+    transactions.retire("runtime-a");
+    first.resolve({ value: "late" });
+    await expect(active).rejects.toBeInstanceOf(
+      RuntimeConfigurationRetiredError,
+    );
+    await expect(queued).rejects.toBeInstanceOf(
+      RuntimeConfigurationRetiredError,
+    );
+    expect(pending.at(-1)).toBe(false);
+  });
+
+  it("orders attached and draft workspace defaults by explicit choice, not completion", async () => {
+    const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    const olderModel = deferred<Snapshot>();
+    const defaults: string[] = [];
+    const attachedModel = transactions.submit(
+      intent({
+        runtimeId: "runtime-a",
+        execute: () => olderModel.promise,
+        confirmed: (value, ownsDefaults) => {
+          if (ownsDefaults) defaults.push(value.value);
         },
       }),
     );
-    expect(calls).toBe(2);
+
+    const draftModel = transactions.beginWorkspaceIntent("workspace-a");
+    if (transactions.confirmWorkspaceDefaults(draftModel)) {
+      defaults.push("draft-model");
+    }
+    olderModel.resolve({ value: "older-attached-model" });
+    await attachedModel;
+
+    const attachedThinking = await transactions.submit(
+      intent({
+        runtimeId: "runtime-b",
+        execute: async () => ({ value: "newer-attached-thinking" }),
+        confirmed: (value, ownsDefaults) => {
+          if (ownsDefaults) defaults.push(value.value);
+        },
+      }),
+    );
+    expect(attachedThinking).toEqual({ value: "newer-attached-thinking" });
+
+    // A later failed model choice has no confirmation and cannot erase the
+    // last known-good thinking default.
+    await expect(
+      transactions.submit(
+        intent({
+          runtimeId: "runtime-b",
+          execute: async () => {
+            throw new Error("newer model request failed");
+          },
+        }),
+      ),
+    ).rejects.toThrow("newer model request failed");
+    expect(defaults).toEqual(["draft-model", "newer-attached-thinking"]);
   });
 
   it("drops late success from a retired runtime without affecting another runtime", async () => {

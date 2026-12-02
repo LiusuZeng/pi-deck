@@ -8,7 +8,7 @@ export class RuntimeConfigurationRetiredError extends Error {
 export class RuntimeConfigurationUncertainError extends Error {
   constructor(runtimeId: string) {
     super(
-      `The last configuration change for ${runtimeId} was not confirmed. Reconcile the session before trying again.`,
+      `The last configuration change for ${runtimeId} was not confirmed. Attach a fresh Pi runtime before trying again.`,
     );
     this.name = "RuntimeConfigurationUncertainError";
   }
@@ -20,6 +20,11 @@ type RuntimeQueue = {
   retired: boolean;
   uncertain: boolean;
   tail: Promise<void>;
+};
+
+export type WorkspaceConfigurationIntent = {
+  workspaceId: string;
+  intentOrder: number;
 };
 
 export type ConfigurationIntent<Result> = {
@@ -50,9 +55,32 @@ export class RuntimeConfigurationTransactions<Result> {
   private readonly queues = new Map<string, RuntimeQueue>();
   private readonly latestWorkspaceSuccess = new Map<string, number>();
 
+  /**
+   * Reserve a workspace-default intent at the moment of an explicit choice.
+   * Attached and draft choices must use this same clock: completion order is
+   * not user intent order when different runtimes are concurrent.
+   */
+  beginWorkspaceIntent(workspaceId: string): WorkspaceConfigurationIntent {
+    return { workspaceId, intentOrder: ++this.nextIntentOrder };
+  }
+
+  /**
+   * Records a successfully applied explicit workspace choice. Failed intents
+   * deliberately do not advance this watermark, preserving the last known
+   * good defaults.
+   */
+  confirmWorkspaceDefaults(intent: WorkspaceConfigurationIntent): boolean {
+    const latestSuccess = this.latestWorkspaceSuccess.get(intent.workspaceId);
+    if (latestSuccess !== undefined && intent.intentOrder <= latestSuccess) {
+      return false;
+    }
+    this.latestWorkspaceSuccess.set(intent.workspaceId, intent.intentOrder);
+    return true;
+  }
+
   submit(intent: ConfigurationIntent<Result>): Promise<Result> {
     const queue = this.queueFor(intent.runtimeId);
-    const intentOrder = ++this.nextIntentOrder;
+    const workspaceIntent = this.beginWorkspaceIntent(intent.workspaceId);
     const generation = queue.generation;
 
     if (queue.retired || !intent.isRuntimeCurrent()) {
@@ -70,22 +98,22 @@ export class RuntimeConfigurationTransactions<Result> {
     intent.onPendingChange?.(true);
     const previous = queue.tail;
     const completion = previous.then(async () => {
-      this.assertLive(intent.runtimeId, queue, generation, intent);
-      if (queue.uncertain) {
-        throw new RuntimeConfigurationUncertainError(intent.runtimeId);
-      }
+      // Every queued exit, including checks made before execute(), must settle
+      // pending accounting. Otherwise a rejected predecessor can leave a
+      // successor permanently busy when it reaches the uncertainty/live guard.
       try {
+        this.assertLive(intent.runtimeId, queue, generation, intent);
+        if (queue.uncertain) {
+          throw new RuntimeConfigurationUncertainError(intent.runtimeId);
+        }
         const result = await intent.execute();
         this.assertLive(intent.runtimeId, queue, generation, intent);
-        const latestSuccess = this.latestWorkspaceSuccess.get(
-          intent.workspaceId,
-        );
         const ownsWorkspaceDefaults =
-          latestSuccess === undefined || intentOrder > latestSuccess;
-        if (ownsWorkspaceDefaults) {
-          this.latestWorkspaceSuccess.set(intent.workspaceId, intentOrder);
-        }
-        intent.onConfirmed(result, { ownsWorkspaceDefaults, intentOrder });
+          this.confirmWorkspaceDefaults(workspaceIntent);
+        intent.onConfirmed(result, {
+          ownsWorkspaceDefaults,
+          intentOrder: workspaceIntent.intentOrder,
+        });
         return result;
       } catch (error) {
         // An IPC rejection can occur after Pi has received a mutation. Do not
@@ -101,10 +129,9 @@ export class RuntimeConfigurationTransactions<Result> {
         throw error;
       } finally {
         queue.pending -= 1;
-        if (
-          queue.pending === 0 &&
-          this.isLive(intent.runtimeId, queue, generation, intent)
-        ) {
+        if (queue.pending === 0) {
+          // Consumers must independently ignore a retired UI, but they still
+          // need the terminal pending notification for accounting cleanup.
           intent.onPendingChange?.(false);
         }
       }
@@ -128,14 +155,6 @@ export class RuntimeConfigurationTransactions<Result> {
   retireMissing(liveRuntimeIds: ReadonlySet<string>): void {
     for (const runtimeId of this.queues.keys()) {
       if (!liveRuntimeIds.has(runtimeId)) this.retire(runtimeId);
-    }
-  }
-
-  /** An authoritative snapshot permits new explicit choices after uncertainty. */
-  reconcile(runtimeId: string): void {
-    const queue = this.queues.get(runtimeId);
-    if (queue !== undefined && !queue.retired) {
-      queue.uncertain = false;
     }
   }
 

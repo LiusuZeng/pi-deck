@@ -1671,13 +1671,29 @@ export function App(): ReactElement {
   composerDraftsRef.current = composerDrafts;
 
   useEffect(() => {
-    configurationTransactionsRef.current.retireMissing(
-      new Set(
-        sessions
-          .filter((session) => session.runtimeBacked)
-          .map((session) => session.id),
-      ),
+    const liveRuntimeIds = new Set(
+      sessions
+        .filter((session) => session.runtimeBacked)
+        .map((session) => session.id),
     );
+    configurationTransactionsRef.current.retireMissing(liveRuntimeIds);
+    // A transaction still reports terminal pending cleanup after retirement.
+    // Drop that runtime's UI state first so its late callback cannot recreate
+    // a detached row or leak stale busy/uncertain state into a future view.
+    const retainLiveConfigurationState = (
+      current: Record<string, boolean>,
+    ): Record<string, boolean> => {
+      const next = Object.fromEntries(
+        Object.entries(current).filter(([runtimeId]) =>
+          liveRuntimeIds.has(runtimeId),
+        ),
+      );
+      return Object.keys(next).length === Object.keys(current).length
+        ? current
+        : next;
+    };
+    setConfigurationPendingByRuntime(retainLiveConfigurationState);
+    setConfigurationUncertainByRuntime(retainLiveConfigurationState);
   }, [sessions]);
   pendingTaskSubmissionsRef.current = pendingTaskSubmissions;
   multitaskRef.current = multitask;
@@ -5132,7 +5148,9 @@ export function App(): ReactElement {
         moveOutputRevisionTarget(current, draftSession, initializedSession),
       );
       if (initializedSession.backendMode === "real") {
-        rememberPiDefaults(initializedSession);
+        // The draft already captured its explicit defaults through the shared
+        // intent clock. Its delayed startup snapshot is observational only and
+        // must not overwrite a newer attached-runtime choice in this workspace.
         loadRealCapabilities(initializedSession.id);
       }
       if (isNavigationCurrent(generation) && snapshot.projectId !== undefined) {
@@ -7253,32 +7271,6 @@ export function App(): ReactElement {
     void loadRealModels(updated.id);
   }
 
-  async function reconcileUncertainRealConfiguration(
-    runtimeId: string,
-  ): Promise<void> {
-    try {
-      const snapshot = await window.piDeck.chat.getSnapshot({ runtimeId });
-      if (!configurationRuntimeIsCurrent(runtimeId)) return;
-      // A read after a rejected mutation is reconciliation, never a replay.
-      // It restores the rendered pair from Pi but intentionally does not make
-      // an unconfirmed user intent the owner of future draft defaults.
-      configurationTransactionsRef.current.reconcile(runtimeId);
-      setConfigurationUncertainByRuntime((current) => ({
-        ...current,
-        [runtimeId]: false,
-      }));
-      applyConfirmedRealConfiguration(snapshot, false);
-      if (configurationRuntimeIsSelected(runtimeId)) {
-        setUiMessage(
-          "Pi configuration was reconciled after an unconfirmed change.",
-        );
-      }
-    } catch {
-      // Keep the controls disabled and the uncertainty visible until a later
-      // authoritative snapshot can prove the worker's configuration.
-    }
-  }
-
   async function submitRealConfigurationIntent(options: {
     runtimeId: string;
     workspaceId: string;
@@ -7292,11 +7284,15 @@ export function App(): ReactElement {
         workspaceId,
         execute: options.action,
         isRuntimeCurrent: () => configurationRuntimeIsCurrent(runtimeId),
-        onPendingChange: (pending) =>
+        onPendingChange: (pending) => {
+          // Transaction cleanup still emits false for a retired queue, but a
+          // late callback must not recreate state for a detached UI.
+          if (!configurationRuntimeIsCurrent(runtimeId)) return;
           setConfigurationPendingByRuntime((current) => ({
             ...current,
             [runtimeId]: pending,
-          })),
+          }));
+        },
         onConfirmed: (snapshot, { ownsWorkspaceDefaults }) => {
           applyConfirmedRealConfiguration(snapshot, ownsWorkspaceDefaults);
           setConfigurationUncertainByRuntime((current) => ({
@@ -7316,7 +7312,7 @@ export function App(): ReactElement {
         onFailure: (error) => {
           if (configurationRuntimeIsSelected(runtimeId)) {
             setComposerError(
-              `Pi may have received this configuration change, but it was not confirmed: ${error instanceof Error ? error.message : String(error)}. Reconciliation is in progress; it will not be resent automatically.`,
+              `Pi may have received this configuration change, but it was not confirmed: ${error instanceof Error ? error.message : String(error)}. Restart Pi Deck, then select the saved session to resume it with a fresh Pi runtime; it will not be resent automatically.`,
             );
           }
         },
@@ -7328,7 +7324,9 @@ export function App(): ReactElement {
       ) {
         return;
       }
-      await reconcileUncertainRealConfiguration(runtimeId);
+      // A generic IPC rejection is not proof that Pi has settled its JSONL
+      // command. Keep this runtime quarantined rather than clearing it from an
+      // unordered snapshot; a fresh runtime attachment gets a fresh queue.
     }
   }
 
@@ -7345,23 +7343,50 @@ export function App(): ReactElement {
       const nextModel = realModels.find(
         (model) => model.provider === provider && model.id === modelId,
       );
+      const currentDefaults =
+        draftDefaultsForWorkspace(
+          projectModelConfigurationRef.current,
+          selectedSession.workspaceId,
+        ) ?? emptyDraftModelConfiguration();
       const nextThinkingLevels = thinkingLevelsForModel(
         nextModel,
-        selectedModelConfiguration.thinkingLevels,
+        currentDefaults.thinkingLevels,
       );
+      const requestedThinking =
+        selectedSession.thinkingLevel ?? currentDefaults.thinkingLevel;
+      const nextThinking =
+        requestedThinking === undefined
+          ? undefined
+          : clampThinkingLevel(requestedThinking, nextThinkingLevels);
+      // Draft choices are successful explicit workspace-default intents too.
+      // Reserve/confirm them on the same monotonic clock as attached changes,
+      // so an older attached confirmation cannot overwrite this choice.
+      const workspaceIntent =
+        configurationTransactionsRef.current.beginWorkspaceIntent(
+          selectedSession.workspaceId,
+        );
+      if (
+        configurationTransactionsRef.current.confirmWorkspaceDefaults(
+          workspaceIntent,
+        )
+      ) {
+        commitProjectModelConfiguration(selectedSession.workspaceId, {
+          ...currentDefaults,
+          activeModel: nextModel ?? { id: modelId, provider },
+          ...(nextThinking !== undefined
+            ? { thinkingLevel: nextThinking }
+            : {}),
+          thinkingLevels: nextThinkingLevels,
+        });
+      }
       setSessions((items) =>
         items.map((session) =>
           session.id === selectedSession.id
             ? {
                 ...session,
                 modelLabel: `${provider} / ${modelId}`,
-                ...(session.thinkingLevel !== undefined
-                  ? {
-                      thinkingLevel: clampThinkingLevel(
-                        session.thinkingLevel,
-                        nextThinkingLevels,
-                      ),
-                    }
+                ...(nextThinking !== undefined
+                  ? { thinkingLevel: nextThinking }
                   : {}),
               }
             : session,
@@ -7393,6 +7418,25 @@ export function App(): ReactElement {
     }
     setComposerError(null);
     if (selectedSession.draftSession === true) {
+      const currentDefaults =
+        draftDefaultsForWorkspace(
+          projectModelConfigurationRef.current,
+          selectedSession.workspaceId,
+        ) ?? emptyDraftModelConfiguration();
+      const workspaceIntent =
+        configurationTransactionsRef.current.beginWorkspaceIntent(
+          selectedSession.workspaceId,
+        );
+      if (
+        configurationTransactionsRef.current.confirmWorkspaceDefaults(
+          workspaceIntent,
+        )
+      ) {
+        commitProjectModelConfiguration(selectedSession.workspaceId, {
+          ...currentDefaults,
+          thinkingLevel: level,
+        });
+      }
       setSessions((items) =>
         items.map((session) =>
           session.id === selectedSession.id
@@ -15038,8 +15082,9 @@ function Composer(props: {
           ) : props.configurationUncertain ? (
             <span className="composer-status composer-error" role="alert">
               Pi configuration is unconfirmed. Model and thinking changes stay
-              disabled until the session is reconciled; the change will not be
-              resent automatically.
+              disabled. Restart Pi Deck, then select the saved session to resume
+              it with a fresh Pi runtime; the change will not be resent
+              automatically.
             </span>
           ) : props.configurationPending ? (
             <span className="composer-status" role="status">
