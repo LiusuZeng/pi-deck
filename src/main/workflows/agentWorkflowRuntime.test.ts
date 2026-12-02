@@ -239,6 +239,283 @@ describe("agentWorkflow occurrence runtime", () => {
     ])
       expect(retry).not.toHaveProperty(field);
   });
+  it("bounds a stored Worker output and its immutable handoff snapshot", () => {
+    const source = "00000000-0000-4000-8000-000000000091";
+    const target = "00000000-0000-4000-8000-000000000092";
+    const definition: WorkflowRoleDefinition = {
+      ...base,
+      entryNodeId: source,
+      nodes: [
+        {
+          id: source,
+          name: "Source",
+          role: "worker",
+          config: { instructions: "source" },
+        },
+        {
+          id: target,
+          name: "Target",
+          role: "worker",
+          inputBindings: [{ sourceNodeId: source, sourceValue: "finalOutput" }],
+          config: { instructions: "target" },
+        },
+      ],
+      relationships: [
+        {
+          id: "00000000-0000-4000-8000-000000000093",
+          from: source,
+          to: { nodeId: target },
+        },
+      ],
+    };
+    let run = createWorkflowRoleRun(definition, "workspace", {}, 1);
+    const occurrence = run.occurrences[0]!;
+    run = startWorkflowOccurrence(run, occurrence.id, "source", undefined, 2);
+    run = completeWorkflowOccurrence(run, occurrence.id, "x".repeat(32_001), 3);
+
+    expect(run.occurrences[0]?.output).toHaveLength(32_000);
+    expect(
+      run.occurrences.find((item) => item.nodeId === target)
+        ?.resolvedInputBindings?.[0]?.value,
+    ).toHaveLength(32_000);
+  });
+
+  it("records an activated join as actionable when a selected conditional branch cannot supply one required Worker", () => {
+    const choice = "00000000-0000-4000-8000-000000000101";
+    const left = "00000000-0000-4000-8000-000000000102";
+    const right = "00000000-0000-4000-8000-000000000103";
+    const join = "00000000-0000-4000-8000-000000000104";
+    const definition: WorkflowRoleDefinition = {
+      ...base,
+      entryNodeId: choice,
+      nodes: [
+        {
+          id: choice,
+          name: "Choose branch",
+          role: "decider",
+          config: { question: "Use the left branch?" },
+        },
+        {
+          id: left,
+          name: "Left",
+          role: "worker",
+          config: { instructions: "left" },
+        },
+        {
+          id: right,
+          name: "Right",
+          role: "worker",
+          config: { instructions: "right" },
+        },
+        {
+          id: join,
+          name: "Join",
+          role: "worker",
+          inputBindings: [
+            { sourceNodeId: left, sourceValue: "finalOutput" },
+            { sourceNodeId: right, sourceValue: "finalOutput" },
+          ],
+          config: { instructions: "combine" },
+        },
+      ],
+      relationships: [
+        {
+          id: "00000000-0000-4000-8000-000000000105",
+          from: choice,
+          when: { equals: true },
+          to: { nodeId: left },
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000106",
+          from: choice,
+          when: { equals: false },
+          to: { nodeId: right },
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000107",
+          from: left,
+          to: { nodeId: join },
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000108",
+          from: right,
+          to: { nodeId: join },
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000109",
+          from: join,
+          to: { end: "done" },
+        },
+      ],
+    };
+
+    for (const [decision, selected, unavailable] of [
+      [true, left, right],
+      [false, right, left],
+    ] as const) {
+      let run = createWorkflowRoleRun(definition, "workspace", {}, 1);
+      const decider = run.occurrences[0]!;
+      run = startWorkflowOccurrence(run, decider.id, "decider", undefined, 2);
+      run = completeWorkflowOccurrence(run, decider.id, decision, 3);
+      const selectedOccurrence = run.occurrences.find(
+        (item) => item.nodeId === selected,
+      )!;
+      run = startWorkflowOccurrence(
+        run,
+        selectedOccurrence.id,
+        "worker",
+        undefined,
+        4,
+      );
+      run = completeWorkflowOccurrence(
+        run,
+        selectedOccurrence.id,
+        "selected output",
+        5,
+      );
+
+      expect(run.status).toBe("needsAttention");
+      expect(run.occurrences.filter((item) => item.nodeId === join)).toEqual([
+        expect.objectContaining({
+          status: "failed",
+          error: expect.stringContaining(unavailable),
+        }),
+      ]);
+      expect(run.occurrences.some((item) => item.nodeId === unavailable)).toBe(
+        false,
+      );
+    }
+  });
+
+  it("records the same unavailable binding obligation after Human approval", () => {
+    const approval = "00000000-0000-4000-8000-000000000111";
+    const approved = "00000000-0000-4000-8000-000000000112";
+    const rejected = "00000000-0000-4000-8000-000000000113";
+    const join = "00000000-0000-4000-8000-000000000114";
+    const definition: WorkflowRoleDefinition = {
+      ...base,
+      entryNodeId: approval,
+      nodes: [
+        {
+          id: approval,
+          name: "Approve",
+          role: "human",
+          config: { interaction: "approval", prompt: "Continue?" },
+        },
+        {
+          id: approved,
+          name: "Approved work",
+          role: "worker",
+          config: { instructions: "approved" },
+        },
+        {
+          id: rejected,
+          name: "Rejected work",
+          role: "worker",
+          config: { instructions: "rejected" },
+        },
+        {
+          id: join,
+          name: "Join",
+          role: "worker",
+          inputBindings: [
+            { sourceNodeId: approved, sourceValue: "finalOutput" },
+            { sourceNodeId: rejected, sourceValue: "finalOutput" },
+          ],
+          config: { instructions: "combine" },
+        },
+      ],
+      relationships: [
+        {
+          id: "00000000-0000-4000-8000-000000000115",
+          from: approval,
+          when: { equals: true },
+          to: { nodeId: approved },
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000116",
+          from: approval,
+          when: { equals: false },
+          to: { nodeId: rejected },
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000117",
+          from: approved,
+          to: { nodeId: join },
+        },
+        {
+          id: "00000000-0000-4000-8000-000000000118",
+          from: rejected,
+          to: { nodeId: join },
+        },
+      ],
+    };
+    let run = createWorkflowRoleRun(definition, "workspace", {}, 1);
+    run = answerWorkflowHumanOccurrence(run, run.occurrences[0]!.id, true, 2);
+    const selected = run.occurrences.find((item) => item.nodeId === approved)!;
+    run = startWorkflowOccurrence(run, selected.id, "approved", undefined, 3);
+    run = completeWorkflowOccurrence(run, selected.id, "approved output", 4);
+
+    expect(run).toMatchObject({ status: "needsAttention" });
+    expect(run.occurrences.find((item) => item.nodeId === join)).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining(rejected),
+    });
+
+    const choiceDefinition = structuredClone(definition);
+    const choiceNode = choiceDefinition.nodes.find(
+      (item) => item.id === approval,
+    );
+    if (!choiceNode || choiceNode.role !== "human") throw new Error("fixture");
+    choiceNode.config = {
+      interaction: "choice",
+      prompt: "Choose a branch",
+      options: ["approved", "rejected"],
+    };
+    choiceDefinition.relationships = choiceDefinition.relationships.map(
+      (relationship) =>
+        relationship.from !== approval
+          ? relationship
+          : {
+              ...relationship,
+              when: {
+                equals:
+                  relationship.when?.equals === true ? "approved" : "rejected",
+              },
+            },
+    );
+    let choiceRun = createWorkflowRoleRun(choiceDefinition, "workspace", {}, 1);
+    choiceRun = answerWorkflowHumanOccurrence(
+      choiceRun,
+      choiceRun.occurrences[0]!.id,
+      "approved",
+      2,
+    );
+    const choiceSelected = choiceRun.occurrences.find(
+      (item) => item.nodeId === approved,
+    )!;
+    choiceRun = startWorkflowOccurrence(
+      choiceRun,
+      choiceSelected.id,
+      "choice-approved",
+      undefined,
+      3,
+    );
+    choiceRun = completeWorkflowOccurrence(
+      choiceRun,
+      choiceSelected.id,
+      "approved output",
+      4,
+    );
+    expect(choiceRun).toMatchObject({ status: "needsAttention" });
+    expect(
+      choiceRun.occurrences.find((item) => item.nodeId === join),
+    ).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining(rejected),
+    });
+  });
+
   it("resolves fan-out Worker bindings from the routed container and persists their lineage", () => {
     const definition = fanoutDefinition("all");
     const after = definition.nodes.find((item) => item.id === ids.after);

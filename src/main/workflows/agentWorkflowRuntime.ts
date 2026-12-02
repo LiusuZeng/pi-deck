@@ -624,12 +624,40 @@ function route(
         source.iteration,
         source.role === "orchestrator" ? source.id : undefined,
       );
-      if (
-        hasExplicitBindings(next, targetId) &&
-        (!bindingsAreReady(next, targetId, scope) ||
-          next.occurrences.some((item) => item.nodeId === targetId))
-      )
-        continue;
+      if (hasExplicitBindings(next, targetId)) {
+        if (next.occurrences.some((item) => item.nodeId === targetId)) continue;
+        if (!bindingsAreReady(next, targetId, scope)) {
+          // A join may legitimately wait for a sibling which is still ready or
+          // running. It must not, however, disappear when this activated
+          // route selected a branch which can no longer produce one of its
+          // declared inputs. Record that obligation durably rather than
+          // allowing derive() to call the partial route a successful run.
+          const unavailable = unavailableBindings(next, targetId, scope);
+          if (unavailable.length > 0) {
+            const target = node(next.definition, targetId);
+            const failed = newOccurrence(
+              creationSnapshot(target, {
+                parentOccurrenceIds: [source.id],
+                context: [],
+                iteration: 1,
+              }),
+              now,
+            );
+            next = add(next, [
+              {
+                ...failed,
+                status: "failed",
+                error: bound(
+                  `Workflow input binding is unavailable: ${unavailable.join(", ")} cannot complete in this execution lineage. Retry or correct the selected route.`,
+                  4_000,
+                ),
+                updatedAtMs: now,
+              },
+            ]);
+          }
+          continue;
+        }
+      }
       const resolvedInputBindings = resolveInputBindings(next, targetId, scope);
       next = add(next, [
         newOccurrence(
@@ -814,6 +842,91 @@ function bindingsAreReady(
   return (node(run.definition, nodeId).inputBindings ?? []).every(
     (binding) => bindingCandidates(run, binding, scope).length > 0,
   );
+}
+
+/**
+ * Only mark an activated join unavailable when every route to the missing
+ * Worker has already become impossible in this execution scope. In particular,
+ * a sibling that is merely ready/running (or a sequential predecessor that can
+ * still route it) is not an error. This is deliberately runtime-local: old
+ * immutable definition snapshots remain readable while selected conditional
+ * branches become durable obligations only when they are actually activated.
+ */
+function unavailableBindings(
+  run: WorkflowRoleRun,
+  nodeId: string,
+  scope: BindingScope,
+): string[] {
+  return (node(run.definition, nodeId).inputBindings ?? [])
+    .filter(
+      (binding) =>
+        bindingCandidates(run, binding, scope).length === 0 &&
+        !nodeCanStillOccur(run, binding.sourceNodeId, scope, new Set()),
+    )
+    .map((binding) => binding.sourceNodeId);
+}
+
+function nodeCanStillOccur(
+  run: WorkflowRoleRun,
+  nodeId: string,
+  scope: BindingScope,
+  visiting: Set<string>,
+): boolean {
+  if (visiting.has(nodeId)) return true;
+  visiting.add(nodeId);
+  try {
+    const occurrences = run.occurrences.filter(
+      (occurrence) =>
+        occurrence.nodeId === nodeId &&
+        occurrence.parentOrchestratorRunId === scope.parentOrchestratorRunId &&
+        occurrence.iteration === scope.iteration,
+    );
+    // A completed source with output would have been found by
+    // bindingCandidates. Any non-terminal source can still supply the join;
+    // a failed source remains actionable through its explicit retry.
+    if (
+      occurrences.some(
+        (occurrence) =>
+          !["completed", "cancelled", "skipped"].includes(occurrence.status),
+      )
+    )
+      return true;
+
+    const incoming = run.definition.relationships.filter(
+      (relationship) =>
+        "nodeId" in relationship.to && relationship.to.nodeId === nodeId,
+    );
+    return incoming.some((relationship) =>
+      relationshipCanStillRoute(run, relationship, scope, visiting),
+    );
+  } finally {
+    visiting.delete(nodeId);
+  }
+}
+
+function relationshipCanStillRoute(
+  run: WorkflowRoleRun,
+  relationship: AgentWorkflowDefinition["relationships"][number],
+  scope: BindingScope,
+  visiting: Set<string>,
+): boolean {
+  const sources = run.occurrences.filter(
+    (occurrence) =>
+      occurrence.nodeId === relationship.from &&
+      occurrence.parentOrchestratorRunId === scope.parentOrchestratorRunId &&
+      occurrence.iteration === scope.iteration,
+  );
+  if (sources.length === 0)
+    return nodeCanStillOccur(run, relationship.from, scope, visiting);
+  return sources.some((source) => {
+    if (!["completed", "cancelled", "skipped"].includes(source.status))
+      return true;
+    return (
+      source.status === "completed" &&
+      (relationship.when === undefined ||
+        relationship.when.equals === source.output)
+    );
+  });
 }
 
 function resolveInputBindings(
