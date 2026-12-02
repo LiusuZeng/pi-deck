@@ -375,6 +375,10 @@ export const chatSessionSummarySchema = z
     createdAtMs: z.number().optional(),
     completedAtMs: z.number().optional(),
     messageCount: z.number().int().min(0),
+    /** False means messageCount is a bounded head-scan lower bound. */
+    messageCountIsComplete: z.boolean().optional(),
+    /** True means updatedAtMs is a filesystem fallback, not transcript time. */
+    updatedAtIsEstimated: z.boolean().optional(),
     preview: z.string().optional(),
     attachedRuntimeId: z.string().optional(),
     archivedAtMs: z.number().optional(),

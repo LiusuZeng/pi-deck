@@ -4,6 +4,7 @@ import type {
   WorkflowStepDefinition,
   WorkflowStepRun,
 } from "../../shared/workflowSchemas.js";
+import type { WorkflowNodeInputBinding } from "../../shared/agentWorkflowSchemas.js";
 import type {
   WorkflowOccurrence,
   WorkflowRoleRun,
@@ -110,12 +111,13 @@ export function renderWorkflowOccurrencePrompt(
   // `context` is captured when an occurrence is created. In particular managed
   // children must not require the still-running Orchestrator to have output.
   const configuredInput = node.config.input ? [node.config.input] : [];
-  // A persisted explicit binding is authoritative: do not leak every run
-  // input or an incidental immediate parent into a deliberately scoped prompt.
-  // Undefined keeps v2 runs on their original relationship-handoff behavior.
-  const explicitInputs = occurrence.resolvedInputBindings?.map((binding) =>
-    binding.label ? `${binding.label}:\n${binding.value}` : binding.value,
-  );
+  // Explicit bindings are an admission contract, not a hint for prompt
+  // formatting. In particular an activated-but-impossible join persists an
+  // empty snapshot; it must never retry by inheriting its one routed parent.
+  const explicitInputs =
+    node.inputBindings === undefined
+      ? undefined
+      : renderExplicitInputs(node.inputBindings, occurrence);
   const context = [
     ...(explicitInputs ?? [
       ...Object.entries(run.inputs).map(([key, value]) => `${key}: ${value}`),
@@ -135,6 +137,28 @@ export function renderWorkflowOccurrencePrompt(
     .filter(Boolean)
     .join("\n\n")
     .trim();
+}
+
+function renderExplicitInputs(
+  configured: WorkflowNodeInputBinding[],
+  occurrence: WorkflowOccurrence,
+): string[] {
+  const resolved = occurrence.resolvedInputBindings;
+  if (
+    resolved === undefined ||
+    resolved.length !== configured.length ||
+    resolved.some(
+      (binding, index) =>
+        binding.sourceNodeId !== configured[index]?.sourceNodeId ||
+        binding.sourceValue !== configured[index]?.sourceValue,
+    )
+  )
+    throw new Error(
+      "Workflow prompt is blocked: explicit input bindings are unresolved for this execution lineage.",
+    );
+  return resolved.map((binding) =>
+    binding.label ? `${binding.label}:\n${binding.value}` : binding.value,
+  );
 }
 
 export function renderStepOutput(

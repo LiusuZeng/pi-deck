@@ -300,17 +300,64 @@ test("WorkspaceStore persists durable completion metadata in cached summaries", 
   await store.upsertSessionRef(workspace.id, {
     ...summary(sessionFile),
     completedAtMs: 456,
+    messageCountIsComplete: false,
+    updatedAtIsEstimated: true,
   });
-  assert.equal(
-    (await store.getCachedSessionSummaries(workspace.id))[0]?.completedAtMs,
-    456,
-  );
+  const cached = (await store.getCachedSessionSummaries(workspace.id))[0];
+  assert.equal(cached?.completedAtMs, 456);
+  assert.equal(cached?.messageCountIsComplete, false);
+  assert.equal(cached?.updatedAtIsEstimated, true);
+  const reloaded = new WorkspaceStore(home);
+  const cachedAfterReload = (
+    await reloaded.getCachedSessionSummaries(workspace.id)
+  )[0];
+  assert.equal(cachedAfterReload?.messageCountIsComplete, false);
+  assert.equal(cachedAfterReload?.updatedAtIsEstimated, true);
 
-  await store.upsertSessionRef(workspace.id, summary(sessionFile));
-  assert.equal(
-    (await store.getCachedSessionSummaries(workspace.id))[0]?.completedAtMs,
-    undefined,
-  );
+  // A fresh repository summary is authoritative: a complete scan must clear
+  // stale capped/estimated flags and an unavailable preview must not revive.
+  await store.upsertSessionRefs(workspace.id, [
+    {
+      ...summary(sessionFile),
+      updatedAtMs: 789,
+      messageCount: 9,
+      preview: undefined,
+    },
+  ]);
+  const refreshed = (await store.getCachedSessionSummaries(workspace.id))[0];
+  assert.equal(refreshed?.completedAtMs, undefined);
+  assert.equal(refreshed?.messageCountIsComplete, undefined);
+  assert.equal(refreshed?.updatedAtIsEstimated, undefined);
+  assert.equal(refreshed?.preview, undefined);
+  const refreshedAfterReload = (
+    await new WorkspaceStore(home).getCachedSessionSummaries(workspace.id)
+  )[0];
+  assert.equal(refreshedAfterReload?.messageCountIsComplete, undefined);
+  assert.equal(refreshedAfterReload?.updatedAtIsEstimated, undefined);
+  assert.equal(refreshedAfterReload?.preview, undefined);
+
+  // State-only snapshots are deliberately different: their omissions mean
+  // "no evidence" and retain durable metadata already held by the cache.
+  await store.upsertSessionRef(workspace.id, {
+    ...summary(sessionFile),
+    messageCount: 4,
+    messageCountIsComplete: false,
+    updatedAtIsEstimated: true,
+    preview: "Uncertain tail preview",
+  });
+  await store.upsertSessionRefFromSnapshot({
+    workspaceId: workspace.id,
+    sessionFile,
+    title: "Snapshot title only",
+  });
+  const snapshot = (await store.getCachedSessionSummaries(workspace.id))[0];
+  assert.equal(snapshot?.messageCountIsComplete, false);
+  assert.equal(snapshot?.updatedAtIsEstimated, true);
+  assert.equal(snapshot?.preview, "Uncertain tail preview");
+  const snapshotReloaded = (
+    await new WorkspaceStore(home).getCachedSessionSummaries(workspace.id)
+  )[0];
+  assert.equal(snapshotReloaded?.preview, "Uncertain tail preview");
 });
 
 test("WorkspaceStore cascades archive and restores only cascade-owned sessions", async () => {

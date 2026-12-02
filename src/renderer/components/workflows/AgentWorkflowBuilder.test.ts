@@ -1,17 +1,26 @@
 /** @vitest-environment jsdom */
-import { act, createElement } from "react";
+import { act, createElement, useCallback, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentWorkflowBuilder } from "./AgentWorkflowBuilder.js";
+import {
+  AgentWorkflowBuilder,
+  type AgentWorkflowBuilderDraft,
+} from "./AgentWorkflowBuilder.js";
 import {
   addRole,
   defaultAgentWorkflowDefinition,
+  definitionJson,
   setOrchestratorMode,
+  validateBuildDraft,
   validateJsonDraft,
 } from "../../workflows/agentWorkflowDefinition.js";
 
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("AgentWorkflowBuilder UUID identities", () => {
   let root: Root | undefined;
@@ -20,7 +29,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     act(() => root?.unmount());
     container?.remove();
   });
-  const render = (onSave = vi.fn()) => {
+  const render = (onSave = vi.fn(), options = {}) => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -29,6 +38,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
         createElement(AgentWorkflowBuilder, {
           onSave,
           onCancel: () => undefined,
+          ...options,
         }),
       ),
     );
@@ -39,6 +49,29 @@ describe("AgentWorkflowBuilder UUID identities", () => {
       [...container!.querySelectorAll("button")]
         .find((button) => button.textContent === text)
         ?.dispatchEvent(new MouseEvent("click", { bubbles: true })),
+    );
+  const setValue = (
+    element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+    value: string,
+  ) =>
+    act(() => {
+      const prototype =
+        element instanceof HTMLSelectElement
+          ? HTMLSelectElement.prototype
+          : element instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(
+        element,
+        value,
+      );
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const select = (label: string, value: string) =>
+    setValue(
+      container!.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!,
+      value,
     );
 
   it("keeps workflow and selected-step edits made in one React batch", async () => {
@@ -67,6 +100,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
         nodes: [expect.objectContaining({ name: "Implement fix" })],
       }),
       null,
+      expect.objectContaining({ revision: expect.any(Number) }),
     );
   });
 
@@ -255,6 +289,132 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     }
   });
 
+  it("keeps portalled model controls in the compact inspector focus boundary", () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: () => ({
+        matches: true,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      }),
+    });
+    try {
+      render(vi.fn(), {
+        modelChoices: [
+          {
+            provider: "fixture-provider",
+            id: "fixture-model",
+            label: "Fixture model",
+          },
+        ],
+      });
+      const card = container!.querySelector<HTMLButtonElement>(
+        ".agent-workflow-step-card",
+      )!;
+      act(() => card.click());
+      const dialog = container!.querySelector<HTMLElement>('[role="dialog"]')!;
+      const advanced = dialog.querySelector<HTMLDetailsElement>(
+        ".agent-workflow-inspector-section",
+      )!;
+      act(() => {
+        advanced.open = true;
+      });
+      const configuration = dialog.querySelector<HTMLButtonElement>(
+        ".pi-configuration-trigger",
+      )!;
+      act(() => configuration.click());
+      const modelTrigger = document.querySelector<HTMLButtonElement>(
+        ".pi-configuration-option.model",
+      )!;
+      act(() => modelTrigger.click());
+
+      const selector =
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+      const dialogControls = Array.from(
+        dialog.querySelectorAll<HTMLElement>(selector),
+      );
+      const portal = document.querySelector<HTMLElement>(
+        `[data-pi-focus-boundary-owner="${dialog.id}"]`,
+      )!;
+      const portalControls = Array.from(
+        portal.querySelectorAll<HTMLElement>(selector),
+      );
+      const firstPortal = portalControls[0]!;
+      const lastPortal = portalControls.at(-1)!;
+
+      lastPortal.focus();
+      act(() =>
+        lastPortal.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Tab",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(document.activeElement).toBe(dialogControls[0]);
+
+      firstPortal.focus();
+      act(() =>
+        firstPortal.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Tab",
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(document.activeElement).toBe(dialogControls.at(-1));
+
+      const submenuChoice = document.querySelector<HTMLButtonElement>(
+        ".pi-model-submenu .model-choice",
+      )!;
+      submenuChoice.focus();
+      act(() =>
+        submenuChoice.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(container!.querySelector('[role="dialog"]')).toBe(dialog);
+      expect(document.activeElement).toBe(modelTrigger);
+
+      act(() =>
+        modelTrigger.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(container!.querySelector('[role="dialog"]')).toBe(dialog);
+      expect(document.activeElement).toBe(configuration);
+
+      act(() =>
+        configuration.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(container!.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(card);
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
   it("restores focus when a compact inspector becomes desktop layout", () => {
     const originalMatchMedia = window.matchMedia;
     let listener: (() => void) | undefined;
@@ -312,6 +472,77 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     expect(document.activeElement).not.toBe(close);
   });
 
+  it("keeps incomplete conditional routes repairable while strict validation blocks saving", () => {
+    const definition = addRole(
+      defaultAgentWorkflowDefinition(),
+      "decider",
+    ).definition;
+    expect(validateBuildDraft(definition)).toMatchObject({ repairable: true });
+    expect(validateJsonDraft(definitionJson(definition))).toMatchObject({
+      error: expect.stringContaining("Missing conditional route"),
+    });
+  });
+
+  it("keeps input bindings editable while an unrelated incomplete decision blocks strict saving", async () => {
+    const definition = addRole(
+      defaultAgentWorkflowDefinition(),
+      "worker",
+    ).definition;
+    const [a, b] = definition.nodes;
+    definition.nodes = [
+      { ...a!, name: "A" },
+      { ...b!, name: "B" },
+    ];
+    definition.relationships = [
+      {
+        id: crypto.randomUUID(),
+        from: a!.id,
+        to: { nodeId: b!.id },
+      },
+    ];
+    expect(validateJsonDraft(definitionJson(definition)).definition).toEqual(
+      definition,
+    );
+
+    const onSave = render(vi.fn(), { initialDefinition: definition });
+    click("+ Add step");
+    click("Add decisionDecision");
+
+    const card = (name: string) =>
+      [
+        ...container!.querySelectorAll<HTMLButtonElement>(
+          ".agent-workflow-step-card",
+        ),
+      ].find(
+        (element) => element.querySelector("strong")?.textContent === name,
+      )!;
+    act(() => card("B").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      '[aria-label="Use A final output as input"]',
+    )!;
+    expect(input).not.toBeNull();
+    act(() => input.click());
+    expect(input.checked).toBe(true);
+    act(() => input.click());
+    expect(input.checked).toBe(false);
+
+    await act(async () => click("Save workflow"));
+    expect(onSave).not.toHaveBeenCalled();
+
+    click("BUILD");
+    act(() => card("New decision").click());
+    select("True destination", "end:completed");
+    select("False destination", "end:rejected");
+    act(() => card("B").click());
+    select(
+      "Choose the next workflow step",
+      card("New decision").dataset.workflowNodeId!,
+    );
+
+    await act(async () => click("Save workflow"));
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
   it("generates a UUID relationship ID when a route is added", async () => {
     const onSave = render();
     click("+ Add step");
@@ -338,5 +569,380 @@ describe("AgentWorkflowBuilder UUID identities", () => {
       expect.objectContaining({ id: expect.stringMatching(uuid) }),
     ]);
     expect(validateJsonDraft(JSON.stringify(saved)).definition).toBeDefined();
+  });
+
+  it("connects a decision entry-first and names its missing outcome guidance", async () => {
+    const onSave = render();
+    click("+ Add step");
+    click("Add decisionDecision");
+    expect(container!.textContent).toContain(
+      "Decision “New decision” needs a True destination.",
+    );
+
+    act(() =>
+      container!
+        .querySelectorAll<HTMLButtonElement>(".agent-workflow-step-card")[0]!
+        .click(),
+    );
+    const next = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Choose the next workflow step"]',
+    )!;
+    const decision = [...next.options].find(
+      (option) => option.textContent === "New decision",
+    )!;
+    setValue(next, decision.value);
+
+    act(() =>
+      container!
+        .querySelectorAll<HTMLButtonElement>(".agent-workflow-step-card")[1]!
+        .click(),
+    );
+    expect(
+      [
+        ...container!.querySelector<HTMLSelectElement>(
+          "[aria-label='True destination']",
+        )!.options,
+      ].map((option) => option.value),
+    ).toContain("end:completed");
+    select("True destination", "end:completed");
+    select("True destination", "end:stopped");
+    select("True destination", "");
+    expect(container!.textContent).toContain(
+      "Decision “New decision” needs a True destination.",
+    );
+    select("True destination", "end:completed");
+    select("False destination", "end:rejected");
+
+    await act(async () => click("Save workflow"));
+    expect(onSave).toHaveBeenCalledOnce();
+    expect(
+      validateJsonDraft(JSON.stringify(onSave.mock.calls[0]![0])),
+    ).toMatchObject({
+      definition: expect.anything(),
+    });
+  });
+
+  it("connects branch-first decisions, approval checkpoints, and choices", async () => {
+    const onSave = render();
+    click("+ Add step");
+    click("Add decisionDecision");
+    select("True destination", "end:completed");
+    select("False destination", "end:rejected");
+    act(() =>
+      container!
+        .querySelectorAll<HTMLButtonElement>(".agent-workflow-step-card")[0]!
+        .click(),
+    );
+    const next = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Choose the next workflow step"]',
+    )!;
+    setValue(
+      next,
+      [...next.options].find((option) => option.textContent === "New decision")!
+        .value,
+    );
+    await act(async () => click("Save workflow"));
+    expect(onSave).toHaveBeenCalledOnce();
+
+    click("+ Add step");
+    click("Add checkpointApproval / input");
+    expect(
+      [
+        ...container!.querySelector<HTMLSelectElement>(
+          "[aria-label='True destination']",
+        )!.options,
+      ].map((option) => option.value),
+    ).toContain("end:completed");
+    select("True destination", "end:completed");
+    select("False destination", "end:rejected");
+    const interaction = [
+      ...container!.querySelectorAll<HTMLSelectElement>("select"),
+    ].find((element) => element.value === "approval")!;
+    setValue(interaction, "choice");
+    const choiceOptions = [
+      ...container!.querySelectorAll<HTMLTextAreaElement>("textarea"),
+    ].find((element) => element.value === "Option 1")!;
+    setValue(choiceOptions, "Ship\nHold");
+    select("Ship destination", "end:completed");
+    select("Hold destination", "end:rejected");
+  });
+
+  it("offers routes between multiple disconnected workers and disambiguates duplicate names", async () => {
+    const onSave = render();
+    click("+ Add step");
+    click("Add agent taskAgent task");
+    click("+ Add step");
+    click("Add agent taskAgent task");
+    click("+ Add step");
+    click("Add agent taskAgent task");
+    const thirdNext = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Choose the next workflow step"]',
+    )!;
+    const duplicateOptions = [...thirdNext.options].filter((option) =>
+      option.textContent?.startsWith("New worker ("),
+    );
+    expect(duplicateOptions).toHaveLength(2);
+    setValue(thirdNext, "end:completed");
+
+    const cards = container!.querySelectorAll<HTMLButtonElement>(
+      ".agent-workflow-step-card",
+    );
+    const workerA = cards[1]!.dataset.workflowNodeId!;
+    const workerB = cards[2]!.dataset.workflowNodeId!;
+    const workerC = cards[3]!.dataset.workflowNodeId!;
+    act(() => cards[2]!.click());
+    const secondNext = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Choose the next workflow step"]',
+    )!;
+    setValue(secondNext, workerC);
+    act(() => cards[1]!.click());
+    const firstWorkerNext = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Choose the next workflow step"]',
+    )!;
+    setValue(firstWorkerNext, workerB);
+    act(() => cards[0]!.click());
+    const entryNext = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Choose the next workflow step"]',
+    )!;
+    setValue(entryNext, workerA);
+
+    await act(async () => click("Save workflow"));
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
+  it("saves the current JSON draft without Apply and blocks invalid JSON", async () => {
+    const onSave = render();
+    click("JSON");
+    const json = container!.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Workflow JSON draft"]',
+    )!;
+    const edited = { ...JSON.parse(json.value), name: "Edited in JSON" };
+    setValue(json, JSON.stringify(edited, null, 2));
+    await act(async () => click("Save workflow"));
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "Edited in JSON" }),
+      null,
+      expect.objectContaining({ draft: expect.any(String) }),
+    );
+
+    act(() => root?.unmount());
+    container!.remove();
+    root = undefined;
+    container = undefined;
+
+    const invalidSave = render();
+    click("JSON");
+    const invalid = container!.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Workflow JSON draft"]',
+    )!;
+    setValue(invalid, "{");
+    await act(async () => click("Save workflow"));
+    expect(invalidSave).not.toHaveBeenCalled();
+    expect(
+      container!.querySelector('[aria-label="Workflow JSON draft"]')?.value,
+    ).toBe("{");
+    expect(container!.textContent).toContain("Invalid JSON");
+  });
+
+  it("keeps Apply separate from Save and preserves JSON after a failed save", async () => {
+    const onSave = render(vi.fn().mockRejectedValue(new Error("disk full")));
+    click("JSON");
+    const json = container!.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Workflow JSON draft"]',
+    )!;
+    const text = JSON.stringify(
+      { ...JSON.parse(json.value), name: "Applied draft" },
+      null,
+      2,
+    );
+    setValue(json, text);
+    click("Apply");
+    expect(onSave).not.toHaveBeenCalled();
+    click("BUILD");
+    expect(
+      container!.querySelectorAll<HTMLInputElement>("input")[0]!.value,
+    ).toBe("Applied draft");
+    await act(async () => click("Save workflow"));
+    expect(onSave).toHaveBeenCalledOnce();
+    click("JSON");
+    expect(
+      container!.querySelector<HTMLTextAreaElement>(
+        '[aria-label="Workflow JSON draft"]',
+      )?.value,
+    ).toBe(text);
+    expect(container!.textContent).toContain("disk full");
+  });
+
+  it("retains the original Build and scope baseline after a navigation remount", () => {
+    const onCancel = vi.fn();
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const initialDefinition = defaultAgentWorkflowDefinition();
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "before-navigation",
+          initialDefinition,
+          initialScopeWorkspaceId: "workspace-a",
+          workspaceChoices: [
+            { id: "workspace-a", name: "Alpha" },
+            { id: "workspace-b", name: "Beta" },
+          ],
+          onDraftChange: (draft) => {
+            retained = draft;
+          },
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    setValue(
+      container!.querySelectorAll<HTMLInputElement>("input")[0]!,
+      "Edited before leaving",
+    );
+    select("Workflow scope", "workspace-b");
+    expect(retained!.baselineScopeWorkspaceId).toBe("workspace-a");
+
+    // Simulate App retaining the draft while navigation unmounts this editor.
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "after-navigation",
+          initialDraft: retained!,
+          workspaceChoices: [
+            { id: "workspace-a", name: "Alpha" },
+            { id: "workspace-b", name: "Beta" },
+          ],
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    click("Cancel");
+    expect(
+      container!.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Discard unsaved Build and JSON changes");
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("preserves a global scope baseline after scope-only navigation remount", () => {
+    const onCancel = vi.fn();
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "global-before-navigation",
+          initialScopeWorkspaceId: null,
+          workspaceChoices: [{ id: "workspace-a", name: "Alpha" }],
+          onDraftChange: (draft) => {
+            retained = draft;
+          },
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    select("Workflow scope", "workspace-a");
+    expect(retained!.baselineScopeWorkspaceId).toBeNull();
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "global-after-navigation",
+          initialDraft: retained!,
+          workspaceChoices: [{ id: "workspace-a", name: "Alpha" }],
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    click("Cancel");
+    expect(
+      container!.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Discard unsaved Build and JSON changes");
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("does not re-publish a draft when its retaining caller rerenders", () => {
+    const notifications = vi.fn();
+    let rerenderCaller: (() => void) | undefined;
+    function RetainingCaller() {
+      const [retained, setRetained] = useState<
+        AgentWorkflowBuilderDraft | undefined
+      >();
+      const [, setTick] = useState(0);
+      rerenderCaller = () => setTick((current) => current + 1);
+      const onDraftChange = useCallback((draft: AgentWorkflowBuilderDraft) => {
+        notifications(draft);
+        setRetained((current) =>
+          current?.revision === draft.revision ? current : draft,
+        );
+      }, []);
+      return createElement(AgentWorkflowBuilder, {
+        key: "stable-editor-session",
+        initialDraft: retained,
+        onDraftChange,
+        onSave: vi.fn(),
+        onCancel: vi.fn(),
+      });
+    }
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root?.render(createElement(RetainingCaller)));
+    // The initial parent retention causes one synchronizing publication. A
+    // caller rerender must not make the stable App callback restart that loop.
+    expect(notifications).toHaveBeenCalledTimes(2);
+    act(() => rerenderCaller?.());
+    expect(notifications).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not overwrite unresolved JSON with a conflicting Build edit or Cancel", () => {
+    const onCancel = vi.fn();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, { onSave: vi.fn(), onCancel }),
+      ),
+    );
+    click("JSON");
+    const json = container!.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Workflow JSON draft"]',
+    )!;
+    const text = JSON.stringify(
+      { ...JSON.parse(json.value), name: "Unresolved JSON" },
+      null,
+      2,
+    );
+    setValue(json, text);
+    click("BUILD");
+    const name = container!.querySelectorAll<HTMLInputElement>("input")[0]!;
+    setValue(name, "Build overwrite");
+    expect(
+      container!.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Build change has not been made");
+    click("Keep editing JSON");
+    click("JSON");
+    expect(
+      container!.querySelector<HTMLTextAreaElement>(
+        '[aria-label="Workflow JSON draft"]',
+      )?.value,
+    ).toBe(text);
+    click("Cancel");
+    expect(
+      container!.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Discard unsaved");
+    click("Keep editing");
+    expect(onCancel).not.toHaveBeenCalled();
+    click("Cancel");
+    click("Discard changes");
+    expect(onCancel).toHaveBeenCalledOnce();
   });
 });

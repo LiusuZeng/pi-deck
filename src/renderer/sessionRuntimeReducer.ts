@@ -155,6 +155,10 @@ export interface SessionViewModel {
   status: SessionStatus;
   updatedAt: string;
   updatedAtMs: number;
+  /** A filesystem-derived fallback rather than a transcript timestamp. */
+  updatedAtIsEstimated?: boolean;
+  /** False means summary-derived preview/count information is incomplete. */
+  messageCountIsComplete?: boolean;
   timeline: TimelineItem[];
   baseState: BaseSessionState;
   overlays: SessionOverlays;

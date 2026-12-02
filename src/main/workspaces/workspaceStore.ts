@@ -47,6 +47,8 @@ const workspaceSessionRefSchema = z
     createdAtMs: z.number().optional(),
     completedAtMs: z.number().optional(),
     messageCount: z.number().int().min(0).optional(),
+    messageCountIsComplete: z.boolean().optional(),
+    updatedAtIsEstimated: z.boolean().optional(),
     missingSinceMs: z.number().optional(),
     archivedAtMs: z.number().optional(),
     // Set only when the containing workspace archive cascaded to this ref.
@@ -171,6 +173,8 @@ const legacyProjectSessionRefSchema = z
     createdAtMs: z.number().optional(),
     completedAtMs: z.number().optional(),
     messageCount: z.number().int().min(0).optional(),
+    messageCountIsComplete: z.boolean().optional(),
+    updatedAtIsEstimated: z.boolean().optional(),
     missingSinceMs: z.number().optional(),
   })
   .strict();
@@ -761,6 +765,8 @@ export class WorkspaceStore {
     updatedAtMs?: number;
     completedAtMs?: number;
     messageCount?: number;
+    messageCountIsComplete?: boolean;
+    updatedAtIsEstimated?: boolean;
     preview?: string;
   }): Promise<WorkspaceSessionMutationResult> {
     const workspaceId = z.string().uuid().parse(options.workspaceId);
@@ -788,6 +794,16 @@ export class WorkspaceStore {
         : existing?.messageCount !== undefined
           ? { messageCount: existing.messageCount }
           : {}),
+      ...(options.messageCountIsComplete !== undefined
+        ? {}
+        : existing?.messageCountIsComplete !== undefined
+          ? { messageCountIsComplete: existing.messageCountIsComplete }
+          : {}),
+      ...(options.updatedAtIsEstimated !== undefined
+        ? {}
+        : existing?.updatedAtIsEstimated !== undefined
+          ? { updatedAtIsEstimated: existing.updatedAtIsEstimated }
+          : {}),
       ...(options.preview !== undefined
         ? {}
         : existing?.preview !== undefined
@@ -813,6 +829,8 @@ export class WorkspaceStore {
       updatedAtMs?: number;
       completedAtMs?: number;
       messageCount?: number;
+      messageCountIsComplete?: boolean;
+      updatedAtIsEstimated?: boolean;
       preview?: string;
     },
     claimOptions: { requireUnassigned?: boolean } = {},
@@ -1337,6 +1355,12 @@ export class WorkspaceStore {
           ...(ref.messageCount !== undefined
             ? { messageCount: ref.messageCount }
             : {}),
+          ...(ref.messageCountIsComplete !== undefined
+            ? { messageCountIsComplete: ref.messageCountIsComplete }
+            : {}),
+          ...(ref.updatedAtIsEstimated !== undefined
+            ? { updatedAtIsEstimated: ref.updatedAtIsEstimated }
+            : {}),
           ...(ref.missingSinceMs !== undefined
             ? { missingSinceMs: ref.missingSinceMs }
             : {}),
@@ -1651,6 +1675,8 @@ function sessionSummaryFromSnapshot(
     updatedAtMs?: number;
     completedAtMs?: number;
     messageCount?: number;
+    messageCountIsComplete?: boolean;
+    updatedAtIsEstimated?: boolean;
     preview?: string;
   },
 ): ChatSessionSummary {
@@ -1662,6 +1688,12 @@ function sessionSummaryFromSnapshot(
     title: options.title ?? "",
     updatedAtMs: options.updatedAtMs ?? Date.now(),
     messageCount: options.messageCount ?? 0,
+    ...(options.messageCountIsComplete !== undefined
+      ? { messageCountIsComplete: options.messageCountIsComplete }
+      : {}),
+    ...(options.updatedAtIsEstimated !== undefined
+      ? { updatedAtIsEstimated: options.updatedAtIsEstimated }
+      : {}),
     ...(options.sessionId ? { sessionId: options.sessionId } : {}),
     ...(options.cwd ? { cwd: options.cwd } : {}),
     ...(options.preview ? { preview: options.preview } : {}),
@@ -1704,11 +1736,11 @@ function sessionRefFromSummary(
       : existing?.titleOverride
         ? { titleOverride: existing.titleOverride }
         : {}),
-    ...(summary.preview
-      ? { preview: summary.preview }
-      : existing?.preview
-        ? { preview: existing.preview }
-        : {}),
+    // Repository summaries are authoritative: an omitted preview means the
+    // fresh scan could not establish one, not that a stale cached preview is
+    // still valid. Metadata-only snapshots pre-populate their retained fields
+    // in upsertSessionRefFromSnapshot before arriving here.
+    ...(summary.preview ? { preview: summary.preview } : {}),
     ...(existing?.archivedAtMs !== undefined
       ? { archivedAtMs: existing.archivedAtMs }
       : {}),
@@ -1727,6 +1759,14 @@ function sessionRefFromSummary(
       ? { completedAtMs: summary.completedAtMs }
       : {}),
     messageCount: summary.messageCount,
+    // Accuracy fields describe this repository result. Do not revive a prior
+    // capped/estimated qualification when a fresh complete result omits it.
+    ...(summary.messageCountIsComplete !== undefined
+      ? { messageCountIsComplete: summary.messageCountIsComplete }
+      : {}),
+    ...(summary.updatedAtIsEstimated !== undefined
+      ? { updatedAtIsEstimated: summary.updatedAtIsEstimated }
+      : {}),
   };
 }
 
@@ -1747,6 +1787,12 @@ function toCachedSummary(ref: WorkspaceSessionRef): ChatSessionSummary {
       ? { completedAtMs: ref.completedAtMs }
       : {}),
     messageCount: ref.messageCount ?? 0,
+    ...(ref.messageCountIsComplete !== undefined
+      ? { messageCountIsComplete: ref.messageCountIsComplete }
+      : {}),
+    ...(ref.updatedAtIsEstimated !== undefined
+      ? { updatedAtIsEstimated: ref.updatedAtIsEstimated }
+      : {}),
     ...(ref.preview ? { preview: ref.preview } : {}),
     ...(ref.archivedAtMs !== undefined
       ? { archivedAtMs: ref.archivedAtMs }
@@ -1771,6 +1817,8 @@ function sameSessionRefData(
     existing.createdAtMs === candidate.createdAtMs &&
     existing.completedAtMs === candidate.completedAtMs &&
     existing.messageCount === candidate.messageCount &&
+    existing.messageCountIsComplete === candidate.messageCountIsComplete &&
+    existing.updatedAtIsEstimated === candidate.updatedAtIsEstimated &&
     existing.missingSinceMs === undefined
   );
 }

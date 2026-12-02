@@ -50,6 +50,7 @@ function renderMenu(
     models?: ChatModelSummary[];
     selectedModel?: ChatModelSummary;
     onSelectModel?: (provider: string, modelId: string) => void;
+    onKeyDown?: (event: KeyboardEvent) => void;
   } = {},
 ) {
   const props = {
@@ -64,7 +65,15 @@ function renderMenu(
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
-  act(() => root?.render(createElement(PiModelThinkingMenu, props)));
+  act(() =>
+    root?.render(
+      createElement(
+        "div",
+        { onKeyDown: initial.onKeyDown },
+        createElement(PiModelThinkingMenu, props),
+      ),
+    ),
+  );
   return props;
 }
 
@@ -79,6 +88,17 @@ function openModelSubmenu() {
   act(() => modelTrigger?.click());
 }
 
+function setSearchValue(input: HTMLInputElement | null, value: string) {
+  act(() => {
+    const setValue = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    setValue?.call(input, value);
+    input?.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
 describe("PiModelThinkingMenu", () => {
   it("shows selected model identity in accessible and open-menu labels", () => {
     renderMenu();
@@ -89,6 +109,8 @@ describe("PiModelThinkingMenu", () => {
     expect(trigger?.getAttribute("aria-label")).toContain(
       "Claude Opus 4.5 — claude-opus-4-5 [anthropic]",
     );
+    expect(trigger?.textContent).toContain("Claude Opus 4.5");
+    expect(trigger?.textContent).toContain("high");
 
     act(() => trigger?.click());
     const modelTrigger = document.querySelector<HTMLButtonElement>(
@@ -155,6 +177,132 @@ describe("PiModelThinkingMenu", () => {
     expect(onSelectModel).toHaveBeenCalledWith(
       "llm-gateway-bedrock",
       "global.anthropic.claude-opus-4-5-20251101-v1:0",
+    );
+  });
+
+  it("filters a 232-entry catalog by trimmed case-insensitive name, id, and provider without selecting", () => {
+    const largeCatalog: ChatModelSummary[] = Array.from(
+      { length: 232 },
+      (_, index) => ({
+        id: `model-${index}`,
+        name: `Catalog model ${index}`,
+        provider: `provider-${index % 4}`,
+      }),
+    );
+    largeCatalog.push(
+      { id: "needle-id", name: "Shared name", provider: "alpha" },
+      { id: "other-id", name: "Needle name", provider: "beta" },
+      { id: "third-id", name: "Shared name", provider: "Needle provider" },
+      { id: "providerless", name: "No provider", provider: undefined },
+    );
+    const onSelectModel = vi.fn();
+    renderMenu({ models: largeCatalog, onSelectModel });
+    openModelSubmenu();
+
+    const search = document.querySelector<HTMLInputElement>(
+      ".pi-model-search__input",
+    );
+    expect(document.querySelectorAll(".model-choice")).toHaveLength(236);
+    setSearchValue(search, "  NEEDLE  ");
+    expect(document.querySelectorAll(".model-choice")).toHaveLength(3);
+    expect(onSelectModel).not.toHaveBeenCalled();
+
+    act(() =>
+      document
+        .querySelector<HTMLButtonElement>(".pi-model-search__clear")
+        ?.click(),
+    );
+    expect(document.querySelectorAll(".model-choice")).toHaveLength(236);
+    const unavailable = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".model-choice"),
+    ).find((option) => option.dataset.modelId === "providerless");
+    expect(unavailable?.disabled).toBe(true);
+    expect(unavailable?.getAttribute("aria-label")).toContain("unavailable");
+  });
+
+  it("consumes menu Escape before it reaches a surrounding dialog", () => {
+    const onKeyDown = vi.fn();
+    renderMenu({ onKeyDown });
+    openModelSubmenu();
+    const search = document.querySelector<HTMLInputElement>(
+      ".pi-model-search__input",
+    );
+
+    act(() =>
+      search?.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+    expect(document.querySelector(".pi-model-submenu")).toBeNull();
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    const modelTrigger = document.querySelector<HTMLButtonElement>(
+      ".pi-configuration-option.model",
+    );
+    act(() =>
+      modelTrigger?.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+    expect(document.querySelector(".pi-configuration-popover")).toBeNull();
+    expect(onKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("shows no results, supports keyboard navigation from search, and resets search on reopen", () => {
+    renderMenu();
+    openModelSubmenu();
+    const search = document.querySelector<HTMLInputElement>(
+      ".pi-model-search__input",
+    );
+    setSearchValue(search, "nothing");
+    expect(document.querySelector("[role='status']")?.textContent).toContain(
+      "No matching models",
+    );
+    act(() =>
+      search?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      ),
+    );
+    expect(document.querySelector(".pi-model-submenu")).toBeNull();
+    const modelTrigger = document.querySelector<HTMLButtonElement>(
+      ".pi-configuration-option.model",
+    );
+    expect(modelTrigger).toBe(document.activeElement);
+    act(() =>
+      modelTrigger?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      ),
+    );
+    expect(document.querySelector(".pi-configuration-popover")).toBeNull();
+    const configurationTrigger = document.querySelector<HTMLButtonElement>(
+      ".pi-configuration-trigger",
+    );
+    expect(configurationTrigger).toBe(document.activeElement);
+
+    openModelSubmenu();
+    expect(
+      document.querySelector<HTMLInputElement>(".pi-model-search__input")
+        ?.value,
+    ).toBe("");
+
+    const reopenedSearch = document.querySelector<HTMLInputElement>(
+      ".pi-model-search__input",
+    );
+    act(() =>
+      reopenedSearch?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+      ),
+    );
+    expect(document.activeElement).toBe(
+      document.querySelector<HTMLButtonElement>(".model-choice"),
     );
   });
 });

@@ -3180,6 +3180,15 @@ h3 {
   text-align: center;
 }
 
+.activity-inbox-empty--first-run {
+  max-width: 480px;
+}
+
+.activity-inbox-empty--first-run .activity-inbox-empty-action {
+  min-height: 42px;
+  padding-inline: 18px;
+}
+
 .activity-inbox-empty h2 {
   margin-bottom: 5px;
   color: var(--color-text-strong);
@@ -4121,7 +4130,7 @@ body {
 
 .workspace {
   position: relative;
-  grid-template-rows: 48px minmax(0, 1fr) auto;
+  grid-template-rows: 48px auto minmax(0, 1fr) auto;
   background: var(--color-canvas);
 }
 
@@ -4132,16 +4141,16 @@ body {
 .workspace > .starter-page,
 .workspace > .transcript-loading,
 .workspace > .timeline-shell {
-  grid-row: 2;
+  grid-row: 3;
 }
 
 .workspace > .composer {
-  grid-row: 3;
+  grid-row: 4;
 }
 
 .session-surface {
   display: grid;
-  grid-row: 2;
+  grid-row: 3;
   grid-template-rows: auto minmax(0, 1fr);
   min-height: 0;
 }
@@ -4379,31 +4388,30 @@ body {
   gap: 2px;
 }
 
+/* Timed status belongs to the workspace flow, never over an action surface. */
 .ui-status-message {
-  position: fixed;
-  grid-row: 1;
-  z-index: 30;
-  top: 54px;
-  right: 14px;
+  grid-row: 2;
   overflow: hidden;
-  max-width: min(420px, calc(100vw - 32px));
+  max-width: 100%;
+  max-height: 48px;
   border: 1px solid var(--color-border);
-  border-radius: 9px;
+  border-radius: 0;
   padding: 7px 10px;
   color: var(--color-text-muted);
   background: color-mix(in srgb, var(--color-surface) 96%, transparent);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-sm);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
   animation: status-message-dismiss 180ms ease 5s forwards;
 }
 
+/* Keep the reserved row stable: dismissal must not move the reader's
+   transcript or change native scrollbar geometry mid-gesture. */
 @keyframes status-message-dismiss {
   to {
     visibility: hidden;
     opacity: 0;
-    transform: translateY(-4px);
   }
 }
 
@@ -4543,15 +4551,33 @@ body {
 
 .pi-configuration-trigger {
   display: inline-flex;
-  justify-content: space-between;
-  width: 90px;
+  min-width: 0;
+  max-width: 190px;
   height: 30px;
+  gap: 5px;
   border-radius: 999px;
   padding: 0 7px 0 10px;
   color: var(--color-text-muted);
   font-weight: 500;
   background: transparent;
   user-select: none;
+}
+
+.pi-configuration-trigger__model,
+.pi-configuration-trigger__thinking {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pi-configuration-trigger__model {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pi-configuration-trigger__thinking {
+  flex: 0 1 auto;
+  color: var(--color-text-subtle);
 }
 
 .pi-configuration-trigger:hover,
@@ -4561,11 +4587,16 @@ body {
 
 .pi-configuration-popover,
 .pi-model-submenu {
-  position: absolute;
+  position: fixed;
   z-index: 30;
   display: grid;
-  width: 180px;
+  top: var(--pi-menu-top, 8px);
+  left: var(--pi-menu-left, 8px);
+  width: var(--pi-menu-width, 180px);
+  max-height: var(--pi-menu-max-height, 280px);
+  min-height: 0;
   gap: 2px;
+  overflow-y: auto;
   border: 1px solid var(--color-border);
   border-radius: 14px;
   padding: 6px;
@@ -4573,23 +4604,8 @@ body {
   box-shadow: var(--shadow-md);
 }
 
-.pi-configuration-popover {
-  bottom: calc(100% + 8px);
-  left: 0;
-}
-
 .pi-model-submenu {
-  bottom: 6px;
-  left: calc(100% + 6px);
-  width: 320px;
-  max-height: var(--pi-model-submenu-max-height, 280px);
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.pi-model-submenu--below {
-  top: calc(100% + 6px);
-  bottom: auto;
+  width: var(--pi-menu-width, 320px);
 }
 
 .pi-configuration-heading {
@@ -4653,6 +4669,36 @@ body {
   height: 1px;
   margin: 4px 5px;
   background: var(--color-border);
+}
+
+.pi-model-search {
+  display: flex;
+  gap: 4px;
+  padding: 2px;
+}
+
+.pi-model-search__input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  padding: 0 7px;
+  color: var(--color-text);
+  background: var(--color-surface-muted);
+}
+
+.pi-model-search__clear {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.pi-model-search__empty {
+  padding: 10px 8px;
+  color: var(--color-text-subtle);
+  font-size: 12px;
 }
 
 .send-button {
@@ -4732,17 +4778,6 @@ body {
 
   .composer-spacer {
     display: none;
-  }
-
-  .pi-model-submenu {
-    bottom: calc(100% + 6px);
-    left: 0;
-    width: min(320px, calc(100vw - 20px));
-  }
-
-  .pi-model-submenu--below {
-    top: calc(100% + 6px);
-    bottom: auto;
   }
 
   .starter-page {

@@ -15,7 +15,9 @@ import {
   setLoopDecider,
   setManagedWorkers,
   setOrchestratorMode,
+  validateBuildDraft,
   validateJsonDraft,
+  workflowNodeLabel,
   workflowRoleTemplates,
   type WorkflowRole,
   type AgentWorkflowDefinition,
@@ -43,6 +45,44 @@ export interface WorkflowScopeChoice {
   id: string;
   name: string;
 }
+export interface AgentWorkflowBuilderDraft {
+  /** Canonical document currently shown by Build/Graph. */
+  definition: AgentWorkflowDefinition;
+  /** The original document used to decide whether Cancel needs confirmation. */
+  baselineDefinition: AgentWorkflowDefinition;
+  draft: string;
+  selectedId: string;
+  scopeWorkspaceId: string | null;
+  /** The original scope used to decide whether Cancel needs confirmation. */
+  baselineScopeWorkspaceId: string | null;
+  /** Monotonic renderer-lifetime revision for an in-flight Save fence. */
+  revision: number;
+  view: View;
+  /** A persistence failure must survive an in-app editor remount. */
+  saveError?: string;
+}
+function initialDraftScope(
+  initialDraft: AgentWorkflowBuilderDraft | undefined,
+  initialScopeWorkspaceId: string | null | undefined,
+): string | null {
+  // null is an intentional global scope, not an absent fallback value.
+  return initialDraft === undefined
+    ? (initialScopeWorkspaceId ?? null)
+    : initialDraft.scopeWorkspaceId;
+}
+
+function initialDraftBaselineScope(
+  initialDraft: AgentWorkflowBuilderDraft | undefined,
+  initialScopeWorkspaceId: string | null | undefined,
+): string | null {
+  // Old retained drafts may lack this field. New drafts always include it,
+  // including a meaningful null baseline.
+  return initialDraft !== undefined &&
+    "baselineScopeWorkspaceId" in initialDraft
+    ? initialDraft.baselineScopeWorkspaceId
+    : (initialScopeWorkspaceId ?? null);
+}
+
 const modelChoiceValue = (
   choice: Pick<WorkflowModelChoice, "provider" | "id">,
 ) => [choice.provider, choice.id].filter(Boolean).join("/");
@@ -69,20 +109,55 @@ const optional = (value: string) => value || undefined;
 const destinationLabel = (
   definition: AgentWorkflowDefinition,
   target: AgentWorkflowDefinition["relationships"][number]["to"],
-): string =>
-  "nodeId" in target
-    ? (definition.nodes.find((node) => node.id === target.nodeId)?.name ??
-      "Unavailable step")
-    : `End workflow: ${target.end}`;
+): string => {
+  const node =
+    "nodeId" in target
+      ? definition.nodes.find((item) => item.id === target.nodeId)
+      : undefined;
+  return node
+    ? workflowNodeLabel(definition, node)
+    : "nodeId" in target
+      ? "Unavailable step"
+      : `End workflow: ${target.end}`;
+};
 const connectionLabel = (equals: boolean | string | undefined): string =>
   equals === undefined ? "On completion" : `When ${String(equals)}`;
 const isCompactViewport = () =>
   typeof window !== "undefined" &&
   window.matchMedia?.("(max-width: 720px)").matches === true;
+const focusableSelector =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+function dialogFocusableElements(
+  dialog: HTMLElement | null,
+  ownerId: string,
+): HTMLElement[] {
+  const isFocusable = (element: HTMLElement) => {
+    const closedDetails = element.closest("details:not([open])");
+    return !closedDetails || element === closedDetails.querySelector("summary");
+  };
+  const contained = Array.from(
+    dialog?.querySelectorAll<HTMLElement>(focusableSelector) ?? [],
+  ).filter(isFocusable);
+  // Menus are portalled to escape the inspector's overflow. Associate their
+  // controls with this dialog so Tab cannot enter the document behind it.
+  const portalled = Array.from(
+    document.querySelectorAll<HTMLElement>("[data-pi-focus-boundary-owner]"),
+  )
+    .filter((portal) => portal.dataset.piFocusBoundaryOwner === ownerId)
+    .flatMap((portal) =>
+      Array.from(portal.querySelectorAll<HTMLElement>(focusableSelector)),
+    )
+    .filter(isFocusable);
+  return [...contained, ...portalled];
+}
 
 /** Canonical agentWorkflow editor. Build mutations only update the canonical workflow document. */
 export function AgentWorkflowBuilder(props: {
   initialDefinition?: AgentWorkflowDefinition;
+  /** Renderer-lifetime state retained when in-app navigation unmounts the editor. */
+  initialDraft?: AgentWorkflowBuilderDraft;
+  onDraftChange?(draft: AgentWorkflowBuilderDraft): void;
   /** Active workspaces eligible for new scope selections. */
   workspaceChoices?: WorkflowScopeChoice[];
   /** null is global; a saved unavailable ID is retained while editing. */
@@ -92,21 +167,35 @@ export function AgentWorkflowBuilder(props: {
   onSave(
     definition: AgentWorkflowDefinition,
     scopeWorkspaceId: string | null,
+    draft: AgentWorkflowBuilderDraft,
   ): Promise<void> | void;
   onCancel(): void;
 }): ReactElement {
   const [definition, setDefinition] = useState(
-    () => props.initialDefinition ?? defaultAgentWorkflowDefinition(),
+    () =>
+      props.initialDraft?.definition ??
+      props.initialDefinition ??
+      defaultAgentWorkflowDefinition(),
   );
-  const [view, setView] = useState<View>("build");
-  const [scopeWorkspaceId, setScopeWorkspaceId] = useState<string | null>(
-    () => props.initialScopeWorkspaceId ?? null,
+  const [view, setView] = useState<View>(
+    () => props.initialDraft?.view ?? "build",
   );
-  const [selectedId, setSelectedId] = useState(definition.entryNodeId);
-  const [draft, setDraft] = useState(definitionJson(definition));
+  const [scopeWorkspaceId, setScopeWorkspaceId] = useState<string | null>(() =>
+    initialDraftScope(props.initialDraft, props.initialScopeWorkspaceId),
+  );
+  const [selectedId, setSelectedId] = useState(
+    () => props.initialDraft?.selectedId ?? definition.entryNodeId,
+  );
+  const [draft, setDraft] = useState(
+    () => props.initialDraft?.draft ?? definitionJson(definition),
+  );
   const [jsonError, setJsonError] = useState<string>();
-  const [saveError, setSaveError] = useState<string>();
+  const [saveError, setSaveError] = useState<string | undefined>(
+    () => props.initialDraft?.saveError,
+  );
   const [showPicker, setShowPicker] = useState(false);
+  const [buildConflictOpen, setBuildConflictOpen] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [compactLayout, setCompactLayout] = useState(isCompactViewport);
   const inspectorId = useId();
@@ -118,6 +207,19 @@ export function AgentWorkflowBuilder(props: {
   const originCardRef = useRef<HTMLButtonElement>(null);
   const previousCompactLayout = useRef(compactLayout);
   const initialFocus = useRef(0);
+  const canonicalDraftRef = useRef(definitionJson(definition));
+  // These values belong to the editing session, rather than to this component
+  // mount.  App retains a draft while sidebar/workspace navigation unmounts us,
+  // so recreating the baseline from the edited draft would make Cancel silently
+  // discard real Build and scope changes after returning.
+  const initialDefinitionRef = useRef(
+    definitionJson(props.initialDraft?.baselineDefinition ?? definition),
+  );
+  const initialScopeRef = useRef(
+    initialDraftBaselineScope(props.initialDraft, scopeWorkspaceId),
+  );
+  const draftRevisionRef = useRef(props.initialDraft?.revision ?? 0);
+  const draftFingerprintRef = useRef<string | undefined>(undefined);
   const selected =
     definition.nodes.find((node) => node.id === selectedId) ??
     definition.nodes[0]!;
@@ -164,26 +266,93 @@ export function AgentWorkflowBuilder(props: {
     .filter((choice) => !choice.disabled)
     .map((choice) => choice.id);
   const edges = useMemo(() => graphEdges(definition), [definition]);
-  const validationError = useMemo(
-    () => validateJsonDraft(definitionJson(definition)).error,
+  const buildValidation = useMemo(
+    () => validateBuildDraft(definition),
     [definition],
   );
+  const draftHasUnappliedChanges = useMemo(() => {
+    const canonical = definitionJson(definition);
+    // A Build update can render before its synchronizing effect updates draft.
+    // That previous canonical text is not a user JSON edit.
+    if (draft === canonical || draft === canonicalDraftRef.current)
+      return false;
+    const parsed = validateJsonDraft(draft).definition;
+    return !parsed || definitionJson(parsed) !== canonical;
+  }, [definition, draft]);
+  const hasUnsavedChanges =
+    draftHasUnappliedChanges ||
+    definitionJson(definition) !== initialDefinitionRef.current ||
+    scopeWorkspaceId !== initialScopeRef.current;
   const update = (
     next:
       | AgentWorkflowDefinition
       | ((current: AgentWorkflowDefinition) => AgentWorkflowDefinition),
-  ) => {
+  ): boolean => {
+    if (draftHasUnappliedChanges) {
+      setBuildConflictOpen(true);
+      return false;
+    }
     setDefinition((current) =>
       typeof next === "function" ? next(current) : next,
     );
     setJsonError(undefined);
+    return true;
   };
   const patch = (node: AgentWorkflowNode) =>
     update((current) => updateNode(current, node));
-  // Keep the JSON view in lockstep with the committed canonical document. This
-  // cannot be done from a render-time snapshot: consecutive controls may be
-  // batched before a new render provides a fresh `definition`.
-  useEffect(() => setDraft(definitionJson(definition)), [definition]);
+  // Keep a clean JSON view in lockstep with the canonical document, without
+  // replacing unresolved JSON text after a Build mutation or failed save.
+  useEffect(() => {
+    const nextCanonical = definitionJson(definition);
+    const previousCanonical = canonicalDraftRef.current;
+    setDraft((current) => {
+      if (current === previousCanonical) return nextCanonical;
+      const parsed = validateJsonDraft(current).definition;
+      return parsed && definitionJson(parsed) === previousCanonical
+        ? nextCanonical
+        : current;
+    });
+    canonicalDraftRef.current = nextCanonical;
+  }, [definition]);
+  useEffect(() => {
+    const next = {
+      definition,
+      baselineDefinition:
+        props.initialDraft?.baselineDefinition ??
+        props.initialDefinition ??
+        definition,
+      draft,
+      selectedId,
+      scopeWorkspaceId,
+      baselineScopeWorkspaceId: initialDraftBaselineScope(
+        props.initialDraft,
+        props.initialScopeWorkspaceId,
+      ),
+      view,
+      ...(saveError === undefined ? {} : { saveError }),
+    } satisfies Omit<AgentWorkflowBuilderDraft, "revision">;
+    const fingerprint = JSON.stringify(next);
+    if (
+      draftFingerprintRef.current !== undefined &&
+      draftFingerprintRef.current !== fingerprint
+    ) {
+      draftRevisionRef.current += 1;
+    }
+    draftFingerprintRef.current = fingerprint;
+    props.onDraftChange?.({ ...next, revision: draftRevisionRef.current });
+  }, [
+    definition,
+    draft,
+    props.initialDefinition,
+    props.initialDraft?.baselineDefinition,
+    props.initialDraft?.baselineScopeWorkspaceId,
+    props.initialScopeWorkspaceId,
+    props.onDraftChange,
+    saveError,
+    scopeWorkspaceId,
+    selectedId,
+    view,
+  ]);
   useEffect(() => {
     const media = window.matchMedia?.("(max-width: 720px)");
     const updateLayout = () => setCompactLayout(media?.matches === true);
@@ -242,23 +411,28 @@ export function AgentWorkflowBuilder(props: {
       return;
     }
     if (event.key !== "Tab") return;
-    const focusable = Array.from(
-      inspectorRef.current?.querySelectorAll<HTMLElement>(
-        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
-      ) ?? [],
-    ).filter((element) => {
-      const closedDetails = element.closest("details:not([open])");
-      return (
-        !closedDetails || element === closedDetails.querySelector("summary")
-      );
-    });
+    const focusable = dialogFocusableElements(
+      inspectorRef.current,
+      inspectorId,
+    );
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (!first || !last) return;
-    if (event.shiftKey && document.activeElement === first) {
+    const active = document.activeElement as HTMLElement | null;
+    if (!first || !last || active === null) return;
+    const portalled = !inspectorRef.current?.contains(active);
+    if (portalled && focusable.includes(active)) {
+      // Browser tab order follows the body, not React's portal ownership.
+      // Move every portal-originating Tab through the dialog's virtual order.
+      event.preventDefault();
+      const index = focusable.indexOf(active);
+      const next =
+        (index + (event.shiftKey ? -1 : 1) + focusable.length) %
+        focusable.length;
+      focusable[next]?.focus();
+    } else if (event.shiftKey && active === first) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && active === last) {
       event.preventDefault();
       first.focus();
     }
@@ -324,31 +498,75 @@ export function AgentWorkflowBuilder(props: {
     equals: boolean | string | undefined,
     value: string,
   ): boolean =>
-    validateJsonDraft(
-      definitionJson(relationshipDefinition(from, equals, value)),
-    ).definition !== undefined;
+    validateBuildDraft(relationshipDefinition(from, equals, value)).repairable;
   const relationship = (
     from: string,
     equals: boolean | string | undefined,
     value: string,
   ) => {
     const next = relationshipDefinition(from, equals, value);
-    if (validateJsonDraft(definitionJson(next)).definition) update(next);
+    if (validateBuildDraft(next).repairable) update(next);
   };
   const changeMode = (
     node: Extract<AgentWorkflowNode, { role: "orchestrator" }>,
     mode: "loop" | "fanout",
   ) => update(setOrchestratorMode(definition, node.id, mode));
+  const applyJsonDraft = (): AgentWorkflowDefinition | undefined => {
+    const result = validateJsonDraft(draft);
+    if (!result.definition) {
+      setJsonError(result.error);
+      setView("json");
+      return undefined;
+    }
+    setDefinition(result.definition);
+    setSelectedId(result.definition.entryNodeId);
+    setJsonError(undefined);
+    return result.definition;
+  };
   const save = async () => {
-    const result = validateJsonDraft(definitionJson(definition));
+    // A JSON draft is the current document whenever it differs semantically;
+    // never persist an older Build snapshot behind the user's back.
+    const result = validateJsonDraft(
+      draftHasUnappliedChanges ? draft : definitionJson(definition),
+    );
     if (!result.definition) {
       setSaveError(result.error);
+      setJsonError(result.error);
+      setView("json");
       return;
     }
+    // Keep Build in sync before persistence as well as passing the parsed
+    // document to App.  Reserve the revision that the synchronizing draft
+    // effect will publish, so App can distinguish a later edit from this Save.
+    const appliesJson =
+      definitionJson(result.definition) !== definitionJson(definition);
+    const saveRevision = draftRevisionRef.current + (appliesJson ? 1 : 0);
+    if (appliesJson) {
+      setDefinition(result.definition);
+      setSelectedId(result.definition.entryNodeId);
+    }
+    const saveDraft: AgentWorkflowBuilderDraft = {
+      definition: result.definition,
+      baselineDefinition:
+        props.initialDraft?.baselineDefinition ??
+        props.initialDefinition ??
+        definition,
+      draft,
+      selectedId: result.definition.entryNodeId,
+      scopeWorkspaceId,
+      baselineScopeWorkspaceId: initialDraftBaselineScope(
+        props.initialDraft,
+        props.initialScopeWorkspaceId,
+      ),
+      revision: saveRevision,
+      view,
+    };
     try {
       setSaveError(undefined);
-      await props.onSave(result.definition, scopeWorkspaceId);
+      await props.onSave(result.definition, scopeWorkspaceId, saveDraft);
     } catch (error) {
+      // App also records this in its retained draft, because this component may
+      // have unmounted during a workspace switch before the request failed.
       setSaveError(error instanceof Error ? error.message : String(error));
     }
   };
@@ -395,7 +613,7 @@ export function AgentWorkflowBuilder(props: {
         )
         .map((node) => (
           <option key={node.id} value={node.id}>
-            {node.name}
+            {workflowNodeLabel(definition, node)}
           </option>
         ))}
     </>
@@ -421,15 +639,14 @@ export function AgentWorkflowBuilder(props: {
     } as AgentWorkflowNode);
   };
   const canSetInputBinding = (sourceNodeId: string, checked: boolean) =>
-    validateJsonDraft(
-      definitionJson(inputBindingDefinition(sourceNodeId, checked)),
-    ).definition !== undefined;
+    validateBuildDraft(inputBindingDefinition(sourceNodeId, checked))
+      .repairable;
   const inputSourceOptions = topLevel.filter(
     (node) => node.id !== selected.id && canSetInputBinding(node.id, true),
   );
   const setInputBinding = (sourceNodeId: string, checked: boolean) => {
     const next = inputBindingDefinition(sourceNodeId, checked);
-    if (validateJsonDraft(definitionJson(next)).definition) update(next);
+    if (validateBuildDraft(next).repairable) update(next);
   };
   return (
     <div className="agent-workflow-builder">
@@ -438,7 +655,9 @@ export function AgentWorkflowBuilder(props: {
           <button
             type="button"
             className="workflow-back-button"
-            onClick={props.onCancel}
+            onClick={() =>
+              hasUnsavedChanges ? setDiscardOpen(true) : props.onCancel()
+            }
           >
             ← Agent Workflows
           </button>
@@ -453,7 +672,9 @@ export function AgentWorkflowBuilder(props: {
           <button
             type="button"
             className="workflow-secondary-button"
-            onClick={props.onCancel}
+            onClick={() =>
+              hasUnsavedChanges ? setDiscardOpen(true) : props.onCancel()
+            }
           >
             Cancel
           </button>
@@ -581,8 +802,8 @@ export function AgentWorkflowBuilder(props: {
                       role="menuitem"
                       onClick={() => {
                         const next = addRole(definition, role.id);
-                        update(next.definition);
-                        setSelectedId(next.selectedId);
+                        if (update(next.definition))
+                          setSelectedId(next.selectedId);
                         setShowPicker(false);
                       }}
                     >
@@ -682,9 +903,9 @@ export function AgentWorkflowBuilder(props: {
                 Close inspector
               </button>
             </div>
-            {validationError && (
+            {buildValidation.guidance.length > 0 && (
               <p className="agent-workflow-validation" role="alert">
-                {validationError}
+                {buildValidation.guidance[0]}
               </p>
             )}
             <label className="workflow-field">
@@ -1255,6 +1476,9 @@ export function AgentWorkflowBuilder(props: {
                     thinkingLevels={menuThinkingLevels}
                     selectedThinking={selectedThinkingValue || undefined}
                     disabled={false}
+                    {...(compactLayout && inspectorOpen
+                      ? { focusBoundaryOwnerId: inspectorId }
+                      : {})}
                     onSelectModel={(provider, modelId) => {
                       const model = `${provider}/${modelId}`;
                       const nextChoice = props.modelChoices?.find(
@@ -1353,6 +1577,10 @@ export function AgentWorkflowBuilder(props: {
       {view === "json" && (
         <section className="agent-workflow-json">
           <h3>JSON draft</h3>
+          <p>
+            Apply commits valid JSON to Build without saving. Save validates and
+            persists the current JSON draft.
+          </p>
           <textarea
             aria-label="Workflow JSON draft"
             rows={22}
@@ -1390,13 +1618,7 @@ export function AgentWorkflowBuilder(props: {
             <button
               type="button"
               className="workflow-primary-button"
-              onClick={() => {
-                const result = validateJsonDraft(draft);
-                if (result.definition) {
-                  update(result.definition);
-                  setSelectedId(result.definition.entryNodeId);
-                } else setJsonError(result.error);
-              }}
+              onClick={() => void applyJsonDraft()}
             >
               Apply
             </button>
@@ -1406,6 +1628,53 @@ export function AgentWorkflowBuilder(props: {
               {jsonError}
             </p>
           )}
+        </section>
+      )}
+      {buildConflictOpen && (
+        <section className="workflow-error" role="alertdialog">
+          <p>
+            Apply or discard the unresolved JSON draft before editing Build.
+            Your Build change has not been made.
+          </p>
+          <div className="workflow-form-actions">
+            <button
+              type="button"
+              onClick={() => {
+                if (applyJsonDraft()) {
+                  setBuildConflictOpen(false);
+                  setView("build");
+                }
+              }}
+            >
+              Apply JSON draft
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDraft(definitionJson(definition));
+                setJsonError(undefined);
+                setBuildConflictOpen(false);
+              }}
+            >
+              Discard JSON draft
+            </button>
+            <button type="button" onClick={() => setBuildConflictOpen(false)}>
+              Keep editing JSON
+            </button>
+          </div>
+        </section>
+      )}
+      {discardOpen && (
+        <section className="workflow-error" role="alertdialog">
+          <p>Discard unsaved Build and JSON changes?</p>
+          <div className="workflow-form-actions">
+            <button type="button" onClick={() => setDiscardOpen(false)}>
+              Keep editing
+            </button>
+            <button type="button" onClick={props.onCancel}>
+              Discard changes
+            </button>
+          </div>
         </section>
       )}
       {saveError && (

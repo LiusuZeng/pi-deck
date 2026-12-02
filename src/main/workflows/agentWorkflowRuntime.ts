@@ -287,7 +287,11 @@ export function retryWorkflowOccurrence(
   if (isCompletedFanoutAny(parentBeforeRetry, parentNode))
     throw new Error("Cannot retry a child after its fan-out owner completed.");
   const retry = {
-    ...newOccurrence(retryCreationSnapshot(prior), now, highestAttempt + 1),
+    ...newOccurrence(
+      retryCreationSnapshot(run, prior),
+      now,
+      highestAttempt + 1,
+    ),
     // Human checkpoints never enter scheduler admission. Retain the
     // checkpoint status so an explicit Stop -> Retry remains answerable.
     ...(workflowNode.role === "human" ? {} : { status: retryStatus }),
@@ -624,12 +628,45 @@ function route(
         source.iteration,
         source.role === "orchestrator" ? source.id : undefined,
       );
-      if (
-        hasExplicitBindings(next, targetId) &&
-        (!bindingsAreReady(next, targetId, scope) ||
-          next.occurrences.some((item) => item.nodeId === targetId))
-      )
-        continue;
+      if (hasExplicitBindings(next, targetId)) {
+        if (next.occurrences.some((item) => item.nodeId === targetId)) continue;
+        if (!bindingsAreReady(next, targetId, scope)) {
+          // A join may legitimately wait for a sibling which is still ready or
+          // running. It must not, however, disappear when this activated
+          // route selected a branch which can no longer produce one of its
+          // declared inputs. Record that obligation durably rather than
+          // allowing derive() to call the partial route a successful run.
+          const unavailable = unavailableBindings(next, targetId, scope);
+          if (unavailable.length > 0) {
+            const target = node(next.definition, targetId);
+            const failed = newOccurrence(
+              creationSnapshot(target, {
+                parentOccurrenceIds: [source.id],
+                context: [],
+                // An empty explicit snapshot is a durable unresolved-input
+                // obligation. It is deliberately distinct from an unbound
+                // node (which leaves this field undefined), so retries and
+                // prompt rendering cannot inherit an incidental parent.
+                resolvedInputBindings: [],
+                iteration: 1,
+              }),
+              now,
+            );
+            next = add(next, [
+              {
+                ...failed,
+                status: "failed",
+                error: bound(
+                  `Workflow input binding is unavailable: ${unavailable.join(", ")} cannot complete in this execution lineage. Retry or correct the selected route.`,
+                  4_000,
+                ),
+                updatedAtMs: now,
+              },
+            ]);
+          }
+          continue;
+        }
+      }
       const resolvedInputBindings = resolveInputBindings(next, targetId, scope);
       next = add(next, [
         newOccurrence(
@@ -666,25 +703,64 @@ function creationSnapshot(
 /** Copy every creation-time input from the replaced attempt, and nothing that
  * belongs to that attempt's execution. This is the sole retry clone boundary. */
 function retryCreationSnapshot(
+  run: WorkflowRoleRun,
   prior: WorkflowOccurrence,
 ): WorkflowOccurrenceCreationSnapshot {
+  const target = node(run.definition, prior.nodeId);
+  let resolvedInputBindings = prior.resolvedInputBindings;
+  let parentOccurrenceIds = [...prior.parentOccurrenceIds];
+  if (
+    target.inputBindings !== undefined &&
+    !hasCompleteBindingSnapshot(target, prior)
+  ) {
+    // Failed activated joins retain an empty snapshot as an obligation, not a
+    // runnable partial child. A retry may only re-resolve it from this exact
+    // iteration/container lineage; it can never borrow a direct parent.
+    const scope = bindingScopeForOccurrence(run, prior);
+    if (!bindingsAreReady(run, prior.nodeId, scope))
+      throw new Error(
+        "Workflow input bindings are still unresolved for this execution lineage.",
+      );
+    resolvedInputBindings = resolveInputBindings(run, prior.nodeId, scope);
+    parentOccurrenceIds = uniqueIds([
+      ...parentOccurrenceIds,
+      ...bindingSourceOccurrenceIds(resolvedInputBindings),
+    ]);
+  }
   return {
     nodeId: prior.nodeId,
     role: prior.role,
     ...(prior.parentOrchestratorRunId
       ? { parentOrchestratorRunId: prior.parentOrchestratorRunId }
       : {}),
-    parentOccurrenceIds: [...prior.parentOccurrenceIds],
+    parentOccurrenceIds,
     context: [...prior.context],
-    ...(prior.resolvedInputBindings
+    ...(resolvedInputBindings !== undefined
       ? {
-          resolvedInputBindings: prior.resolvedInputBindings.map((binding) => ({
+          resolvedInputBindings: resolvedInputBindings.map((binding) => ({
             ...binding,
           })),
         }
       : {}),
     iteration: prior.iteration,
   };
+}
+
+function hasCompleteBindingSnapshot(
+  target: AgentWorkflowNode,
+  occurrence: WorkflowOccurrence,
+): boolean {
+  if (target.inputBindings === undefined) return true;
+  const resolved = occurrence.resolvedInputBindings;
+  return (
+    resolved !== undefined &&
+    resolved.length === target.inputBindings.length &&
+    resolved.every(
+      (binding, index) =>
+        binding.sourceNodeId === target.inputBindings![index]?.sourceNodeId &&
+        binding.sourceValue === target.inputBindings![index]?.sourceValue,
+    )
+  );
 }
 
 function newOccurrence(
@@ -768,6 +844,30 @@ function bindingScope(
   };
 }
 
+function bindingScopeForOccurrence(
+  run: WorkflowRoleRun,
+  occurrence: WorkflowOccurrence,
+): BindingScope {
+  // A routed fan-out successor has the completed container as a direct parent,
+  // rather than as parentOrchestratorRunId. Retain that immutable container
+  // when retrying an unresolved legacy/failed snapshot.
+  const fanoutParent = occurrence.parentOccurrenceIds
+    .map((id) => run.occurrences.find((item) => item.id === id))
+    .find((parent) => {
+      if (!parent || parent.role !== "orchestrator") return false;
+      const parentNode = node(run.definition, parent.nodeId);
+      return (
+        parentNode.role === "orchestrator" &&
+        parentNode.config.mode === "fanout"
+      );
+    });
+  return bindingScope(
+    occurrence.parentOrchestratorRunId,
+    occurrence.iteration,
+    fanoutParent?.id,
+  );
+}
+
 function bindingCandidates(
   run: WorkflowRoleRun,
   binding: WorkflowNodeInputBinding,
@@ -814,6 +914,91 @@ function bindingsAreReady(
   return (node(run.definition, nodeId).inputBindings ?? []).every(
     (binding) => bindingCandidates(run, binding, scope).length > 0,
   );
+}
+
+/**
+ * Only mark an activated join unavailable when every route to the missing
+ * Worker has already become impossible in this execution scope. In particular,
+ * a sibling that is merely ready/running (or a sequential predecessor that can
+ * still route it) is not an error. This is deliberately runtime-local: old
+ * immutable definition snapshots remain readable while selected conditional
+ * branches become durable obligations only when they are actually activated.
+ */
+function unavailableBindings(
+  run: WorkflowRoleRun,
+  nodeId: string,
+  scope: BindingScope,
+): string[] {
+  return (node(run.definition, nodeId).inputBindings ?? [])
+    .filter(
+      (binding) =>
+        bindingCandidates(run, binding, scope).length === 0 &&
+        !nodeCanStillOccur(run, binding.sourceNodeId, scope, new Set()),
+    )
+    .map((binding) => binding.sourceNodeId);
+}
+
+function nodeCanStillOccur(
+  run: WorkflowRoleRun,
+  nodeId: string,
+  scope: BindingScope,
+  visiting: Set<string>,
+): boolean {
+  if (visiting.has(nodeId)) return true;
+  visiting.add(nodeId);
+  try {
+    const occurrences = run.occurrences.filter(
+      (occurrence) =>
+        occurrence.nodeId === nodeId &&
+        occurrence.parentOrchestratorRunId === scope.parentOrchestratorRunId &&
+        occurrence.iteration === scope.iteration,
+    );
+    // A completed source with output would have been found by
+    // bindingCandidates. Any non-terminal source can still supply the join;
+    // a failed source remains actionable through its explicit retry.
+    if (
+      occurrences.some(
+        (occurrence) =>
+          !["completed", "cancelled", "skipped"].includes(occurrence.status),
+      )
+    )
+      return true;
+
+    const incoming = run.definition.relationships.filter(
+      (relationship) =>
+        "nodeId" in relationship.to && relationship.to.nodeId === nodeId,
+    );
+    return incoming.some((relationship) =>
+      relationshipCanStillRoute(run, relationship, scope, visiting),
+    );
+  } finally {
+    visiting.delete(nodeId);
+  }
+}
+
+function relationshipCanStillRoute(
+  run: WorkflowRoleRun,
+  relationship: AgentWorkflowDefinition["relationships"][number],
+  scope: BindingScope,
+  visiting: Set<string>,
+): boolean {
+  const sources = run.occurrences.filter(
+    (occurrence) =>
+      occurrence.nodeId === relationship.from &&
+      occurrence.parentOrchestratorRunId === scope.parentOrchestratorRunId &&
+      occurrence.iteration === scope.iteration,
+  );
+  if (sources.length === 0)
+    return nodeCanStillOccur(run, relationship.from, scope, visiting);
+  return sources.some((source) => {
+    if (!["completed", "cancelled", "skipped"].includes(source.status))
+      return true;
+    return (
+      source.status === "completed" &&
+      (relationship.when === undefined ||
+        relationship.when.equals === source.output)
+    );
+  });
 }
 
 function resolveInputBindings(

@@ -3593,9 +3593,14 @@ test("scrollbar navigation releases follow and reacquires only toward the end", 
     );
     expectTimelineReaderKeptPosition(readerGrowth);
 
-    // Stop within the app's bottom threshold instead of aiming at the final
-    // sub-pixel of the track; bottom-follow completes the gesture.
-    await dragBrowserScrollbarTo(0.98);
+    // Aim 32 content pixels from the end, safely inside the app's 80px
+    // threshold even after native thumb rounding. A fixed 98% target can stop
+    // outside that threshold as transcript/viewport geometry changes (CI
+    // measured 89px remaining), which correctly does not reacquire follow.
+    const towardEndGeometry = await readScrollbarGeometry();
+    await dragBrowserScrollbarTo(
+      Math.max(0, 1 - 32 / towardEndGeometry.maxScrollTop),
+    );
     await expectTimelineAtBottom(timeline);
     const followedGrowth = await appendTimelineGrowthAndSample(
       timeline,
@@ -5933,7 +5938,7 @@ test("fake delegation is status-only, parent-scoped, and honors direct handling"
   }
 });
 
-test("model submenu stays inside a narrow viewport", async () => {
+test("portalled model menus remain visible and selectable at supported viewport widths", async () => {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "pi-deck-e2e-model-menu-"),
   );
@@ -5943,22 +5948,47 @@ test("model submenu stays inside a narrow viewport", async () => {
   fs.mkdirSync(agentDir, { recursive: true });
 
   const { app, page } = await launchPiDeck(
-    fakeRealModeEnv({ root, projectCwd, agentDir }),
+    fakeRealModeEnv({
+      root,
+      projectCwd,
+      agentDir,
+      fakePiArgs: ["--colliding-models"],
+    }),
   );
   try {
     await expectHealthyPreload(page);
     await enterSessionDetail(page);
-    await page.setViewportSize({ width: 390, height: 600 });
-    await page.locator(".pi-configuration-trigger").click();
-    await page.getByRole("menuitem", { name: /Fake model/ }).click();
-    const modelMenu = page.getByRole("menu", { name: "Available Pi models" });
-    await expect(modelMenu).toBeVisible();
-    const box = await modelMenu.boundingBox();
-    if (box === null) throw new Error("Model menu has no bounding box");
-    expect(box.x).toBeGreaterThanOrEqual(0);
-    expect(box.y).toBeGreaterThanOrEqual(0);
-    expect(box.x + box.width).toBeLessThanOrEqual(390);
-    expect(box.y + box.height).toBeLessThanOrEqual(600);
+    const trigger = page.locator(".pi-configuration-trigger");
+    for (const [width, height] of [
+      [390, 600],
+      [900, 800],
+      [1200, 800],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await trigger.click();
+      const primaryMenu = page.getByRole("menu", {
+        name: "Model and thinking options",
+      });
+      await expect(primaryMenu).toBeVisible();
+      await primaryMenu.getByRole("menuitem", { name: /Claude Opus/ }).click();
+      const modelMenu = page.getByRole("menu", { name: "Available Pi models" });
+      await expect(modelMenu).toBeVisible();
+      const box = await modelMenu.boundingBox();
+      if (box === null) throw new Error("Model menu has no bounding box");
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.y).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+      expect(box.y + box.height).toBeLessThanOrEqual(height);
+      await page
+        .getByRole("menuitemradio", {
+          name: "Claude Opus 4.5 — global.anthropic.claude-opus-4-5-20251101-v1:0 [llm-gateway-bedrock]",
+        })
+        .click();
+      await expect(trigger).toHaveAttribute(
+        "data-model-provider",
+        "llm-gateway-bedrock",
+      );
+    }
   } finally {
     await app.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -6086,7 +6116,17 @@ test("bootstrap creates no saved session and the first draft send creates one", 
       });
       throw error;
     }
-    await expect(configuration).toHaveCSS("width", "90px");
+    await expect(configuration).toContainText("Fake model");
+    const configurationBox = await configuration.boundingBox();
+    if (configurationBox === null)
+      throw new Error("Model configuration trigger has no bounding box");
+    // Identity may grow beyond the old thinking-only 90px control, but must
+    // remain compact enough to leave composer actions hit-testable.
+    expect(configurationBox.width).toBeGreaterThan(90);
+    expect(configurationBox.width).toBeLessThanOrEqual(190);
+    await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
+    // The empty draft intentionally cannot send; layout must not hide its action.
+    await expect(page.getByRole("button", { name: "Send" })).toBeDisabled();
     await configuration.click();
     const maxThinking = page.getByRole("menuitemradio", {
       name: "max",
@@ -6146,6 +6186,7 @@ test("bootstrap creates no saved session and the first draft send creates one", 
 
     const prompt = page.getByLabel("Prompt text");
     await prompt.fill("lazy first prompt");
+    await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
     await prompt.press("Enter");
     await expect(page.getByText("Fake response").first()).toBeVisible();
     expect(fs.existsSync(fakeSessionRoot)).toBe(true);

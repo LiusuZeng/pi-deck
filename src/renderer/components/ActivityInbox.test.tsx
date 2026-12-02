@@ -15,6 +15,7 @@ import {
 import {
   ActivityInbox,
   type ActivityInboxFilter,
+  type ActivityInboxProps,
   type ActivityWorkspace,
 } from "./ActivityInbox.js";
 
@@ -890,6 +891,79 @@ describe("ActivityInbox", () => {
     expect(
       view.querySelector('[data-testid="workspace-work-new-session"]'),
     ).toBeNull();
+  });
+
+  it("simplifies only settled, genuinely empty All Work while retaining workspace choice", () => {
+    const onNewSession = vi.fn();
+    const { view } = renderInbox(
+      buildActivityInbox([]),
+      { type: "all" },
+      vi.fn(),
+      vi.fn(),
+      workspaces,
+      onNewSession,
+    );
+
+    expect(view.querySelector("select")).not.toBeNull();
+    expect(view.querySelector("#activity-inbox-search")).toBeNull();
+    expect(view.querySelector(".activity-inbox-filters")).toBeNull();
+    const cta = view.querySelector<HTMLButtonElement>(
+      ".activity-inbox-empty--first-run .activity-inbox-empty-action",
+    );
+    expect(cta?.textContent).toBe("New session");
+    act(() => cta?.click());
+    expect(onNewSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps search and status controls for loading, filtered, scoped, and saved-idle empty Work", () => {
+    const emptyModel = buildActivityInbox([]);
+    const renderWith = (props: Partial<ActivityInboxProps>) =>
+      root?.render(
+        <ActivityInbox
+          model={emptyModel}
+          onOpenActivityItem={vi.fn()}
+          onScopeChange={vi.fn()}
+          onSelectedFilterChange={vi.fn()}
+          selectedFilter="all"
+          scope={{ type: "all" }}
+          workspaces={workspaces}
+          {...props}
+        />,
+      );
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => renderWith({ discoverySettled: false }));
+    expect(container.querySelector("#activity-inbox-search")).not.toBeNull();
+    expect(container.querySelector(".activity-inbox-filters")).not.toBeNull();
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+      "Loading Work",
+    );
+    expect(
+      container.querySelector('[aria-busy="true"]')?.textContent,
+    ).toContain("Loading Work");
+    expect(container.textContent).not.toContain("No work yet");
+    expect(container.querySelector(".activity-inbox-empty-action")).toBeNull();
+
+    act(() => renderWith({ hasSavedSessions: true }));
+    expect(container.querySelector("#activity-inbox-search")).not.toBeNull();
+    expect(container.textContent).toContain("No work yet");
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+
+    act(() => renderWith({ openAiCodexAuthRequiredCount: 1 }));
+    expect(container.querySelector(".openai-codex-auth-repair")).not.toBeNull();
+    expect(container.querySelector(".activity-inbox-filters")).not.toBeNull();
+
+    act(() => renderWith({ searchQuery: "missing" }));
+    expect(container.querySelector("#activity-inbox-search")).not.toBeNull();
+
+    act(() =>
+      renderWith({
+        scope: { type: "workspace", workspaceId: workspaces[0]!.id },
+      }),
+    );
+    expect(container.querySelector(".activity-inbox-filters")).not.toBeNull();
   });
 
   it("offers New session from an empty Work surface", () => {

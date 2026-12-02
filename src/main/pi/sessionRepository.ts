@@ -416,6 +416,24 @@ async function summarizeSessionFile(
       parsed.completedAtMs = metadata.latestMessage.completedAtMs;
     }
   }
+  const headScanIsComplete = parsed.bytesRead >= stat.size;
+  if (!headScanIsComplete) {
+    if (metadata.latestMessage.updatedAtMs !== undefined) {
+      parsed.updatedAtMs = metadata.latestMessage.updatedAtMs;
+    } else {
+      // A copied file's mtime is not a transcript timestamp. Keep the required
+      // numeric sort key, but tell consumers it is only a filesystem fallback.
+      delete parsed.updatedAtMs;
+    }
+    if (metadata.preview.found && !metadata.previewIsUncertain) {
+      if (metadata.preview.preview === undefined) delete parsed.preview;
+      else parsed.preview = metadata.preview.preview;
+    } else if (metadata.previewIsUncertain || !metadata.reachedStart) {
+      // The head preview may be stale when the reverse scan was budget-limited
+      // or skipped an oversized tail record.
+      delete parsed.preview;
+    }
+  }
 
   const updatedAtMs = parsed.updatedAtMs ?? stat.mtimeMs;
   const createdAtMs = parsed.createdAtMs ?? stat.birthtimeMs;
@@ -436,6 +454,10 @@ async function summarizeSessionFile(
         ? { completedAtMs: parsed.completedAtMs }
         : {}),
       messageCount: parsed.messageCount,
+      ...(!headScanIsComplete ? { messageCountIsComplete: false } : {}),
+      ...(parsed.updatedAtMs === undefined
+        ? { updatedAtIsEstimated: true }
+        : {}),
       ...(parsed.preview ? { preview: parsed.preview } : {}),
     },
   };
@@ -561,9 +583,18 @@ type LatestMessageCompletionResult =
   | { found: true; completedAtMs?: number }
   | { found: false };
 
+type PreviewResult =
+  | { found: true; preview: string | undefined }
+  | { found: false };
+
 type LatestSessionMetadataResult = {
   name: SessionInfoNameResult;
-  latestMessage: LatestMessageCompletionResult;
+  latestMessage: LatestMessageCompletionResult & { updatedAtMs?: number };
+  preview: PreviewResult;
+  /** An oversized tail record could contain newer display text. */
+  previewIsUncertain: boolean;
+  /** True only when reverse scanning reached the beginning of the file. */
+  reachedStart: boolean;
   bytesRead: number;
 };
 
@@ -577,10 +608,19 @@ async function findLatestSessionMetadata(
   let bytesRead = 0;
   let oversizedRecordReported = false;
   let name: SessionInfoNameResult = { found: false };
-  let latestMessage: LatestMessageCompletionResult = { found: false };
+  let latestMessage: LatestMessageCompletionResult & { updatedAtMs?: number } =
+    {
+      found: false,
+    };
+  let preview: PreviewResult = { found: false };
+  let previewIsUncertain = false;
+  let reachedStart = false;
   const emptyResult = (): LatestSessionMetadataResult => ({
     name,
     latestMessage,
+    preview,
+    previewIsUncertain,
+    reachedStart,
     bytesRead,
   });
 
@@ -598,10 +638,31 @@ async function findLatestSessionMetadata(
     if (!latestMessage.found) {
       const recordCompletion = latestMessageCompletion(record);
       if (recordCompletion.found) {
-        latestMessage = recordCompletion;
+        const updatedAtMs = parsePiMessageTimestamp(record.timestamp);
+        latestMessage = {
+          ...recordCompletion,
+          ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+        };
       }
     }
-    return name.found && latestMessage.found;
+    if (!preview.found && record.type === "message") {
+      const message = record.message;
+      if (message && typeof message === "object" && !Array.isArray(message)) {
+        const text = extractPiMessageText((message as PiMessageLike).content, {
+          textPartsOnly: true,
+        });
+        if (text !== undefined) {
+          preview = {
+            found: true,
+            preview: normalizePiMessageDisplayText(
+              text,
+              PI_MESSAGE_PREVIEW_MAX_LENGTH,
+            ),
+          };
+        }
+      }
+    }
+    return name.found && latestMessage.found && preview.found;
   };
 
   try {
@@ -659,11 +720,14 @@ async function findLatestSessionMetadata(
                 ? line
                 : Buffer.concat([line, ...tailParts]);
             if (ingestLine(fullLine)) return emptyResult();
-          } else if (!oversizedRecordReported) {
-            diagnostics.push(
-              `Skipped oversized session metadata record in ${filePath}.`,
-            );
-            oversizedRecordReported = true;
+          } else {
+            previewIsUncertain = true;
+            if (!oversizedRecordReported) {
+              diagnostics.push(
+                `Skipped oversized session metadata record in ${filePath}.`,
+              );
+              oversizedRecordReported = true;
+            }
           }
         }
         tailParts = [];
@@ -682,6 +746,7 @@ async function findLatestSessionMetadata(
           tailParts = [];
           tailBytes = 0;
           tailOversized = true;
+          previewIsUncertain = true;
           if (!oversizedRecordReported) {
             diagnostics.push(
               `Skipped oversized session metadata record in ${filePath}.`,
@@ -692,6 +757,7 @@ async function findLatestSessionMetadata(
       }
       end = start;
     }
+    reachedStart = end === 0;
     if (end > 0 && bytesRead >= maxBytes) {
       diagnostics.push(
         `Stopped session metadata scan after reading ${maxBytes} bytes.`,

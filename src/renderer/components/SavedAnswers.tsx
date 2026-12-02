@@ -10,6 +10,12 @@ import type {
   SavedAnswerSummary,
   WorkspaceRef,
 } from "../../shared/types.js";
+import {
+  clearSubmittedOutputReviewDraft,
+  getOutputReviewDraft,
+  outputReviewDraftKey,
+  setOutputReviewDraft,
+} from "../outputReviewDrafts.js";
 import { Button } from "./ui/Button.js";
 
 export function SavedAnswers(props: {
@@ -33,8 +39,12 @@ export function SavedAnswers(props: {
   const [mutationPending, setMutationPending] = useState(false);
   const [listError, setListError] = useState<string | undefined>();
   const [detailError, setDetailError] = useState<string | undefined>();
+  const [copyMessage, setCopyMessage] = useState<string | undefined>();
   const listGeneration = useRef(0);
   const detailGeneration = useRef(0);
+  const mutationOperation = useRef(0);
+  const copyOperation = useRef(0);
+  const mounted = useRef(true);
   const latestLoadList = useRef<(() => Promise<void>) | undefined>(undefined);
   const loading = listLoading || detailLoading || mutationPending;
   const error = detailError ?? listError;
@@ -64,6 +74,9 @@ export function SavedAnswers(props: {
 
   useEffect(() => {
     return () => {
+      mounted.current = false;
+      mutationOperation.current += 1;
+      copyOperation.current += 1;
       latestLoadList.current = undefined;
     };
   }, []);
@@ -75,6 +88,7 @@ export function SavedAnswers(props: {
     setMutationPending(false);
     setDetailLoading(true);
     setDetailError(undefined);
+    setCopyMessage(undefined);
     try {
       const result = await window.piDeck.savedAnswers.read({
         workspaceId: props.workspaceId,
@@ -83,7 +97,8 @@ export function SavedAnswers(props: {
       });
       if (generation !== detailGeneration.current) return;
       setDetail(result);
-      setReviewNote("");
+      const key = draftKeyFor(result);
+      setReviewNote(getOutputReviewDraft(key)?.value ?? "");
     } catch (reason) {
       if (generation !== detailGeneration.current) return;
       setDetail(undefined);
@@ -106,9 +121,12 @@ export function SavedAnswers(props: {
 
   useEffect(() => {
     if (props.selectedOutputId === undefined) {
+      mutationOperation.current += 1;
+      copyOperation.current += 1;
       setMutationPending(false);
       setDetail(undefined);
       setDetailError(undefined);
+      setCopyMessage(undefined);
       setDetailLoading(false);
       return;
     }
@@ -123,11 +141,22 @@ export function SavedAnswers(props: {
     setQuery(queryDraft.trim());
   }
 
+  function operationIsCurrent(generation: number, operation: number): boolean {
+    return (
+      mounted.current &&
+      generation === detailGeneration.current &&
+      operation === mutationOperation.current
+    );
+  }
+
   async function mutateReview(
     action: "note" | "changes-requested" | "accepted" | "reopened",
   ): Promise<void> {
     if (detail === undefined) return;
     const generation = detailGeneration.current;
+    const operation = ++mutationOperation.current;
+    const draftKey = draftKeyFor(detail);
+    const submittedDraft = getOutputReviewDraft(draftKey);
     setMutationPending(true);
     setDetailError(undefined);
     try {
@@ -138,24 +167,31 @@ export function SavedAnswers(props: {
         action,
         ...(reviewNote.trim() ? { note: reviewNote.trim() } : {}),
       });
-      if (generation === detailGeneration.current) {
+      if (operationIsCurrent(generation, operation)) {
         setDetail(next);
-        setReviewNote("");
+        if (
+          submittedDraft !== undefined &&
+          clearSubmittedOutputReviewDraft(draftKey, submittedDraft.version)
+        ) {
+          setReviewNote("");
+        }
       }
-      void latestLoadList.current?.();
+      if (mounted.current) void latestLoadList.current?.();
     } catch (reason) {
-      if (generation === detailGeneration.current) {
+      if (operationIsCurrent(generation, operation)) {
         setDetailError(
           reason instanceof Error ? reason.message : String(reason),
         );
       }
     } finally {
-      if (generation === detailGeneration.current) setMutationPending(false);
+      if (operationIsCurrent(generation, operation)) setMutationPending(false);
     }
   }
 
   async function revealOutput(): Promise<void> {
     if (detail === undefined) return;
+    const generation = detailGeneration.current;
+    const operation = ++mutationOperation.current;
     setMutationPending(true);
     setDetailError(undefined);
     try {
@@ -164,9 +200,40 @@ export function SavedAnswers(props: {
         outputId: detail.outputId,
       });
     } catch (reason) {
-      setDetailError(reason instanceof Error ? reason.message : String(reason));
+      if (operationIsCurrent(generation, operation)) {
+        setDetailError(
+          reason instanceof Error ? reason.message : String(reason),
+        );
+      }
     } finally {
-      setMutationPending(false);
+      if (operationIsCurrent(generation, operation)) setMutationPending(false);
+    }
+  }
+
+  async function copyOutput(): Promise<void> {
+    if (detail === undefined || detailLoading || !canCopyDetail(detail)) return;
+    const generation = detailGeneration.current;
+    const operation = ++copyOperation.current;
+    setCopyMessage(undefined);
+    try {
+      await navigator.clipboard.writeText(detail.content);
+      if (
+        mounted.current &&
+        generation === detailGeneration.current &&
+        operation === copyOperation.current
+      ) {
+        setCopyMessage("Copied output text.");
+      }
+    } catch (reason) {
+      if (
+        mounted.current &&
+        generation === detailGeneration.current &&
+        operation === copyOperation.current
+      ) {
+        setCopyMessage(
+          `Could not copy output: ${reason instanceof Error ? reason.message : String(reason)}`,
+        );
+      }
     }
   }
 
@@ -198,6 +265,14 @@ export function SavedAnswers(props: {
             >
               Reveal files
             </Button>
+            <Button
+              disabled={
+                detail === undefined || detailLoading || !canCopyDetail(detail)
+              }
+              onClick={() => void copyOutput()}
+            >
+              Copy text
+            </Button>
           </div>
         </header>
         {error ? (
@@ -205,6 +280,7 @@ export function SavedAnswers(props: {
             {error}
           </p>
         ) : null}
+        {copyMessage ? <p role="status">{copyMessage}</p> : null}
         {detailLoading && detail === undefined ? (
           <p className="saved-answers-empty" role="status">
             Loading output…
@@ -251,7 +327,11 @@ export function SavedAnswers(props: {
                 maxLength={4000}
                 placeholder="What should change, or add a note…"
                 value={reviewNote}
-                onChange={(event) => setReviewNote(event.target.value)}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setReviewNote(value);
+                  setOutputReviewDraft(draftKeyFor(detail), value);
+                }}
               />
               <div className="saved-answers-header-actions">
                 <Button
@@ -397,6 +477,23 @@ export function SavedAnswers(props: {
         </div>
       )}
     </section>
+  );
+}
+
+function draftKeyFor(detail: SavedAnswerDetail) {
+  return outputReviewDraftKey(
+    detail.workspaceId,
+    detail.outputId,
+    detail.selectedRevisionId,
+  );
+}
+
+function canCopyDetail(detail: SavedAnswerDetail | undefined): boolean {
+  if (detail === undefined) return false;
+  return (
+    detail.revisions.find(
+      (revision) => revision.revisionId === detail.selectedRevisionId,
+    )?.integrity === "available"
   );
 }
 

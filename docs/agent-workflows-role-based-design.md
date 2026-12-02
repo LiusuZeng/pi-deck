@@ -492,6 +492,13 @@ JSON is a direct editor for the canonical workflow source.
 - Show line/column syntax errors and JSON-path semantic errors.
 - Provide Format, Copy, Apply, and Revert.
 - Clicking a validation error should focus the related Build card when possible.
+- Apply commits valid JSON to Build without persistence; Revert discards only the
+  temporary JSON draft.
+- Save validates and applies the current JSON draft before persistence. Invalid
+  text remains visible and blocks Save; a persistence failure also retains it.
+- Before a conflicting Build edit or explicit editor exit, resolve an unresolved
+  JSON draft by applying, discarding, or continuing to edit it. Renderer-lifetime
+  drafts survive ordinary in-app navigation, but not an application restart.
 - Save persists only a valid document.
 - Run snapshots exactly the saved canonical document.
 

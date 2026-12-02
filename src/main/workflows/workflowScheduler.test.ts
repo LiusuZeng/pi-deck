@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  completeWorkflowOccurrence,
   createWorkflowRoleRun,
+  startWorkflowOccurrence,
   type WorkflowRoleRun,
 } from "./agentWorkflowRuntime.js";
 import {
@@ -273,6 +275,145 @@ const stopTransitionDefinition: AgentWorkflowDefinition = {
       id: "00000000-0000-4000-8000-000000000305",
       from: "00000000-0000-4000-8000-000000000303",
       to: { end: "completed" },
+    },
+  ],
+};
+
+const bindingFailureDefinition: AgentWorkflowDefinition = {
+  format: "pi-deck.agent-workflow",
+  schemaVersion: 2,
+  id: "00000000-0000-4000-8000-000000000501",
+  revision: 1,
+  name: "Bound handoff",
+  inputs: [],
+  entryNodeId: "00000000-0000-4000-8000-000000000502",
+  nodes: [
+    {
+      id: "00000000-0000-4000-8000-000000000502",
+      name: "Source",
+      role: "worker",
+      config: { instructions: "source" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000503",
+      name: "Target",
+      role: "worker",
+      inputBindings: [
+        {
+          sourceNodeId: "00000000-0000-4000-8000-000000000502",
+          sourceValue: "finalOutput",
+        },
+      ],
+      config: { instructions: "target" },
+    },
+  ],
+  relationships: [
+    {
+      id: "00000000-0000-4000-8000-000000000504",
+      from: "00000000-0000-4000-8000-000000000502",
+      to: { nodeId: "00000000-0000-4000-8000-000000000503" },
+    },
+  ],
+};
+
+const impossibleJoinDefinition: AgentWorkflowDefinition = {
+  format: "pi-deck.agent-workflow",
+  schemaVersion: 2,
+  id: "00000000-0000-4000-8000-000000000601",
+  revision: 1,
+  name: "Impossible explicit join",
+  inputs: [],
+  entryNodeId: "00000000-0000-4000-8000-000000000602",
+  nodes: [
+    {
+      id: "00000000-0000-4000-8000-000000000602",
+      name: "Branch",
+      role: "decider",
+      config: { question: "Use left?" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000603",
+      name: "Left",
+      role: "worker",
+      config: { instructions: "left" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000604",
+      name: "Right",
+      role: "worker",
+      config: { instructions: "right" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000605",
+      name: "Join",
+      role: "worker",
+      inputBindings: [
+        {
+          sourceNodeId: "00000000-0000-4000-8000-000000000603",
+          sourceValue: "finalOutput",
+        },
+        {
+          sourceNodeId: "00000000-0000-4000-8000-000000000604",
+          sourceValue: "finalOutput",
+        },
+      ],
+      config: { instructions: "join" },
+    },
+  ],
+  relationships: [
+    {
+      id: "00000000-0000-4000-8000-000000000606",
+      from: "00000000-0000-4000-8000-000000000602",
+      when: { equals: true },
+      to: { nodeId: "00000000-0000-4000-8000-000000000603" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000607",
+      from: "00000000-0000-4000-8000-000000000602",
+      when: { equals: false },
+      to: { nodeId: "00000000-0000-4000-8000-000000000604" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000608",
+      from: "00000000-0000-4000-8000-000000000603",
+      to: { nodeId: "00000000-0000-4000-8000-000000000605" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000609",
+      from: "00000000-0000-4000-8000-000000000604",
+      to: { nodeId: "00000000-0000-4000-8000-000000000605" },
+    },
+  ],
+};
+
+const malformedDecisionDefinition: AgentWorkflowDefinition = {
+  format: "pi-deck.agent-workflow",
+  schemaVersion: 2,
+  id: "00000000-0000-4000-8000-000000000511",
+  revision: 1,
+  name: "Strict decision",
+  inputs: [],
+  entryNodeId: "00000000-0000-4000-8000-000000000512",
+  nodes: [
+    {
+      id: "00000000-0000-4000-8000-000000000512",
+      name: "Decide",
+      role: "decider",
+      config: { question: "Proceed?" },
+    },
+  ],
+  relationships: [
+    {
+      id: "00000000-0000-4000-8000-000000000513",
+      from: "00000000-0000-4000-8000-000000000512",
+      when: { equals: true },
+      to: { end: "yes" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000514",
+      from: "00000000-0000-4000-8000-000000000512",
+      when: { equals: false },
+      to: { end: "no" },
     },
   ],
 };
@@ -1494,6 +1635,75 @@ describe("WorkflowOccurrenceScheduler Stop and Human Answer races", () => {
 });
 
 describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
+  it("refuses scheduler retry admission for an unresolved explicit join before creating a session", async () => {
+    let persisted = createWorkflowRoleRun(
+      impossibleJoinDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const branch = persisted.occurrences[0]!;
+    persisted = startWorkflowOccurrence(
+      persisted,
+      branch.id,
+      "branch",
+      undefined,
+      2,
+    );
+    persisted = completeWorkflowOccurrence(persisted, branch.id, true, 3);
+    const left = persisted.occurrences.find(
+      (occurrence) =>
+        occurrence.nodeId === "00000000-0000-4000-8000-000000000603",
+    )!;
+    persisted = startWorkflowOccurrence(
+      persisted,
+      left.id,
+      "left",
+      undefined,
+      4,
+    );
+    persisted = completeWorkflowOccurrence(
+      persisted,
+      left.id,
+      "left output",
+      5,
+    );
+    const join = persisted.occurrences.find(
+      (occurrence) =>
+        occurrence.nodeId === "00000000-0000-4000-8000-000000000605",
+    )!;
+    let created = 0;
+    let saved = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async () => {
+        created += 1;
+        throw new Error("retry must not be admitted");
+      },
+      prompt: async () => undefined,
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [],
+      }),
+      closeSession: async () => undefined,
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        saved += 1;
+        persisted = run;
+        return run;
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    await expect(
+      scheduler.retry(persisted.id, join.id, persisted.revision),
+    ).rejects.toThrow("Workflow input bindings are still unresolved");
+    expect(join.resolvedInputBindings).toEqual([]);
+    expect(created).toBe(0);
+    expect(saved).toBe(0);
+  });
+
   it("persists snapshot failures, closes internally, and releases workflow ownership", async () => {
     let releases = 0;
     const phases: string[] = [];
@@ -1557,6 +1767,441 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
     expect(closed).toEqual(["runtime-owned"]);
     expect(releases).toBe(1);
     expect(phases).toEqual(["terminal", "closing"]);
+  });
+
+  it("turns malformed Decider text into a durable failure without routing", async () => {
+    let persisted = createWorkflowRoleRun(
+      malformedDecisionDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const closed: string[] = [];
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async () => ({
+        runtimeId: "runtime-decision",
+        state: {
+          sessionId: "session-decision",
+          sessionFile: "/tmp/runtime-decision.jsonl",
+        },
+        messages: [],
+      }),
+      prompt: async () => undefined,
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [{ role: "assistant", content: "TRUE" }],
+      }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        expect(run.revision).toBe(persisted.revision);
+        persisted = { ...run, revision: persisted.revision + 1 };
+        return structuredClone(persisted);
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    await scheduler.schedule(persisted);
+    await scheduler.handleRuntimeEvent({
+      type: "agent_end",
+      runtimeId: "runtime-decision",
+      status: "completed",
+    });
+
+    expect(persisted).toMatchObject({ status: "needsAttention" });
+    expect(persisted.occurrences[0]).toMatchObject({
+      status: "failed",
+      error: "Decider returned malformed output; expected strict boolean.",
+    });
+    expect(persisted.terminalOutcome).toBeUndefined();
+    expect(closed).toEqual(["runtime-decision"]);
+  });
+
+  it("turns whitespace binding routing failures into one durable occurrence failure", async () => {
+    let persisted = createWorkflowRoleRun(
+      bindingFailureDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const prompts: string[] = [];
+    const closed: string[] = [];
+    let releases = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async (_workspaceId, ownership) => ({
+        runtimeId: "runtime-binding",
+        state: {
+          sessionId: "session-binding",
+          sessionFile: "/tmp/runtime-binding.jsonl",
+        },
+        messages: [],
+        workflowOwnershipClaim: {
+          runtimeId: "runtime-binding",
+          metadata: {
+            scheduler: "occurrence",
+            runId: ownership!.runId,
+            itemId: ownership!.itemId,
+            itemKind: ownership!.itemKind,
+            workspaceId: "workspace",
+          },
+          markPhase: () => undefined,
+          updateSessionFile: () => undefined,
+          release: () => {
+            releases += 1;
+          },
+        },
+      }),
+      prompt: async (_runtimeId, prompt) => {
+        prompts.push(prompt);
+      },
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [{ role: "assistant", content: "   " }],
+      }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        expect(run.revision).toBe(persisted.revision);
+        persisted = { ...run, revision: persisted.revision + 1 };
+        return structuredClone(persisted);
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    await scheduler.schedule(persisted);
+    await scheduler.handleRuntimeEvent({
+      type: "agent_end",
+      runtimeId: "runtime-binding",
+      status: "completed",
+    });
+
+    expect(prompts).toHaveLength(1);
+    expect(persisted).toMatchObject({ status: "needsAttention" });
+    expect(persisted.occurrences[0]).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining("produced no final output"),
+    });
+    expect(persisted.occurrences).toHaveLength(1);
+    expect(closed).toEqual(["runtime-binding"]);
+    expect(releases).toBe(1);
+  });
+
+  it("surfaces terminal persistence uncertainty without claiming a durable failure", async () => {
+    let persisted = createWorkflowRoleRun(
+      bindingFailureDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const closed: string[] = [];
+    let releases = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async (_workspaceId, ownership) => ({
+        runtimeId: "runtime-persist",
+        state: {
+          sessionId: "session-persist",
+          sessionFile: "/tmp/runtime-persist.jsonl",
+        },
+        messages: [],
+        workflowOwnershipClaim: {
+          runtimeId: "runtime-persist",
+          metadata: {
+            scheduler: "occurrence",
+            runId: ownership!.runId,
+            itemId: ownership!.itemId,
+            itemKind: ownership!.itemKind,
+            workspaceId: "workspace",
+          },
+          markPhase: () => undefined,
+          updateSessionFile: () => undefined,
+          release: () => {
+            releases += 1;
+          },
+        },
+      }),
+      prompt: async () => undefined,
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [{ role: "assistant", content: "   " }],
+      }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        if (run.occurrences[0]?.status === "failed")
+          throw new Error("disk unavailable");
+        expect(run.revision).toBe(persisted.revision);
+        persisted = { ...run, revision: persisted.revision + 1 };
+        return structuredClone(persisted);
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    await scheduler.schedule(persisted);
+    await expect(
+      scheduler.handleRuntimeEvent({
+        type: "agent_end",
+        runtimeId: "runtime-persist",
+        status: "completed",
+      }),
+    ).rejects.toThrow(
+      "Workflow transition persistence is uncertain: disk unavailable",
+    );
+
+    expect(persisted.occurrences[0]).toMatchObject({ status: "running" });
+    expect(closed).toEqual(["runtime-persist"]);
+    expect(releases).toBe(1);
+  });
+
+  it("keeps a committed terminal transition when its post-commit emit fails", async () => {
+    let persisted = createWorkflowRoleRun(
+      lifecycleDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const saved: WorkflowRoleRun[] = [];
+    const closed: string[] = [];
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async () => ({
+        runtimeId: "runtime-emit",
+        state: {
+          sessionId: "session-emit",
+          sessionFile: "/tmp/runtime-emit.jsonl",
+        },
+        messages: [],
+      }),
+      prompt: async () => undefined,
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [{ role: "assistant", content: [{ text: "done" }] }],
+      }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        expect(run.revision).toBe(persisted.revision);
+        persisted = { ...run, revision: persisted.revision + 1 };
+        saved.push(structuredClone(persisted));
+        return structuredClone(persisted);
+      },
+      emit: (run) => {
+        if (run.occurrences[0]?.status === "completed")
+          throw new Error("renderer unavailable");
+      },
+      now: () => 10,
+    });
+
+    await scheduler.schedule(persisted);
+    await expect(
+      scheduler.handleRuntimeEvent({
+        type: "agent_end",
+        runtimeId: "runtime-emit",
+        status: "completed",
+      }),
+    ).rejects.toThrow(
+      "Workflow transition committed but notification failed: renderer unavailable",
+    );
+
+    expect(saved).toHaveLength(2);
+    expect(persisted).toMatchObject({ status: "completed" });
+    expect(persisted.occurrences[0]).toMatchObject({
+      status: "completed",
+      output: "done",
+    });
+    expect(closed).toEqual(["runtime-emit"]);
+  });
+
+  it("keeps a committed Running start owned after its emit fails, then handles exit and retry", async () => {
+    let persisted = createWorkflowRoleRun(
+      lifecycleDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const prompts: string[] = [];
+    const closed: string[] = [];
+    let releases = 0;
+    let startEmitFailures = 1;
+    let created = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async (_workspaceId, ownership) => {
+        const runtimeId = `runtime-start-${++created}`;
+        return {
+          runtimeId,
+          state: {
+            sessionId: `session-${created}`,
+            sessionFile: `/tmp/${runtimeId}.jsonl`,
+          },
+          messages: [],
+          workflowOwnershipClaim: {
+            runtimeId,
+            metadata: {
+              scheduler: "occurrence",
+              runId: ownership!.runId,
+              itemId: ownership!.itemId,
+              itemKind: ownership!.itemKind,
+              workspaceId: "workspace",
+            },
+            markPhase: () => undefined,
+            updateSessionFile: () => undefined,
+            release: () => {
+              releases += 1;
+            },
+          },
+        };
+      },
+      prompt: async (runtimeId) => {
+        prompts.push(runtimeId);
+      },
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [],
+      }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        expect(run.revision).toBe(persisted.revision);
+        persisted = { ...run, revision: persisted.revision + 1 };
+        return structuredClone(persisted);
+      },
+      emit: (run) => {
+        if (run.occurrences[0]?.status === "running" && startEmitFailures--) {
+          throw new Error("renderer unavailable during start");
+        }
+      },
+      now: () => 10,
+    });
+    const first = persisted.occurrences[0]!;
+
+    await expect(scheduler.schedule(persisted)).rejects.toThrow(
+      "Workflow transition committed but notification failed: renderer unavailable during start",
+    );
+    expect(prompts).toEqual(["runtime-start-1"]);
+    expect(persisted.occurrences[0]).toMatchObject({
+      id: first.id,
+      status: "running",
+      runtimeId: "runtime-start-1",
+    });
+    expect(closed).toEqual([]);
+    expect(releases).toBe(0);
+
+    await scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "runtime-start-1",
+    });
+    expect(persisted.occurrences[0]).toMatchObject({ status: "failed" });
+    expect(closed).toEqual(["runtime-start-1"]);
+    expect(releases).toBe(1);
+    // A duplicate exit no longer has an owner and must not double-close it.
+    await scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "runtime-start-1",
+    });
+    expect(closed).toEqual(["runtime-start-1"]);
+
+    await scheduler.retry(
+      persisted.id,
+      persisted.occurrences[0]!.id,
+      persisted.revision,
+    );
+    expect(prompts).toEqual(["runtime-start-1", "runtime-start-2"]);
+    await scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "runtime-start-2",
+    });
+    expect(closed).toEqual(["runtime-start-1", "runtime-start-2"]);
+    expect(releases).toBe(2);
+  });
+
+  it("surfaces uncertainty when the compensating exit transition cannot persist after a start emit failure", async () => {
+    let persisted = createWorkflowRoleRun(
+      lifecycleDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const closed: string[] = [];
+    let releases = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async (_workspaceId, ownership) => ({
+        runtimeId: "runtime-start-persist",
+        state: {
+          sessionId: "session-start-persist",
+          sessionFile: "/tmp/runtime-start-persist.jsonl",
+        },
+        messages: [],
+        workflowOwnershipClaim: {
+          runtimeId: "runtime-start-persist",
+          metadata: {
+            scheduler: "occurrence",
+            runId: ownership!.runId,
+            itemId: ownership!.itemId,
+            itemKind: ownership!.itemKind,
+            workspaceId: "workspace",
+          },
+          markPhase: () => undefined,
+          updateSessionFile: () => undefined,
+          release: () => {
+            releases += 1;
+          },
+        },
+      }),
+      prompt: async () => undefined,
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [],
+      }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        if (run.occurrences[0]?.status === "failed")
+          throw new Error("disk unavailable after committed start");
+        persisted = { ...run, revision: persisted.revision + 1 };
+        return structuredClone(persisted);
+      },
+      emit: (run) => {
+        if (run.occurrences[0]?.status === "running")
+          throw new Error("renderer unavailable during start");
+      },
+      now: () => 10,
+    });
+
+    await expect(scheduler.schedule(persisted)).rejects.toThrow(
+      "Workflow transition committed but notification failed: renderer unavailable during start",
+    );
+    await expect(
+      scheduler.handleRuntimeEvent({
+        type: "worker_exit",
+        runtimeId: "runtime-start-persist",
+      }),
+    ).rejects.toThrow(
+      "Workflow transition persistence is uncertain: disk unavailable after committed start",
+    );
+    // The durable running record is not falsely rewritten in memory after the
+    // rejected compensating write, but its runtime ownership is still released.
+    expect(persisted.occurrences[0]).toMatchObject({ status: "running" });
+    expect(closed).toEqual(["runtime-start-persist"]);
+    expect(releases).toBe(1);
   });
 
   it("shutdown fails active canonical workflow work, closes internally, and releases once", async () => {

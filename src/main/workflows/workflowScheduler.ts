@@ -100,6 +100,37 @@ interface ActiveOccurrence {
   claim?: WorkflowRuntimeOwnershipClaim | undefined;
 }
 
+/** A transition was not durably written, so callers must not claim failure settled. */
+class WorkflowPersistenceError extends Error {
+  constructor(readonly original: unknown) {
+    super(
+      `Workflow transition persistence is uncertain: ${original instanceof Error ? original.message : String(original)}`,
+    );
+    this.name = "WorkflowPersistenceError";
+  }
+}
+
+/** Persistence committed; retrying or rolling it back after notification fails is unsafe. */
+export class WorkflowPostCommitEmissionError extends Error {
+  constructor(
+    readonly original: unknown,
+    /** Present only when the canonical start owns the exact committed record. */
+    readonly committedRun?: WorkflowRoleRun,
+  ) {
+    super(
+      `Workflow transition committed but notification failed: ${original instanceof Error ? original.message : String(original)}`,
+    );
+    this.name = "WorkflowPostCommitEmissionError";
+  }
+}
+
+function isWorkflowDurabilityError(error: unknown): boolean {
+  return (
+    error instanceof WorkflowPersistenceError ||
+    error instanceof WorkflowPostCommitEmissionError
+  );
+}
+
 const conditionJudgeSchema = z
   .object({
     decision: z.enum(["yes", "no", "unsure"]),
@@ -1209,6 +1240,28 @@ export class WorkflowOccurrenceScheduler {
               this.now(),
             ),
           );
+      } catch (error) {
+        // A failed write leaves the prior durable state uncertain; a failed
+        // post-commit emit has already committed the transition. Neither may
+        // be converted into a second, potentially stale failure transition.
+        if (isWorkflowDurabilityError(error)) throw error;
+        const current = await this.current(owner.runId);
+        const currentOccurrence = current?.occurrences.find(
+          (item) => item.id === owner.occurrenceId,
+        );
+        if (
+          currentOccurrence &&
+          currentOccurrence.runtimeId === event.runtimeId &&
+          currentOccurrence.status === "running"
+        )
+          await this.save(
+            failWorkflowOccurrence(
+              current!,
+              currentOccurrence.id,
+              error instanceof Error ? error.message : String(error),
+              this.now(),
+            ),
+          );
       } finally {
         await this.closeAndReleaseQuietly(event.runtimeId, owner);
         await this.pump(owner.runId);
@@ -1313,26 +1366,53 @@ export class WorkflowOccurrenceScheduler {
           );
         }
         const prompt = renderWorkflowOccurrencePrompt(run, occurrence);
-        run = await this.save(
-          startWorkflowOccurrence(
-            run,
-            occurrence.id,
-            runtimeId,
-            session.state.sessionId,
-            this.now(),
-            sessionFile,
-          ),
-        );
-        if (this.hasStopIntent(run)) {
-          await this.closeAndReleaseQuietly(runtimeId, { claim });
-          return run;
-        }
+        // Own the allocated runtime before committing Running. If notification
+        // fails after that commit, the current durable record still has an
+        // owner that can prompt, receive worker_exit, or be stopped; never
+        // close it as though the start had rolled back.
         owner = {
           runId,
           occurrenceId: occurrence.id,
           claim,
         };
         this.active.set(runtimeId, owner);
+        let startEmissionError: WorkflowPostCommitEmissionError | undefined;
+        try {
+          run = await this.save(
+            startWorkflowOccurrence(
+              run,
+              occurrence.id,
+              runtimeId,
+              session.state.sessionId,
+              this.now(),
+              sessionFile,
+            ),
+          );
+        } catch (error) {
+          if (!(error instanceof WorkflowPostCommitEmissionError)) throw error;
+          // save() records its resolved persist result before emit(). Verify
+          // that exact current durable transition rather than reconstructing
+          // one from the stale ready snapshot.
+          const committed = this.runs.get(runId);
+          const committedOccurrence = committed?.occurrences.find(
+            (item) => item.id === occurrence.id,
+          );
+          if (
+            !committed ||
+            committedOccurrence?.status !== "running" ||
+            committedOccurrence.runtimeId !== runtimeId
+          )
+            throw error;
+          run = committed;
+          startEmissionError = new WorkflowPostCommitEmissionError(
+            error.original,
+            committed,
+          );
+        }
+        if (this.hasStopIntent(run)) {
+          await this.closeActiveRuntime(runtimeId, owner);
+          return run;
+        }
         const node = run.definition.nodes.find(
           (item) => item.id === occurrence.nodeId,
         );
@@ -1359,11 +1439,25 @@ export class WorkflowOccurrenceScheduler {
         }
         if (this.active.get(runtimeId) !== owner) return run;
         await this.dependencies.prompt(runtimeId, prompt);
+        // The prompt is now owned and cancellable. Report the lost start
+        // notification without abandoning the committed Running occurrence.
+        if (startEmissionError) throw startEmissionError;
       } catch (error) {
+        if (
+          error instanceof WorkflowPostCommitEmissionError &&
+          runtimeId &&
+          owner &&
+          this.active.get(runtimeId) === owner
+        )
+          throw error;
         if (runtimeId) {
           if (owner) await this.closeActiveRuntime(runtimeId, owner);
           else await this.closeAndReleaseQuietly(runtimeId, { claim });
         }
+        // A save may have committed even though its emit failed, or may not
+        // have reached storage at all. In either case the local pre-save `run`
+        // is not safe material for a compensating failure transition.
+        if (isWorkflowDurabilityError(error)) throw error;
         if (this.hasStopIntent(run)) return run;
         const lifecycleConflict =
           isWorkspaceRuntimeLifecycleConflictError(error) ||
@@ -1490,9 +1584,21 @@ export class WorkflowOccurrenceScheduler {
     return run;
   }
   private async save(run: WorkflowRoleRun): Promise<WorkflowRoleRun> {
-    const saved = await this.dependencies.persist(run);
+    let saved: WorkflowRoleRun;
+    try {
+      saved = await this.dependencies.persist(run);
+    } catch (error) {
+      throw new WorkflowPersistenceError(error);
+    }
+    // Once persist resolves, this is the scheduler's current durable state.
+    // Keep it before notifying so an emit failure cannot cause a later catch
+    // to manufacture a stale rollback to failed/running.
     this.runs.set(saved.id, saved);
-    this.dependencies.emit(saved);
+    try {
+      this.dependencies.emit(saved);
+    } catch (error) {
+      throw new WorkflowPostCommitEmissionError(error);
+    }
     return saved;
   }
 

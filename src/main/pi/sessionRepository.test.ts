@@ -331,6 +331,90 @@ test("keeps live and durable metadata identical for a structured transcript", as
   );
 });
 
+test("uses tail message metadata and marks counts incomplete beyond the head cap", async () => {
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "pi-deck-tail-summary-"),
+  );
+  const project = path.join(root, "project");
+  const sessionDir = path.join(root, "sessions");
+  const sessionFile = path.join(sessionDir, "many-messages.jsonl");
+  await fs.mkdir(project, { recursive: true });
+  await fs.mkdir(sessionDir, { recursive: true });
+  const messages = Array.from({ length: 101 }, (_, index) =>
+    JSON.stringify({
+      type: "message",
+      timestamp: `2026-02-01T00:${String(index % 60).padStart(2, "0")}:00.000Z`,
+      message: {
+        role: index % 2 === 0 ? "user" : "assistant",
+        content: `Message ${index}: ${"x".repeat(3_000)}`,
+      },
+    }),
+  );
+  await fs.writeFile(
+    sessionFile,
+    [
+      JSON.stringify({ type: "session", id: "many-messages", cwd: project }),
+      ...messages,
+    ].join("\n"),
+  );
+
+  const result = await readPiSessionSummary({
+    sessionFile,
+    sessionDir,
+    maxBytesPerFile: 256 * 1024,
+  });
+  assert.ok((result.summary?.messageCount ?? 0) > 0);
+  assert.ok((result.summary?.messageCount ?? 101) < 101);
+  assert.equal(result.summary?.messageCountIsComplete, false);
+  assert.equal(result.summary?.preview?.length, 160);
+  assert.ok(result.summary?.preview?.startsWith("Message 100: "));
+  assert.equal(
+    result.summary?.updatedAtMs,
+    Date.parse("2026-02-01T00:40:00.000Z"),
+  );
+  assert.equal(result.summary?.updatedAtIsEstimated, undefined);
+});
+
+test("omits a stale head preview and qualifies mtime when tail metadata is unavailable", async () => {
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "pi-deck-tail-unavailable-"),
+  );
+  const project = path.join(root, "project");
+  const sessionDir = path.join(root, "sessions");
+  const sessionFile = path.join(sessionDir, "unavailable.jsonl");
+  await fs.mkdir(project, { recursive: true });
+  await fs.mkdir(sessionDir, { recursive: true });
+  const records = Array.from({ length: 100 }, (_, index) =>
+    JSON.stringify({
+      type: "message",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      message: { role: "user", content: `Old ${index}: ${"x".repeat(3_000)}` },
+    }),
+  );
+  await fs.writeFile(
+    sessionFile,
+    [
+      JSON.stringify({ type: "session", id: "unavailable", cwd: project }),
+      ...records,
+      // A malformed trailing partial must not become preview or recency data.
+      '{"type":"message","timestamp":"2026-02-01T00:00:00.000Z",',
+    ].join("\n"),
+  );
+  const copiedMtimeMs = Date.parse("2027-03-04T05:06:07.000Z");
+  await fs.utimes(sessionFile, copiedMtimeMs / 1_000, copiedMtimeMs / 1_000);
+
+  const result = await readPiSessionSummary({
+    sessionFile,
+    sessionDir,
+    maxBytesPerFile: 256 * 1024,
+    maxTotalBytes: 256 * 1024,
+  });
+  assert.equal(result.summary?.messageCountIsComplete, false);
+  assert.equal(result.summary?.preview, undefined);
+  assert.equal(result.summary?.updatedAtIsEstimated, true);
+  assert.equal(result.summary?.updatedAtMs, copiedMtimeMs);
+});
+
 test("discovers the latest completion timestamp beyond the capped head parse", async () => {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), "pi-deck-completed-tail-"),
@@ -532,6 +616,8 @@ test("scans CRLF metadata across chunks and skips an oversized newline-free tail
 
   const result = await readPiSessionSummary({ sessionFile, sessionDir });
   assert.equal(result.summary?.title, latestName);
+  assert.equal(result.summary?.messageCountIsComplete, false);
+  assert.equal(result.summary?.preview, undefined);
   assert.ok(
     result.diagnostics.some((diagnostic) =>
       diagnostic.includes("Skipped oversized session metadata record"),

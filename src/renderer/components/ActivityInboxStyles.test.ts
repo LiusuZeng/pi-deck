@@ -28,6 +28,37 @@ it("keeps the workspace New session action responsive and theme-token based", ()
   );
 });
 
+it("keeps timed status in workspace flow rather than over action surfaces", () => {
+  const styles = readFileSync(
+    resolve(process.cwd(), "src/renderer/styles.css"),
+    "utf8",
+  );
+  const statusRule = styles.slice(
+    styles.indexOf("/* Timed status belongs"),
+    styles.indexOf("@keyframes status-message-dismiss"),
+  );
+
+  expect(statusRule).toContain("grid-row: 2;");
+  expect(styles).toContain(
+    "grid-template-rows: 48px auto minmax(0, 1fr) auto;",
+  );
+  expect(styles).toContain(
+    ".session-surface {\n  display: grid;\n  grid-row: 3;",
+  );
+  expect(statusRule).not.toContain("position: fixed;");
+  expect(statusRule).toContain("text-overflow: ellipsis;");
+  const dismissal = styles.slice(
+    styles.indexOf("@keyframes status-message-dismiss"),
+    styles.indexOf(
+      ".starter-page {",
+      styles.indexOf("@keyframes status-message-dismiss"),
+    ),
+  );
+  expect(dismissal).toContain("visibility: hidden;");
+  expect(dismissal).toContain("opacity: 0;");
+  expect(dismissal).not.toMatch(/(?:height|padding|border)/);
+});
+
 it("spins active Work row icons and disables the animation for reduced motion", () => {
   const styles = readFileSync(
     resolve(process.cwd(), "src/renderer/styles.css"),

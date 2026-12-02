@@ -2,6 +2,7 @@ import {
   lazy,
   memo,
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -43,6 +44,7 @@ import type {
   ParallelWorkerSettings,
   SavedAnswerDetail,
 } from "../shared/types.js";
+import type { AgentWorkflowBuilderDraft } from "./components/workflows/AgentWorkflowBuilder.js";
 import type {
   CanonicalNodeOccurrence,
   WorkflowDefinition,
@@ -113,6 +115,10 @@ import {
   emptyDraftModelConfiguration,
   type WorkspaceDraftDefaults,
 } from "./draftDefaults.js";
+import {
+  RuntimeConfigurationRetiredError,
+  RuntimeConfigurationTransactions,
+} from "./configurationTransactions.js";
 import {
   activeSessionLifecycle,
   inactiveSessionLifecycle,
@@ -366,6 +372,100 @@ interface CanonicalWorkflowMutationOptions {
   refresh?(): Promise<WorkflowRunEnvelope>;
   setRuns: WorkflowMutationStateUpdater<WorkflowRunEnvelope[]>;
   setError: WorkflowMutationStateUpdater<string | undefined>;
+}
+
+/** A renderer-lifetime editor is owned by the workspace it was opened in. */
+interface WorkflowBuilderEditor {
+  /** Opaque App-owned identity for one Create/Edit editor lifetime. */
+  sessionId: string;
+  definition?: WorkflowDefinition;
+  draft?: AgentWorkflowBuilderDraft;
+}
+type WorkflowBuilderEditors = Record<string, WorkflowBuilderEditor | undefined>;
+
+function isCurrentWorkflowBuilderSave(
+  editor: WorkflowBuilderEditor | undefined,
+  editorSessionId: string,
+  savedDraft: AgentWorkflowBuilderDraft,
+): boolean {
+  if (!editor?.draft || editor.sessionId !== editorSessionId) return false;
+  if (editor.draft.revision === savedDraft.revision) return true;
+  // Saving an unapplied JSON draft synchronously updates Build, whose retained
+  // draft effect has not necessarily reached App before workspace navigation
+  // unmounts the editor. That one-step lag is still the same user payload;
+  // compare its text/scope without accepting a later edit.
+  return (
+    editor.draft.revision < savedDraft.revision &&
+    editor.draft.draft === savedDraft.draft &&
+    editor.draft.scopeWorkspaceId === savedDraft.scopeWorkspaceId
+  );
+}
+
+function completeWorkflowBuilderSave(
+  editors: WorkflowBuilderEditors,
+  workspaceId: string,
+  editorSessionId: string,
+  savedDraft: AgentWorkflowBuilderDraft,
+): WorkflowBuilderEditors {
+  const editor = editors[workspaceId];
+  // Do not let an old IPC completion erase text entered after Save captured its
+  // payload. The builder increments this revision for every retained change.
+  // Revision/text coincidence is not identity: a cancelled editor may have
+  // been replaced by another new editor at revision zero.
+  if (!isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft))
+    return editors;
+  const { [workspaceId]: _savedEditor, ...remaining } = editors;
+  return remaining;
+}
+
+function retainWorkflowBuilderSaveFailure(
+  editors: WorkflowBuilderEditors,
+  workspaceId: string,
+  editorSessionId: string,
+  savedDraft: AgentWorkflowBuilderDraft,
+  message: string,
+): WorkflowBuilderEditors {
+  const editor = editors[workspaceId];
+  if (
+    !editor?.draft ||
+    !isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft)
+  )
+    return editors;
+  return {
+    ...editors,
+    [workspaceId]: {
+      ...editor,
+      // Use the validated snapshot so a remount presents its Build view from
+      // the JSON document that the failed request actually attempted to save.
+      draft: { ...savedDraft, saveError: message },
+    },
+  };
+}
+
+function retainWorkflowBuilderDraft(
+  editors: WorkflowBuilderEditors,
+  workspaceId: string,
+  editorSessionId: string,
+  draft: AgentWorkflowBuilderDraft,
+): WorkflowBuilderEditors {
+  const editor = editors[workspaceId];
+  // A callback from an unmounted/replaced builder must not resurrect its
+  // draft. Do not allocate a new editor map when the stable callback reports
+  // the draft App already retains.
+  if (editor?.sessionId !== editorSessionId) return editors;
+  if (editor.draft && JSON.stringify(editor.draft) === JSON.stringify(draft))
+    return editors;
+  return { ...editors, [workspaceId]: { ...editor, draft } };
+}
+
+function withoutWorkflowBuilderEditor(
+  editors: WorkflowBuilderEditors,
+  workspaceId: string,
+  editorSessionId: string,
+): WorkflowBuilderEditors {
+  if (editors[workspaceId]?.sessionId !== editorSessionId) return editors;
+  const { [workspaceId]: _discardedEditor, ...remaining } = editors;
+  return remaining;
 }
 
 /**
@@ -1367,6 +1467,8 @@ const fakeAttachmentFixture: AttachmentDraft[] = [
 
 export function App(): ReactElement {
   const [loadState, setLoadState] = useState<LoadState>({ state: "loading" });
+  const [activityDiscoverySettled, setActivityDiscoverySettled] =
+    useState(false);
   const [backendMode, setBackendMode] = useState<BackendMode>("real");
   const [sessions, setSessions] = useState<SessionViewModel[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState("");
@@ -1448,6 +1550,13 @@ export function App(): ReactElement {
     useState<RuntimeCapabilitiesById>({});
   const [projectModelConfiguration, setProjectModelConfiguration] =
     useState<ChatListModelsResult>(emptyDraftModelConfiguration);
+  const configurationTransactionsRef = useRef(
+    new RuntimeConfigurationTransactions<ChatSnapshot>(),
+  );
+  const [configurationPendingByRuntime, setConfigurationPendingByRuntime] =
+    useState<Record<string, boolean>>({});
+  const [configurationUncertainByRuntime, setConfigurationUncertainByRuntime] =
+    useState<Record<string, boolean>>({});
   const projectModelConfigurationRef = useRef<WorkspaceDraftDefaults>(
     new Map([[currentWorkspace.id, projectModelConfiguration]]),
   );
@@ -1490,9 +1599,13 @@ export function App(): ReactElement {
   const [legacyWorkflowRuns, setLegacyWorkflowRuns] = useState<WorkflowRun[]>(
     [],
   );
-  const [workflowBuilderDefinition, setWorkflowBuilderDefinition] = useState<
-    WorkflowDefinition | undefined
-  >();
+  // Renderer-lifetime only: sidebar navigation may unmount the lazy editor,
+  // but must not silently discard its unresolved Build or JSON draft. Keep
+  // editors per workspace so returning to one cannot revive another's edits.
+  const [workflowBuilderEditors, setWorkflowBuilderEditors] =
+    useState<WorkflowBuilderEditors>({});
+  const workflowBuilderEditorSessionSequence = useRef(0);
+  const workflowBuilderEditor = workflowBuilderEditors[currentWorkspace.id];
   const [workflowOccurrenceRunId, setWorkflowOccurrenceRunId] = useState<
     string | undefined
   >();
@@ -1587,6 +1700,32 @@ export function App(): ReactElement {
   });
   sessionsRef.current = sessions;
   composerDraftsRef.current = composerDrafts;
+
+  useEffect(() => {
+    const liveRuntimeIds = new Set(
+      sessions
+        .filter((session) => session.runtimeBacked)
+        .map((session) => session.id),
+    );
+    configurationTransactionsRef.current.retireMissing(liveRuntimeIds);
+    // A transaction still reports terminal pending cleanup after retirement.
+    // Drop that runtime's UI state first so its late callback cannot recreate
+    // a detached row or leak stale busy/uncertain state into a future view.
+    const retainLiveConfigurationState = (
+      current: Record<string, boolean>,
+    ): Record<string, boolean> => {
+      const next = Object.fromEntries(
+        Object.entries(current).filter(([runtimeId]) =>
+          liveRuntimeIds.has(runtimeId),
+        ),
+      );
+      return Object.keys(next).length === Object.keys(current).length
+        ? current
+        : next;
+    };
+    setConfigurationPendingByRuntime(retainLiveConfigurationState);
+    setConfigurationUncertainByRuntime(retainLiveConfigurationState);
+  }, [sessions]);
   pendingTaskSubmissionsRef.current = pendingTaskSubmissions;
   multitaskRef.current = multitask;
   selectedSessionIdRef.current = selectedSessionId;
@@ -2489,6 +2628,8 @@ export function App(): ReactElement {
             `Saved-session refresh failed: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+      } finally {
+        if (canReportRefresh()) setActivityDiscoverySettled(true);
       }
     }
 
@@ -2678,6 +2819,7 @@ export function App(): ReactElement {
         setAppearanceTheme(bootstrap.settings.theme);
 
         if (bootstrap.backendMode === "real") {
+          setActivityDiscoverySettled(false);
           startProjectModelDiscovery(
             bootstrapWorkspace.id,
             modelDiscoveryRequestForWorkspace(bootstrapWorkspace),
@@ -2697,6 +2839,8 @@ export function App(): ReactElement {
               );
             });
           });
+        } else {
+          setActivityDiscoverySettled(true);
         }
       } catch (error) {
         if (!disposed) {
@@ -3016,7 +3160,8 @@ export function App(): ReactElement {
     setLegacyWorkflowRuns([]);
     setWorkflowOccurrenceRunId(undefined);
     setLegacyWorkflowRunId(undefined);
-    setWorkflowBuilderDefinition(undefined);
+    // Retain workspace-owned builder sessions across navigation. The active
+    // route resets, but returning to this workspace rehydrates only its draft.
     setWorkflowError(undefined);
     if (workflowView !== undefined) showWorkflowSurface("agentHome");
   }, [currentWorkspace.id]);
@@ -4010,7 +4155,10 @@ export function App(): ReactElement {
 
   function handleOpenWorkflows(): void {
     setWorkflowError(undefined);
-    setWorkflowBuilderDefinition(undefined);
+    if (workflowBuilderEditor?.draft) {
+      showWorkflowSurface("builder");
+      return;
+    }
     showWorkflowSurface("agentHome");
   }
 
@@ -4046,13 +4194,20 @@ export function App(): ReactElement {
   }
 
   async function handleSaveAgentWorkflow(
+    editorSessionId: string,
     workflow: WorkflowDefinition,
     scopeWorkspaceId: string | null,
+    saveDraft: AgentWorkflowBuilderDraft,
   ): Promise<void> {
     const generation = beginNavigation();
+    const workspaceId = currentWorkspaceRef.current.id;
+    const editorAtSave = workflowBuilderEditors[workspaceId];
+    // The callback belongs to a specific Create/Edit opening. A stale mounted
+    // callback can still start an IPC request, but it cannot mutate a newer
+    // editor when that request settles.
+    if (editorAtSave?.sessionId !== editorSessionId) return;
     try {
-      const workspaceId = currentWorkspaceRef.current.id;
-      const saved = workflowBuilderDefinition
+      const saved = editorAtSave?.definition
         ? await window.piDeck.workflows.updateWorkflow({
             workspaceId,
             scopeWorkspaceId,
@@ -4078,21 +4233,55 @@ export function App(): ReactElement {
         ...current,
         [saved.workflow.id]: saved.scopeWorkspaceId,
       }));
+      // Clear only the exact snapshot accepted by persistence. This runs even
+      // after workspace navigation, while the route/message remain owned by
+      // the newer workspace.
+      setWorkflowBuilderEditors((current) =>
+        completeWorkflowBuilderSave(
+          current,
+          workspaceId,
+          editorSessionId,
+          saveDraft,
+        ),
+      );
       if (isNavigationCurrent(generation)) {
-        setWorkflowBuilderDefinition(undefined);
         showWorkflowSurface("workflows", generation);
         setWorkflowError(undefined);
         setUiMessage(`Saved ${workflow.name}.`);
       }
     } catch (error) {
-      if (isNavigationCurrent(generation)) {
-        setWorkflowError(
-          error instanceof Error ? error.message : String(error),
-        );
-      }
+      const message = error instanceof Error ? error.message : String(error);
+      // This update deliberately does not depend on the current workspace:
+      // the request can fail after navigation unmounted its builder.
+      setWorkflowBuilderEditors((current) =>
+        retainWorkflowBuilderSaveFailure(
+          current,
+          workspaceId,
+          editorSessionId,
+          saveDraft,
+          message,
+        ),
+      );
+      if (isNavigationCurrent(generation)) setWorkflowError(message);
       throw error;
     }
   }
+
+  const handleWorkflowBuilderDraftChange = useCallback(
+    (draft: AgentWorkflowBuilderDraft): void => {
+      const editorSessionId = workflowBuilderEditor?.sessionId;
+      if (editorSessionId === undefined) return;
+      setWorkflowBuilderEditors((current) =>
+        retainWorkflowBuilderDraft(
+          current,
+          currentWorkspace.id,
+          editorSessionId,
+          draft,
+        ),
+      );
+    },
+    [currentWorkspace.id, workflowBuilderEditor?.sessionId],
+  );
 
   const updateLegacyWorkflowRun = (run: WorkflowRun): void => {
     setLegacyWorkflowRuns((current) => [
@@ -4878,6 +5067,17 @@ export function App(): ReactElement {
         draftSession.projectId ?? projectIdForWorkspace(draftWorkspace);
       const initialMultitaskMode =
         multitask[draftSession.id]?.mode ?? "sequential";
+      // An unsent draft choice is local to that draft. Reserve default
+      // promotion only when its real runtime creation is dispatched, then
+      // confirm it after every startup configuration RPC succeeds. This shares
+      // the attached-runtime intent clock, so a later confirmed attached
+      // choice wins even if this materialization finishes afterwards.
+      const materializationIntent =
+        draftSession.backendMode === "real"
+          ? configurationTransactionsRef.current.beginWorkspaceMaterialization(
+              draftSession.workspaceId,
+            )
+          : undefined;
       let snapshot = await createSessionForWorkspace(
         window.piDeck,
         draftWorkspace,
@@ -4951,6 +5151,18 @@ export function App(): ReactElement {
         title: draftSession.title,
       };
       backendSession = initializedSession;
+      // A real runtime now confirms the draft's actual model/thinking state.
+      // Do not rewrite other unsent draft snapshots: only future drafts read
+      // the promoted workspace defaults.
+      if (
+        initializedSession.backendMode === "real" &&
+        materializationIntent !== undefined &&
+        configurationTransactionsRef.current.confirmWorkspaceDefaults(
+          materializationIntent,
+        )
+      ) {
+        rememberPiDefaults(initializedSession);
+      }
       // Creation changes a renderer-only workspace draft into a native-file
       // draft. Migrate synchronously before prompt acceptance so reload cannot
       // resurrect the old shell or lose a rejected first send.
@@ -5017,7 +5229,6 @@ export function App(): ReactElement {
         moveOutputRevisionTarget(current, draftSession, initializedSession),
       );
       if (initializedSession.backendMode === "real") {
-        rememberPiDefaults(initializedSession);
         loadRealCapabilities(initializedSession.id);
       }
       if (isNavigationCurrent(generation) && snapshot.projectId !== undefined) {
@@ -7067,12 +7278,32 @@ export function App(): ReactElement {
   }
 
   function rememberPiDefaults(session: SessionViewModel): void {
-    const activeModel = findActiveRealModel(session, realModels);
     const current =
       draftDefaultsForWorkspace(
         projectModelConfigurationRef.current,
         session.workspaceId,
       ) ?? emptyDraftModelConfiguration();
+    // The confirmation can arrive after navigation selected a different
+    // runtime. Resolve its model from that runtime's inventory, never from the
+    // currently visible composer's catalog.
+    const runtimeCapabilities = runtimeCapabilitiesFor(
+      realCapabilitiesByRuntime,
+      session.id,
+    );
+    const activeModel =
+      findActiveRealModel(session, runtimeCapabilities?.models ?? []) ??
+      (runtimeCapabilities?.activeModel !== undefined &&
+      modelMatchesSessionIdentity(session, runtimeCapabilities.activeModel)
+        ? runtimeCapabilities.activeModel
+        : undefined) ??
+      findActiveRealModel(session, current.models) ??
+      findActiveRealModel(session, realModels) ??
+      (() => {
+        const parsed = parseModelLabel(session.modelLabel);
+        return parsed === undefined
+          ? undefined
+          : { id: parsed.modelId, provider: parsed.provider };
+      })();
     commitProjectModelConfiguration(session.workspaceId, {
       ...current,
       ...(activeModel !== undefined ? { activeModel } : {}),
@@ -7086,11 +7317,103 @@ export function App(): ReactElement {
     });
   }
 
+  function configurationRuntimeIsCurrent(runtimeId: string): boolean {
+    return (
+      !rendererDisposedRef.current &&
+      sessionsRef.current.some(
+        (session) => session.id === runtimeId && session.runtimeBacked,
+      )
+    );
+  }
+
+  function configurationRuntimeIsSelected(runtimeId: string): boolean {
+    return (
+      configurationRuntimeIsCurrent(runtimeId) &&
+      selectedSessionIdRef.current === runtimeId
+    );
+  }
+
+  function applyConfirmedRealConfiguration(
+    snapshot: ChatSnapshot,
+    ownsWorkspaceDefaults: boolean,
+  ): void {
+    const updated = sessionFromSnapshot(snapshot);
+    setSessions((items) =>
+      items.map((item) =>
+        item.id === updated.id && item.runtimeBacked
+          ? mergeSessionUsageFromSnapshot(item, updated)
+          : item,
+      ),
+    );
+    if (ownsWorkspaceDefaults) rememberPiDefaults(updated);
+    void loadRealModels(updated.id);
+  }
+
+  async function submitRealConfigurationIntent(options: {
+    runtimeId: string;
+    workspaceId: string;
+    action(): Promise<ChatSnapshot>;
+    successMessage: string;
+  }): Promise<void> {
+    const { runtimeId, workspaceId } = options;
+    try {
+      await configurationTransactionsRef.current.submit({
+        runtimeId,
+        workspaceId,
+        execute: options.action,
+        isRuntimeCurrent: () => configurationRuntimeIsCurrent(runtimeId),
+        onPendingChange: (pending) => {
+          // Transaction cleanup still emits false for a retired queue, but a
+          // late callback must not recreate state for a detached UI.
+          if (!configurationRuntimeIsCurrent(runtimeId)) return;
+          setConfigurationPendingByRuntime((current) => ({
+            ...current,
+            [runtimeId]: pending,
+          }));
+        },
+        onConfirmed: (snapshot, { ownsWorkspaceDefaults }) => {
+          applyConfirmedRealConfiguration(snapshot, ownsWorkspaceDefaults);
+          setConfigurationUncertainByRuntime((current) => ({
+            ...current,
+            [runtimeId]: false,
+          }));
+          if (configurationRuntimeIsSelected(runtimeId)) {
+            setUiMessage(options.successMessage);
+          }
+        },
+        onUncertain: () => {
+          setConfigurationUncertainByRuntime((current) => ({
+            ...current,
+            [runtimeId]: true,
+          }));
+        },
+        onFailure: (error) => {
+          if (configurationRuntimeIsSelected(runtimeId)) {
+            setComposerError(
+              `Pi may have received this configuration change, but it was not confirmed: ${error instanceof Error ? error.message : String(error)}. Restart Pi Deck, then select the saved session to resume it with a fresh Pi runtime; it will not be resent automatically.`,
+            );
+          }
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof RuntimeConfigurationRetiredError ||
+        !configurationRuntimeIsCurrent(runtimeId)
+      ) {
+        return;
+      }
+      // A generic IPC rejection is not proof that Pi has settled its JSONL
+      // command. Keep this runtime quarantined rather than clearing it from an
+      // unordered snapshot; a fresh runtime attachment gets a fresh queue.
+    }
+  }
+
   async function handleSetRealModel(
     provider: string,
     modelId: string,
   ): Promise<void> {
     if (isSessionBusy(selectedSession)) {
+      setUiMessage("Finish the active turn before changing its model.");
       return;
     }
     setComposerError(null);
@@ -7098,23 +7421,32 @@ export function App(): ReactElement {
       const nextModel = realModels.find(
         (model) => model.provider === provider && model.id === modelId,
       );
+      const currentDefaults =
+        draftDefaultsForWorkspace(
+          projectModelConfigurationRef.current,
+          selectedSession.workspaceId,
+        ) ?? emptyDraftModelConfiguration();
       const nextThinkingLevels = thinkingLevelsForModel(
         nextModel,
-        selectedModelConfiguration.thinkingLevels,
+        currentDefaults.thinkingLevels,
       );
+      const requestedThinking =
+        selectedSession.thinkingLevel ?? currentDefaults.thinkingLevel;
+      const nextThinking =
+        requestedThinking === undefined
+          ? undefined
+          : clampThinkingLevel(requestedThinking, nextThinkingLevels);
+      // This choice belongs only to the unmaterialized draft. It becomes a
+      // workspace default only after first-send runtime initialization has
+      // confirmed the actual configuration.
       setSessions((items) =>
         items.map((session) =>
           session.id === selectedSession.id
             ? {
                 ...session,
                 modelLabel: `${provider} / ${modelId}`,
-                ...(session.thinkingLevel !== undefined
-                  ? {
-                      thinkingLevel: clampThinkingLevel(
-                        session.thinkingLevel,
-                        nextThinkingLevels,
-                      ),
-                    }
+                ...(nextThinking !== undefined
+                  ? { thinkingLevel: nextThinking }
                   : {}),
               }
             : session,
@@ -7126,34 +7458,28 @@ export function App(): ReactElement {
     if (!selectedSession.runtimeBacked) {
       return;
     }
-    try {
-      const snapshot = await window.piDeck.chat.setModel({
-        runtimeId: selectedSession.id,
-        provider,
-        modelId,
-      });
-      const updated = sessionFromSnapshot(snapshot);
-      setSessions((items) =>
-        items.map((item) =>
-          item.id === updated.id
-            ? mergeSessionUsageFromSnapshot(item, updated)
-            : item,
-        ),
-      );
-      rememberPiDefaults(updated);
-      void loadRealModels(updated.id);
-      setUiMessage(`Switched model to ${provider}/${modelId}.`);
-    } catch (error) {
-      setComposerError(error instanceof Error ? error.message : String(error));
-    }
+    const runtimeId = selectedSession.id;
+    const workspaceId = selectedSession.workspaceId;
+    await submitRealConfigurationIntent({
+      runtimeId,
+      workspaceId,
+      action: () =>
+        window.piDeck.chat.setModel({ runtimeId, provider, modelId }),
+      successMessage: `Switched model to ${provider}/${modelId}.`,
+    });
   }
 
   async function handleSetRealThinking(level: string): Promise<void> {
     if (isSessionBusy(selectedSession)) {
+      setUiMessage(
+        "Finish the active turn before changing its thinking level.",
+      );
       return;
     }
     setComposerError(null);
     if (selectedSession.draftSession === true) {
+      // Unsent drafts retain their own choices; future drafts continue using
+      // the last backend-confirmed workspace defaults until this draft starts.
       setSessions((items) =>
         items.map((session) =>
           session.id === selectedSession.id
@@ -7167,24 +7493,14 @@ export function App(): ReactElement {
     if (!selectedSession.runtimeBacked) {
       return;
     }
-    try {
-      const snapshot = await window.piDeck.chat.setThinking({
-        runtimeId: selectedSession.id,
-        level,
-      });
-      const updated = sessionFromSnapshot(snapshot);
-      setSessions((items) =>
-        items.map((item) =>
-          item.id === updated.id
-            ? mergeSessionUsageFromSnapshot(item, updated)
-            : item,
-        ),
-      );
-      rememberPiDefaults(updated);
-      setUiMessage(`Switched thinking to ${level}.`);
-    } catch (error) {
-      setComposerError(error instanceof Error ? error.message : String(error));
-    }
+    const runtimeId = selectedSession.id;
+    const workspaceId = selectedSession.workspaceId;
+    await submitRealConfigurationIntent({
+      runtimeId,
+      workspaceId,
+      action: () => window.piDeck.chat.setThinking({ runtimeId, level }),
+      successMessage: `Switched thinking to ${level}.`,
+    });
   }
 
   async function handlePickAttachments(): Promise<void> {
@@ -7654,6 +7970,12 @@ export function App(): ReactElement {
         activeRealModel={activeRealModel}
         realThinkingLevels={availableRealThinkingLevels}
         selectedSession={selectedSession}
+        configurationPending={
+          configurationPendingByRuntime[selectedSession.id] === true
+        }
+        configurationUncertain={
+          configurationUncertainByRuntime[selectedSession.id] === true
+        }
         allowAttachments={true}
         multitaskMode={multitaskState?.mode}
         multitaskTasks={multitaskState?.tasks ?? []}
@@ -7966,21 +8288,40 @@ export function App(): ReactElement {
                 </div>
               ) : workflowView === "builder" ? (
                 <AgentWorkflowBuilder
-                  key={`${currentWorkspace.id}:${workflowBuilderDefinition?.id ?? "new-agent-workflow"}`}
-                  {...(workflowBuilderDefinition === undefined
+                  key={workflowBuilderEditor?.sessionId}
+                  {...(workflowBuilderEditor?.definition === undefined
                     ? {}
-                    : { initialDefinition: workflowBuilderDefinition })}
+                    : { initialDefinition: workflowBuilderEditor.definition })}
+                  {...(workflowBuilderEditor?.draft === undefined
+                    ? {}
+                    : { initialDraft: workflowBuilderEditor.draft })}
+                  onDraftChange={handleWorkflowBuilderDraftChange}
                   modelChoices={workflowModelChoices}
                   initialScopeWorkspaceId={
-                    workflowBuilderDefinition === undefined
+                    workflowBuilderEditor?.definition === undefined
                       ? null
-                      : (workflowScopes[workflowBuilderDefinition.id] ?? null)
+                      : (workflowScopes[workflowBuilderEditor.definition.id] ??
+                        null)
                   }
                   workspaceChoices={workflowScopeChoices}
                   thinkingChoices={workflowThinkingChoices}
-                  onSave={handleSaveAgentWorkflow}
+                  onSave={(workflow, scopeWorkspaceId, saveDraft) =>
+                    handleSaveAgentWorkflow(
+                      workflowBuilderEditor!.sessionId,
+                      workflow,
+                      scopeWorkspaceId,
+                      saveDraft,
+                    )
+                  }
                   onCancel={() => {
-                    setWorkflowBuilderDefinition(undefined);
+                    const editorSessionId = workflowBuilderEditor!.sessionId;
+                    setWorkflowBuilderEditors((current) =>
+                      withoutWorkflowBuilderEditor(
+                        current,
+                        currentWorkspace.id,
+                        editorSessionId,
+                      ),
+                    );
                     showWorkflowSurface("workflows");
                   }}
                 />
@@ -8100,11 +8441,22 @@ export function App(): ReactElement {
                     showWorkflowSurface("legacyRun");
                   }}
                   onCreate={() => {
-                    setWorkflowBuilderDefinition(undefined);
+                    const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
+                    setWorkflowBuilderEditors((current) => ({
+                      ...current,
+                      [currentWorkspace.id]: { sessionId },
+                    }));
                     showWorkflowSurface("builder");
                   }}
                   onEdit={(workflow) => {
-                    setWorkflowBuilderDefinition(workflow);
+                    const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
+                    setWorkflowBuilderEditors((current) => ({
+                      ...current,
+                      [currentWorkspace.id]: {
+                        sessionId,
+                        definition: workflow,
+                      },
+                    }));
                     showWorkflowSurface("builder");
                   }}
                   onStart={handleStartAgentWorkflow}
@@ -8155,6 +8507,10 @@ export function App(): ReactElement {
               onScopeChange={handleActivityScopeChange}
               onOpenActivityItem={handleOpenActivityItem}
               onNewSession={() => void handleNewSession()}
+              discoverySettled={activityDiscoverySettled}
+              hasSavedSessions={sessions.some(
+                (session) => !session.draftSession,
+              )}
               openAiCodexAuthRequiredCount={openAiCodexAuthRequiredCount}
               onRepairOpenAiCodexAuth={() => void handleOpenPiCodexLogin()}
             />
@@ -9409,8 +9765,14 @@ function sessionFromSummary(
       ? "Idle · attached real Pi session"
       : "Saved · click to resume",
     status: "idle",
-    updatedAt: formatRelativeTime(summary.updatedAtMs),
+    updatedAt: formatSavedSessionRelativeTime(summary),
     updatedAtMs: summary.updatedAtMs,
+    ...(summary.updatedAtIsEstimated === true
+      ? { updatedAtIsEstimated: true }
+      : {}),
+    ...(summary.messageCountIsComplete === false
+      ? { messageCountIsComplete: false }
+      : {}),
     baseState: "idle",
     overlays: { ...emptyOverlays },
     runtimeBacked: summary.attachedRuntimeId !== undefined,
@@ -9435,6 +9797,32 @@ function sessionFromSummary(
         ]
       : [],
   };
+}
+
+function formatSavedSessionRelativeTime(summary: ChatSessionSummary): string {
+  const qualifications = [
+    ...(summary.updatedAtIsEstimated === true ? ["estimated time"] : []),
+    ...(summary.messageCountIsComplete === false ? ["partial summary"] : []),
+  ];
+  const relative = formatRelativeTime(summary.updatedAtMs);
+  return qualifications.length > 0
+    ? `${relative} · ${qualifications.join(", ")}`
+    : relative;
+}
+
+function savedSessionTimeDescription(session: SessionViewModel): string {
+  const qualifications = [
+    ...(session.updatedAtIsEstimated === true
+      ? ["Estimated update time from the file modification time"]
+      : []),
+    ...(session.messageCountIsComplete === false
+      ? ["Partial session summary; preview and message count may be incomplete"]
+      : []),
+  ];
+  const timestamp = formatReadableTimestamp(session.updatedAtMs);
+  return qualifications.length > 0
+    ? `${qualifications.join(". ")}. ${timestamp}`
+    : timestamp;
 }
 
 function isAttachedSessionSummary(session: SessionViewModel): boolean {
@@ -10642,6 +11030,7 @@ function SessionSidebar(props: {
         <Button
           className={`session-item ${session.id === props.selectedSessionId ? "active" : ""}`}
           aria-label={`Session: ${session.title}`}
+          aria-description={savedSessionTimeDescription(session)}
           onClick={() => props.onSelect(session.id)}
         >
           <StateIndicator session={session} />
@@ -10661,7 +11050,7 @@ function SessionSidebar(props: {
           </span>
           <span
             className="session-time"
-            title={formatReadableTimestamp(session.updatedAtMs)}
+            title={savedSessionTimeDescription(session)}
           >
             {session.updatedAt}
           </span>
@@ -14446,6 +14835,8 @@ function Composer(props: {
   activeRealModel: ChatModelSummary | undefined;
   realThinkingLevels: string[];
   selectedSession: SessionViewModel;
+  configurationPending: boolean;
+  configurationUncertain: boolean;
   allowAttachments: boolean;
   multitaskMode: "sequential" | "parallel" | undefined;
   multitaskTasks: MultitaskTaskSummary[];
@@ -14695,7 +15086,11 @@ function Composer(props: {
             ) : null}
             {props.selectedSession.backendMode === "real" ? (
               <PiModelThinkingMenu
-                disabled={isActionPending}
+                disabled={
+                  isActionPending ||
+                  props.configurationPending ||
+                  props.configurationUncertain
+                }
                 models={props.realModels}
                 selectedModel={selectedRealModel}
                 selectedThinking={props.selectedSession.thinkingLevel}
@@ -14733,6 +15128,17 @@ function Composer(props: {
               role="alert"
             >
               {props.error}
+            </span>
+          ) : props.configurationUncertain ? (
+            <span className="composer-status composer-error" role="alert">
+              Pi configuration is unconfirmed. Model and thinking changes stay
+              disabled. Restart Pi Deck, then select the saved session to resume
+              it with a fresh Pi runtime; the change will not be resent
+              automatically.
+            </span>
+          ) : props.configurationPending ? (
+            <span className="composer-status" role="status">
+              Updating Pi configuration…
             </span>
           ) : isActionPending ? (
             <span className="composer-status">
@@ -15589,6 +15995,8 @@ export const __rendererTestHooks = {
   initialDraftMultitaskState,
   sessionFromSnapshot,
   sessionFromSummary,
+  formatSavedSessionRelativeTime,
+  savedSessionTimeDescription,
   fakeSessionsForWorkspace,
   workflowOccurrenceSessionReference,
   executeCanonicalWorkflowMutation,
@@ -15671,6 +16079,10 @@ export const __rendererTestHooks = {
   updateRuntimeCapabilities,
   workflowModelChoicesFor,
   workflowThinkingChoicesFor,
+  completeWorkflowBuilderSave,
+  retainWorkflowBuilderSaveFailure,
+  retainWorkflowBuilderDraft,
+  withoutWorkflowBuilderEditor,
   agentWorkflowsForHome,
   activeWorkflowScopeChoices,
   workspaceRowsForProgressiveDisclosure,

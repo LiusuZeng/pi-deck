@@ -1049,6 +1049,152 @@ it("offers every active workflow workspace once and excludes archived workspaces
   ]);
 });
 
+it("keeps workspace-owned workflow drafts through navigation and fences delayed saves", () => {
+  const definition = defaultAgentWorkflowDefinition();
+  const draft = {
+    definition,
+    baselineDefinition: definition,
+    draft: JSON.stringify(definition, null, 2),
+    selectedId: definition.entryNodeId,
+    scopeWorkspaceId: "workspace-a",
+    baselineScopeWorkspaceId: null,
+    revision: 4,
+    view: "json" as const,
+  };
+  const editors = {
+    "workspace-a": { sessionId: "editor-a", draft },
+    "workspace-b": {
+      sessionId: "editor-b",
+      draft: { ...draft, revision: 1, scopeWorkspaceId: "workspace-b" },
+    },
+  };
+
+  // Leaving A does not clear it or accidentally return its draft for B.
+  expect(editors["workspace-b"]?.draft?.definition.name).toBe(definition.name);
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+      editors,
+      "workspace-a",
+      "editor-a",
+      draft,
+      "disk full",
+    )["workspace-a"]?.draft,
+  ).toMatchObject({ saveError: "disk full", revision: 4 });
+  // A JSON Save can update Build just before navigation unmounts the editor;
+  // retain its failure even if App has the preceding draft revision.
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+      {
+        "workspace-a": {
+          sessionId: "editor-a",
+          draft: { ...draft, revision: 3 },
+        },
+      },
+      "workspace-a",
+      "editor-a",
+      draft,
+      "disk full",
+    )["workspace-a"]?.draft,
+  ).toMatchObject({ saveError: "disk full" });
+
+  // A response for the captured payload must not remove a newer edit.
+  expect(
+    __rendererTestHooks.completeWorkflowBuilderSave(
+      {
+        "workspace-a": {
+          sessionId: "editor-a",
+          draft: { ...draft, revision: 5 },
+        },
+        "workspace-b": editors["workspace-b"],
+      },
+      "workspace-a",
+      "editor-a",
+      draft,
+    ),
+  ).toHaveProperty("workspace-a");
+  expect(
+    __rendererTestHooks.completeWorkflowBuilderSave(
+      editors,
+      "workspace-a",
+      "editor-a",
+      draft,
+    ),
+  ).toEqual({ "workspace-b": editors["workspace-b"] });
+
+  // A new workflow can have precisely the same local draft/revision as a
+  // cancelled predecessor. The session identity, not text or revision, fences
+  // both delayed success and delayed failure.
+  const reopened = {
+    "workspace-a": {
+      sessionId: "editor-new",
+      draft: { ...draft, revision: 0 },
+    },
+  };
+  const oldSave = { ...draft, revision: 0 };
+  expect(
+    __rendererTestHooks.completeWorkflowBuilderSave(
+      reopened,
+      "workspace-a",
+      "editor-old",
+      oldSave,
+    ),
+  ).toBe(reopened);
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+      reopened,
+      "workspace-a",
+      "editor-old",
+      oldSave,
+      "disk full",
+    ),
+  ).toBe(reopened);
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderDraft(
+      reopened,
+      "workspace-a",
+      "editor-old",
+      oldSave,
+    ),
+  ).toBe(reopened);
+
+  // Session fencing also applies when the replacement edits the same saved
+  // workflow or a different one: editor identity is intentionally independent
+  // of the workflow ID and the local revision/text happen to match.
+  const sameWorkflowReopened = {
+    "workspace-a": {
+      sessionId: "editor-same-workflow-reopen",
+      definition,
+      draft: oldSave,
+    },
+  };
+  const differentWorkflow = {
+    "workspace-a": {
+      sessionId: "editor-different-workflow",
+      definition: defaultAgentWorkflowDefinition(),
+      draft: oldSave,
+    },
+  };
+  for (const replacement of [sameWorkflowReopened, differentWorkflow]) {
+    expect(
+      __rendererTestHooks.completeWorkflowBuilderSave(
+        replacement,
+        "workspace-a",
+        "editor-old",
+        oldSave,
+      ),
+    ).toBe(replacement);
+    expect(
+      __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+        replacement,
+        "workspace-a",
+        "editor-old",
+        oldSave,
+        "disk full",
+      ),
+    ).toBe(replacement);
+  }
+});
+
 it("progressively discloses the stable default workspace", () => {
   const workspace = (id: string, name: string, isDefault = false) => ({
     id,
@@ -1120,6 +1266,32 @@ it("carries durable saved-session completion metadata into Work", () => {
   });
   expect(source?.completedAtMs).toBe(1_500);
   expect(buildActivityInbox([source as any]).groups.completed).toHaveLength(1);
+});
+
+it("qualifies estimated and partial saved-session metadata in the rendered time copy", () => {
+  const session = __rendererTestHooks.sessionFromSummary(
+    {
+      id: "/sessions/capped.jsonl",
+      sessionFile: "/sessions/capped.jsonl",
+      title: "Capped saved session",
+      updatedAtMs: Date.now() - 60_000,
+      messageCount: 63,
+      messageCountIsComplete: false,
+      updatedAtIsEstimated: true,
+    } as any,
+    "workspace-a",
+  );
+
+  // These helpers are the same ones used by the Saved sessions row's visible
+  // relative time and title/accessible name, not a duplicate test projection.
+  expect(session.updatedAt).toContain("estimated time");
+  expect(session.updatedAt).toContain("partial summary");
+  expect(__rendererTestHooks.savedSessionTimeDescription(session)).toContain(
+    "Estimated update time from the file modification time",
+  );
+  expect(__rendererTestHooks.savedSessionTimeDescription(session)).toContain(
+    "Partial session summary; preview and message count may be incomplete",
+  );
 });
 
 it("re-homes fake fixtures to the bootstrapped workspace", () => {
