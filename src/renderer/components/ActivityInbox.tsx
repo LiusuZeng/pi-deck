@@ -482,11 +482,16 @@ export function ActivityInbox({
         className="activity-inbox-result-summary sr-only"
         role="status"
       >
-        {resultSummary}
+        {discoverySettled ? resultSummary : `Loading Work in ${scopeLabel}.`}
       </p>
 
       <div className="activity-inbox-content" id="activity-inbox-content">
-        {visibleItems.length === 0 ? (
+        {visibleItems.length === 0 && !discoverySettled ? (
+          <div className="activity-inbox-empty" aria-busy="true">
+            <h2>Loading Work…</h2>
+            <p>Discovering saved sessions and activity.</p>
+          </div>
+        ) : visibleItems.length === 0 ? (
           <EmptyState
             filter={selectedFilter}
             genuinelyEmptyAllWork={showGenuinelyEmptyAllWork}
