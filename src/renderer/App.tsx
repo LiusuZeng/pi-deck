@@ -43,6 +43,7 @@ import type {
   ParallelWorkerSettings,
   SavedAnswerDetail,
 } from "../shared/types.js";
+import type { AgentWorkflowBuilderDraft } from "./components/workflows/AgentWorkflowBuilder.js";
 import type {
   CanonicalNodeOccurrence,
   WorkflowDefinition,
@@ -1492,6 +1493,11 @@ export function App(): ReactElement {
   );
   const [workflowBuilderDefinition, setWorkflowBuilderDefinition] = useState<
     WorkflowDefinition | undefined
+  >();
+  // Renderer-lifetime only: sidebar navigation may unmount the lazy editor,
+  // but must not silently discard its unresolved Build or JSON draft.
+  const [workflowBuilderDraft, setWorkflowBuilderDraft] = useState<
+    AgentWorkflowBuilderDraft | undefined
   >();
   const [workflowOccurrenceRunId, setWorkflowOccurrenceRunId] = useState<
     string | undefined
@@ -3017,6 +3023,7 @@ export function App(): ReactElement {
     setWorkflowOccurrenceRunId(undefined);
     setLegacyWorkflowRunId(undefined);
     setWorkflowBuilderDefinition(undefined);
+    setWorkflowBuilderDraft(undefined);
     setWorkflowError(undefined);
     if (workflowView !== undefined) showWorkflowSurface("agentHome");
   }, [currentWorkspace.id]);
@@ -4010,6 +4017,10 @@ export function App(): ReactElement {
 
   function handleOpenWorkflows(): void {
     setWorkflowError(undefined);
+    if (workflowBuilderDraft) {
+      showWorkflowSurface("builder");
+      return;
+    }
     setWorkflowBuilderDefinition(undefined);
     showWorkflowSurface("agentHome");
   }
@@ -4080,6 +4091,7 @@ export function App(): ReactElement {
       }));
       if (isNavigationCurrent(generation)) {
         setWorkflowBuilderDefinition(undefined);
+        setWorkflowBuilderDraft(undefined);
         showWorkflowSurface("workflows", generation);
         setWorkflowError(undefined);
         setUiMessage(`Saved ${workflow.name}.`);
@@ -7970,6 +7982,10 @@ export function App(): ReactElement {
                   {...(workflowBuilderDefinition === undefined
                     ? {}
                     : { initialDefinition: workflowBuilderDefinition })}
+                  {...(workflowBuilderDraft === undefined
+                    ? {}
+                    : { initialDraft: workflowBuilderDraft })}
+                  onDraftChange={setWorkflowBuilderDraft}
                   modelChoices={workflowModelChoices}
                   initialScopeWorkspaceId={
                     workflowBuilderDefinition === undefined
@@ -7981,6 +7997,7 @@ export function App(): ReactElement {
                   onSave={handleSaveAgentWorkflow}
                   onCancel={() => {
                     setWorkflowBuilderDefinition(undefined);
+                    setWorkflowBuilderDraft(undefined);
                     showWorkflowSurface("workflows");
                   }}
                 />
@@ -8101,10 +8118,12 @@ export function App(): ReactElement {
                   }}
                   onCreate={() => {
                     setWorkflowBuilderDefinition(undefined);
+                    setWorkflowBuilderDraft(undefined);
                     showWorkflowSurface("builder");
                   }}
                   onEdit={(workflow) => {
                     setWorkflowBuilderDefinition(workflow);
+                    setWorkflowBuilderDraft(undefined);
                     showWorkflowSurface("builder");
                   }}
                   onStart={handleStartAgentWorkflow}

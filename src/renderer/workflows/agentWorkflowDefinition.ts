@@ -81,6 +81,82 @@ export function validateJsonDraft(value: string): {
     };
   }
 }
+/**
+ * Build can temporarily contain disconnected steps and incomplete conditional
+ * routes while an author connects a graph. Saved/imported/run documents still
+ * use validateJsonDraft and therefore retain the strict graph contract.
+ */
+export function validateBuildDraft(definition: AgentWorkflowDefinition): {
+  repairable: boolean;
+  guidance: string[];
+} {
+  const result = workflowDefinitionSchema.safeParse(definition);
+  if (result.success) return { repairable: true, guidance: [] };
+  const repairable = result.error.issues.every(
+    (issue) =>
+      issue.message.startsWith("Missing conditional route for ") ||
+      issue.message.startsWith("Top-level node is unreachable: "),
+  );
+  return {
+    repairable,
+    guidance: result.error.issues.map((issue) =>
+      buildValidationGuidance(definition, issue.message),
+    ),
+  };
+}
+
+/** Uses the UUID only when duplicate names would otherwise make a route ambiguous. */
+export function workflowNodeLabel(
+  definition: AgentWorkflowDefinition,
+  node: AgentWorkflowNode,
+): string {
+  const duplicate = definition.nodes.filter((item) => item.name === node.name);
+  return duplicate.length > 1
+    ? `${node.name} (${node.id.slice(0, 8)})`
+    : node.name;
+}
+
+function buildValidationGuidance(
+  definition: AgentWorkflowDefinition,
+  message: string,
+): string {
+  const missing = /^Missing conditional route for ([^:]+): (.+)$/.exec(message);
+  if (missing) {
+    const node = definition.nodes.find((item) => item.id === missing[1]);
+    if (node) {
+      const outcome =
+        missing[2] === "true"
+          ? node.role === "human" && node.config.interaction === "approval"
+            ? "Approved"
+            : "True"
+          : missing[2] === "false"
+            ? node.role === "human" && node.config.interaction === "approval"
+              ? "Rejected"
+              : "False"
+            : `“${missing[2]}”`;
+      return `${presentationName(node.role)} “${workflowNodeLabel(definition, node)}” needs a ${outcome} destination.`;
+    }
+  }
+  const unreachable = /^Top-level node is unreachable: (.+)$/.exec(message);
+  if (unreachable) {
+    const node = definition.nodes.find((item) => item.id === unreachable[1]);
+    if (node)
+      return `${presentationName(node.role)} “${workflowNodeLabel(definition, node)}” is not connected to the workflow yet.`;
+  }
+  return message;
+}
+
+function presentationName(role: WorkflowRole): string {
+  return (
+    {
+      worker: "Worker",
+      decider: "Decision",
+      orchestrator: "Coordination",
+      human: "Checkpoint",
+    } as const
+  )[role];
+}
+
 export function graphEdges(definition: AgentWorkflowDefinition) {
   return definition.relationships.map((edge) => ({
     from: edge.from,
