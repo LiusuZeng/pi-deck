@@ -6116,7 +6116,8 @@ test("bootstrap creates no saved session and the first draft send creates one", 
     expect(configurationBox.width).toBeGreaterThan(90);
     expect(configurationBox.width).toBeLessThanOrEqual(190);
     await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+    // The empty draft intentionally cannot send; layout must not hide its action.
+    await expect(page.getByRole("button", { name: "Send" })).toBeDisabled();
     await configuration.click();
     const maxThinking = page.getByRole("menuitemradio", {
       name: "max",
@@ -6176,6 +6177,7 @@ test("bootstrap creates no saved session and the first draft send creates one", 
 
     const prompt = page.getByLabel("Prompt text");
     await prompt.fill("lazy first prompt");
+    await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
     await prompt.press("Enter");
     await expect(page.getByText("Fake response").first()).toBeVisible();
     expect(fs.existsSync(fakeSessionRoot)).toBe(true);

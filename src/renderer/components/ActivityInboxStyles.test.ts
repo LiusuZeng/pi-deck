@@ -39,6 +39,12 @@ it("keeps timed status in workspace flow rather than over action surfaces", () =
   );
 
   expect(statusRule).toContain("grid-row: 2;");
+  expect(styles).toContain(
+    "grid-template-rows: 48px auto minmax(0, 1fr) auto;",
+  );
+  expect(styles).toContain(
+    ".session-surface {\n  display: grid;\n  grid-row: 3;",
+  );
   expect(statusRule).not.toContain("position: fixed;");
   expect(statusRule).toContain("text-overflow: ellipsis;");
   expect(styles).toContain("max-height: 0;");

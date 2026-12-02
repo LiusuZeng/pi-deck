@@ -378,10 +378,13 @@ async function reloadActivePrompt(harness: Harness): Promise<RuntimeIdentity> {
   await expect(
     harness.page.locator('.workspace[data-load-state="ready"]'),
   ).toBeVisible();
-  await expect(harness.page.getByText(prompt)).toBeVisible();
-  await harness.page
-    .getByRole("button", { name: `Session: ${prompt}` })
-    .click();
+  // Work and the sidebar legitimately both show the active session title.
+  // Assert the exact session navigation target rather than ambiguous page text.
+  const sessionRow = harness.page.getByRole("button", {
+    name: `Session: ${prompt}`,
+  });
+  await expect(sessionRow).toBeVisible();
+  await sessionRow.click();
   await expect(
     harness.page.locator('.workspace[data-primary-view="session"]'),
   ).toBeVisible();
