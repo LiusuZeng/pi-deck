@@ -1049,6 +1049,66 @@ it("offers every active workflow workspace once and excludes archived workspaces
   ]);
 });
 
+it("keeps workspace-owned workflow drafts through navigation and fences delayed saves", () => {
+  const definition = defaultAgentWorkflowDefinition();
+  const draft = {
+    definition,
+    baselineDefinition: definition,
+    draft: JSON.stringify(definition, null, 2),
+    selectedId: definition.entryNodeId,
+    scopeWorkspaceId: "workspace-a",
+    baselineScopeWorkspaceId: null,
+    revision: 4,
+    view: "json" as const,
+  };
+  const editors = {
+    "workspace-a": { draft },
+    "workspace-b": {
+      draft: { ...draft, revision: 1, scopeWorkspaceId: "workspace-b" },
+    },
+  };
+
+  // Leaving A does not clear it or accidentally return its draft for B.
+  expect(editors["workspace-b"]?.draft?.definition.name).toBe(definition.name);
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+      editors,
+      "workspace-a",
+      draft,
+      "disk full",
+    )["workspace-a"]?.draft,
+  ).toMatchObject({ saveError: "disk full", revision: 4 });
+  // A JSON Save can update Build just before navigation unmounts the editor;
+  // retain its failure even if App has the preceding draft revision.
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+      { "workspace-a": { draft: { ...draft, revision: 3 } } },
+      "workspace-a",
+      draft,
+      "disk full",
+    )["workspace-a"]?.draft,
+  ).toMatchObject({ saveError: "disk full" });
+
+  // A response for the captured payload must not remove a newer edit.
+  expect(
+    __rendererTestHooks.completeWorkflowBuilderSave(
+      {
+        "workspace-a": { draft: { ...draft, revision: 5 } },
+        "workspace-b": editors["workspace-b"],
+      },
+      "workspace-a",
+      draft,
+    ),
+  ).toHaveProperty("workspace-a");
+  expect(
+    __rendererTestHooks.completeWorkflowBuilderSave(
+      editors,
+      "workspace-a",
+      draft,
+    ),
+  ).toEqual({ "workspace-b": editors["workspace-b"] });
+});
+
 it("progressively discloses the stable default workspace", () => {
   const workspace = (id: string, name: string, isDefault = false) => ({
     id,

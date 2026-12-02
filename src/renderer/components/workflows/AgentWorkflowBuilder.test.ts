@@ -2,7 +2,10 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentWorkflowBuilder } from "./AgentWorkflowBuilder.js";
+import {
+  AgentWorkflowBuilder,
+  type AgentWorkflowBuilderDraft,
+} from "./AgentWorkflowBuilder.js";
 import {
   addRole,
   defaultAgentWorkflowDefinition,
@@ -92,6 +95,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
         nodes: [expect.objectContaining({ name: "Implement fix" })],
       }),
       null,
+      expect.objectContaining({ revision: expect.any(Number) }),
     );
   });
 
@@ -527,6 +531,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     expect(onSave).toHaveBeenCalledWith(
       expect.objectContaining({ name: "Edited in JSON" }),
       null,
+      expect.objectContaining({ draft: expect.any(String) }),
     );
 
     act(() => root?.unmount());
@@ -575,6 +580,60 @@ describe("AgentWorkflowBuilder UUID identities", () => {
       )?.value,
     ).toBe(text);
     expect(container!.textContent).toContain("disk full");
+  });
+
+  it("retains the original Build and scope baseline after a navigation remount", () => {
+    const onCancel = vi.fn();
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const initialDefinition = defaultAgentWorkflowDefinition();
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "before-navigation",
+          initialDefinition,
+          initialScopeWorkspaceId: "workspace-a",
+          workspaceChoices: [
+            { id: "workspace-a", name: "Alpha" },
+            { id: "workspace-b", name: "Beta" },
+          ],
+          onDraftChange: (draft) => {
+            retained = draft;
+          },
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    setValue(
+      container!.querySelectorAll<HTMLInputElement>("input")[0]!,
+      "Edited before leaving",
+    );
+    select("Workflow scope", "workspace-b");
+    expect(retained!.baselineScopeWorkspaceId).toBe("workspace-a");
+
+    // Simulate App retaining the draft while navigation unmounts this editor.
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "after-navigation",
+          initialDraft: retained!,
+          workspaceChoices: [
+            { id: "workspace-a", name: "Alpha" },
+            { id: "workspace-b", name: "Beta" },
+          ],
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    click("Cancel");
+    expect(
+      container!.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Discard unsaved Build and JSON changes");
+    expect(onCancel).not.toHaveBeenCalled();
   });
 
   it("does not overwrite unresolved JSON with a conflicting Build edit or Cancel", () => {

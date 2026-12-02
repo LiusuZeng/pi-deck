@@ -46,11 +46,20 @@ export interface WorkflowScopeChoice {
   name: string;
 }
 export interface AgentWorkflowBuilderDraft {
+  /** Canonical document currently shown by Build/Graph. */
   definition: AgentWorkflowDefinition;
+  /** The original document used to decide whether Cancel needs confirmation. */
+  baselineDefinition: AgentWorkflowDefinition;
   draft: string;
   selectedId: string;
   scopeWorkspaceId: string | null;
+  /** The original scope used to decide whether Cancel needs confirmation. */
+  baselineScopeWorkspaceId: string | null;
+  /** Monotonic renderer-lifetime revision for an in-flight Save fence. */
+  revision: number;
   view: View;
+  /** A persistence failure must survive an in-app editor remount. */
+  saveError?: string;
 }
 const modelChoiceValue = (
   choice: Pick<WorkflowModelChoice, "provider" | "id">,
@@ -110,6 +119,7 @@ export function AgentWorkflowBuilder(props: {
   onSave(
     definition: AgentWorkflowDefinition,
     scopeWorkspaceId: string | null,
+    draft: AgentWorkflowBuilderDraft,
   ): Promise<void> | void;
   onCancel(): void;
 }): ReactElement {
@@ -135,7 +145,9 @@ export function AgentWorkflowBuilder(props: {
     () => props.initialDraft?.draft ?? definitionJson(definition),
   );
   const [jsonError, setJsonError] = useState<string>();
-  const [saveError, setSaveError] = useState<string>();
+  const [saveError, setSaveError] = useState<string | undefined>(
+    () => props.initialDraft?.saveError,
+  );
   const [showPicker, setShowPicker] = useState(false);
   const [buildConflictOpen, setBuildConflictOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
@@ -151,8 +163,18 @@ export function AgentWorkflowBuilder(props: {
   const previousCompactLayout = useRef(compactLayout);
   const initialFocus = useRef(0);
   const canonicalDraftRef = useRef(definitionJson(definition));
-  const initialDefinitionRef = useRef(definitionJson(definition));
-  const initialScopeRef = useRef(scopeWorkspaceId);
+  // These values belong to the editing session, rather than to this component
+  // mount.  App retains a draft while sidebar/workspace navigation unmounts us,
+  // so recreating the baseline from the edited draft would make Cancel silently
+  // discard real Build and scope changes after returning.
+  const initialDefinitionRef = useRef(
+    definitionJson(props.initialDraft?.baselineDefinition ?? definition),
+  );
+  const initialScopeRef = useRef(
+    props.initialDraft?.baselineScopeWorkspaceId ?? scopeWorkspaceId,
+  );
+  const draftRevisionRef = useRef(props.initialDraft?.revision ?? 0);
+  const draftFingerprintRef = useRef<string | undefined>(undefined);
   const selected =
     definition.nodes.find((node) => node.id === selectedId) ??
     definition.nodes[0]!;
@@ -248,17 +270,40 @@ export function AgentWorkflowBuilder(props: {
     canonicalDraftRef.current = nextCanonical;
   }, [definition]);
   useEffect(() => {
-    props.onDraftChange?.({
+    const next = {
       definition,
+      baselineDefinition:
+        props.initialDraft?.baselineDefinition ??
+        props.initialDefinition ??
+        definition,
       draft,
       selectedId,
       scopeWorkspaceId,
+      baselineScopeWorkspaceId:
+        props.initialDraft?.baselineScopeWorkspaceId ??
+        props.initialScopeWorkspaceId ??
+        null,
       view,
-    });
+      ...(saveError === undefined ? {} : { saveError }),
+    } satisfies Omit<AgentWorkflowBuilderDraft, "revision">;
+    const fingerprint = JSON.stringify(next);
+    if (
+      draftFingerprintRef.current !== undefined &&
+      draftFingerprintRef.current !== fingerprint
+    ) {
+      draftRevisionRef.current += 1;
+    }
+    draftFingerprintRef.current = fingerprint;
+    props.onDraftChange?.({ ...next, revision: draftRevisionRef.current });
   }, [
     definition,
     draft,
+    props.initialDefinition,
+    props.initialDraft?.baselineDefinition,
+    props.initialDraft?.baselineScopeWorkspaceId,
+    props.initialScopeWorkspaceId,
     props.onDraftChange,
+    saveError,
     scopeWorkspaceId,
     selectedId,
     view,
@@ -440,12 +485,38 @@ export function AgentWorkflowBuilder(props: {
       setView("json");
       return;
     }
-    setDefinition(result.definition);
-    setSelectedId(result.definition.entryNodeId);
+    // Keep Build in sync before persistence as well as passing the parsed
+    // document to App.  Reserve the revision that the synchronizing draft
+    // effect will publish, so App can distinguish a later edit from this Save.
+    const appliesJson =
+      definitionJson(result.definition) !== definitionJson(definition);
+    const saveRevision = draftRevisionRef.current + (appliesJson ? 1 : 0);
+    if (appliesJson) {
+      setDefinition(result.definition);
+      setSelectedId(result.definition.entryNodeId);
+    }
+    const saveDraft: AgentWorkflowBuilderDraft = {
+      definition: result.definition,
+      baselineDefinition:
+        props.initialDraft?.baselineDefinition ??
+        props.initialDefinition ??
+        definition,
+      draft,
+      selectedId: result.definition.entryNodeId,
+      scopeWorkspaceId,
+      baselineScopeWorkspaceId:
+        props.initialDraft?.baselineScopeWorkspaceId ??
+        props.initialScopeWorkspaceId ??
+        null,
+      revision: saveRevision,
+      view,
+    };
     try {
       setSaveError(undefined);
-      await props.onSave(result.definition, scopeWorkspaceId);
+      await props.onSave(result.definition, scopeWorkspaceId, saveDraft);
     } catch (error) {
+      // App also records this in its retained draft, because this component may
+      // have unmounted during a workspace switch before the request failed.
       setSaveError(error instanceof Error ? error.message : String(error));
     }
   };
