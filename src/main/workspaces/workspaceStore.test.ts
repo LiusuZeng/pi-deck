@@ -300,11 +300,19 @@ test("WorkspaceStore persists durable completion metadata in cached summaries", 
   await store.upsertSessionRef(workspace.id, {
     ...summary(sessionFile),
     completedAtMs: 456,
+    messageCountIsComplete: false,
+    updatedAtIsEstimated: true,
   });
-  assert.equal(
-    (await store.getCachedSessionSummaries(workspace.id))[0]?.completedAtMs,
-    456,
-  );
+  const cached = (await store.getCachedSessionSummaries(workspace.id))[0];
+  assert.equal(cached?.completedAtMs, 456);
+  assert.equal(cached?.messageCountIsComplete, false);
+  assert.equal(cached?.updatedAtIsEstimated, true);
+  const reloaded = new WorkspaceStore(home);
+  const cachedAfterReload = (
+    await reloaded.getCachedSessionSummaries(workspace.id)
+  )[0];
+  assert.equal(cachedAfterReload?.messageCountIsComplete, false);
+  assert.equal(cachedAfterReload?.updatedAtIsEstimated, true);
 
   await store.upsertSessionRef(workspace.id, summary(sessionFile));
   assert.equal(

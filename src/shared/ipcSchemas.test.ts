@@ -210,8 +210,14 @@ describe("IPC schemas", () => {
         createdAtMs: 900,
         completedAtMs: 1_100,
         messageCount: 2,
+        messageCountIsComplete: false,
+        updatedAtIsEstimated: true,
       }),
-    ).toMatchObject({ completedAtMs: 1_100 });
+    ).toMatchObject({
+      completedAtMs: 1_100,
+      messageCountIsComplete: false,
+      updatedAtIsEstimated: true,
+    });
   });
 
   it("validates project picker metadata and rejects unknown fields", () => {
