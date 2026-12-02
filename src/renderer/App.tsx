@@ -115,6 +115,10 @@ import {
   type WorkspaceDraftDefaults,
 } from "./draftDefaults.js";
 import {
+  RuntimeConfigurationRetiredError,
+  RuntimeConfigurationTransactions,
+} from "./configurationTransactions.js";
+import {
   activeSessionLifecycle,
   inactiveSessionLifecycle,
   resolveSessionLifecycle,
@@ -1449,6 +1453,13 @@ export function App(): ReactElement {
     useState<RuntimeCapabilitiesById>({});
   const [projectModelConfiguration, setProjectModelConfiguration] =
     useState<ChatListModelsResult>(emptyDraftModelConfiguration);
+  const configurationTransactionsRef = useRef(
+    new RuntimeConfigurationTransactions<ChatSnapshot>(),
+  );
+  const [configurationPendingByRuntime, setConfigurationPendingByRuntime] =
+    useState<Record<string, boolean>>({});
+  const [configurationUncertainByRuntime, setConfigurationUncertainByRuntime] =
+    useState<Record<string, boolean>>({});
   const projectModelConfigurationRef = useRef<WorkspaceDraftDefaults>(
     new Map([[currentWorkspace.id, projectModelConfiguration]]),
   );
@@ -1593,6 +1604,16 @@ export function App(): ReactElement {
   });
   sessionsRef.current = sessions;
   composerDraftsRef.current = composerDrafts;
+
+  useEffect(() => {
+    configurationTransactionsRef.current.retireMissing(
+      new Set(
+        sessions
+          .filter((session) => session.runtimeBacked)
+          .map((session) => session.id),
+      ),
+    );
+  }, [sessions]);
   pendingTaskSubmissionsRef.current = pendingTaskSubmissions;
   multitaskRef.current = multitask;
   selectedSessionIdRef.current = selectedSessionId;
@@ -7079,12 +7100,32 @@ export function App(): ReactElement {
   }
 
   function rememberPiDefaults(session: SessionViewModel): void {
-    const activeModel = findActiveRealModel(session, realModels);
     const current =
       draftDefaultsForWorkspace(
         projectModelConfigurationRef.current,
         session.workspaceId,
       ) ?? emptyDraftModelConfiguration();
+    // The confirmation can arrive after navigation selected a different
+    // runtime. Resolve its model from that runtime's inventory, never from the
+    // currently visible composer's catalog.
+    const runtimeCapabilities = runtimeCapabilitiesFor(
+      realCapabilitiesByRuntime,
+      session.id,
+    );
+    const activeModel =
+      findActiveRealModel(session, runtimeCapabilities?.models ?? []) ??
+      (runtimeCapabilities?.activeModel !== undefined &&
+      modelMatchesSessionIdentity(session, runtimeCapabilities.activeModel)
+        ? runtimeCapabilities.activeModel
+        : undefined) ??
+      findActiveRealModel(session, current.models) ??
+      findActiveRealModel(session, realModels) ??
+      (() => {
+        const parsed = parseModelLabel(session.modelLabel);
+        return parsed === undefined
+          ? undefined
+          : { id: parsed.modelId, provider: parsed.provider };
+      })();
     commitProjectModelConfiguration(session.workspaceId, {
       ...current,
       ...(activeModel !== undefined ? { activeModel } : {}),
@@ -7098,11 +7139,123 @@ export function App(): ReactElement {
     });
   }
 
+  function configurationRuntimeIsCurrent(runtimeId: string): boolean {
+    return (
+      !rendererDisposedRef.current &&
+      sessionsRef.current.some(
+        (session) => session.id === runtimeId && session.runtimeBacked,
+      )
+    );
+  }
+
+  function configurationRuntimeIsSelected(runtimeId: string): boolean {
+    return (
+      configurationRuntimeIsCurrent(runtimeId) &&
+      selectedSessionIdRef.current === runtimeId
+    );
+  }
+
+  function applyConfirmedRealConfiguration(
+    snapshot: ChatSnapshot,
+    ownsWorkspaceDefaults: boolean,
+  ): void {
+    const updated = sessionFromSnapshot(snapshot);
+    setSessions((items) =>
+      items.map((item) =>
+        item.id === updated.id && item.runtimeBacked
+          ? mergeSessionUsageFromSnapshot(item, updated)
+          : item,
+      ),
+    );
+    if (ownsWorkspaceDefaults) rememberPiDefaults(updated);
+    void loadRealModels(updated.id);
+  }
+
+  async function reconcileUncertainRealConfiguration(
+    runtimeId: string,
+  ): Promise<void> {
+    try {
+      const snapshot = await window.piDeck.chat.getSnapshot({ runtimeId });
+      if (!configurationRuntimeIsCurrent(runtimeId)) return;
+      // A read after a rejected mutation is reconciliation, never a replay.
+      // It restores the rendered pair from Pi but intentionally does not make
+      // an unconfirmed user intent the owner of future draft defaults.
+      configurationTransactionsRef.current.reconcile(runtimeId);
+      setConfigurationUncertainByRuntime((current) => ({
+        ...current,
+        [runtimeId]: false,
+      }));
+      applyConfirmedRealConfiguration(snapshot, false);
+      if (configurationRuntimeIsSelected(runtimeId)) {
+        setUiMessage(
+          "Pi configuration was reconciled after an unconfirmed change.",
+        );
+      }
+    } catch {
+      // Keep the controls disabled and the uncertainty visible until a later
+      // authoritative snapshot can prove the worker's configuration.
+    }
+  }
+
+  async function submitRealConfigurationIntent(options: {
+    runtimeId: string;
+    workspaceId: string;
+    action(): Promise<ChatSnapshot>;
+    successMessage: string;
+  }): Promise<void> {
+    const { runtimeId, workspaceId } = options;
+    try {
+      await configurationTransactionsRef.current.submit({
+        runtimeId,
+        workspaceId,
+        execute: options.action,
+        isRuntimeCurrent: () => configurationRuntimeIsCurrent(runtimeId),
+        onPendingChange: (pending) =>
+          setConfigurationPendingByRuntime((current) => ({
+            ...current,
+            [runtimeId]: pending,
+          })),
+        onConfirmed: (snapshot, { ownsWorkspaceDefaults }) => {
+          applyConfirmedRealConfiguration(snapshot, ownsWorkspaceDefaults);
+          setConfigurationUncertainByRuntime((current) => ({
+            ...current,
+            [runtimeId]: false,
+          }));
+          if (configurationRuntimeIsSelected(runtimeId)) {
+            setUiMessage(options.successMessage);
+          }
+        },
+        onUncertain: () => {
+          setConfigurationUncertainByRuntime((current) => ({
+            ...current,
+            [runtimeId]: true,
+          }));
+        },
+        onFailure: (error) => {
+          if (configurationRuntimeIsSelected(runtimeId)) {
+            setComposerError(
+              `Pi may have received this configuration change, but it was not confirmed: ${error instanceof Error ? error.message : String(error)}. Reconciliation is in progress; it will not be resent automatically.`,
+            );
+          }
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof RuntimeConfigurationRetiredError ||
+        !configurationRuntimeIsCurrent(runtimeId)
+      ) {
+        return;
+      }
+      await reconcileUncertainRealConfiguration(runtimeId);
+    }
+  }
+
   async function handleSetRealModel(
     provider: string,
     modelId: string,
   ): Promise<void> {
     if (isSessionBusy(selectedSession)) {
+      setUiMessage("Finish the active turn before changing its model.");
       return;
     }
     setComposerError(null);
@@ -7138,30 +7291,22 @@ export function App(): ReactElement {
     if (!selectedSession.runtimeBacked) {
       return;
     }
-    try {
-      const snapshot = await window.piDeck.chat.setModel({
-        runtimeId: selectedSession.id,
-        provider,
-        modelId,
-      });
-      const updated = sessionFromSnapshot(snapshot);
-      setSessions((items) =>
-        items.map((item) =>
-          item.id === updated.id
-            ? mergeSessionUsageFromSnapshot(item, updated)
-            : item,
-        ),
-      );
-      rememberPiDefaults(updated);
-      void loadRealModels(updated.id);
-      setUiMessage(`Switched model to ${provider}/${modelId}.`);
-    } catch (error) {
-      setComposerError(error instanceof Error ? error.message : String(error));
-    }
+    const runtimeId = selectedSession.id;
+    const workspaceId = selectedSession.workspaceId;
+    await submitRealConfigurationIntent({
+      runtimeId,
+      workspaceId,
+      action: () =>
+        window.piDeck.chat.setModel({ runtimeId, provider, modelId }),
+      successMessage: `Switched model to ${provider}/${modelId}.`,
+    });
   }
 
   async function handleSetRealThinking(level: string): Promise<void> {
     if (isSessionBusy(selectedSession)) {
+      setUiMessage(
+        "Finish the active turn before changing its thinking level.",
+      );
       return;
     }
     setComposerError(null);
@@ -7179,24 +7324,14 @@ export function App(): ReactElement {
     if (!selectedSession.runtimeBacked) {
       return;
     }
-    try {
-      const snapshot = await window.piDeck.chat.setThinking({
-        runtimeId: selectedSession.id,
-        level,
-      });
-      const updated = sessionFromSnapshot(snapshot);
-      setSessions((items) =>
-        items.map((item) =>
-          item.id === updated.id
-            ? mergeSessionUsageFromSnapshot(item, updated)
-            : item,
-        ),
-      );
-      rememberPiDefaults(updated);
-      setUiMessage(`Switched thinking to ${level}.`);
-    } catch (error) {
-      setComposerError(error instanceof Error ? error.message : String(error));
-    }
+    const runtimeId = selectedSession.id;
+    const workspaceId = selectedSession.workspaceId;
+    await submitRealConfigurationIntent({
+      runtimeId,
+      workspaceId,
+      action: () => window.piDeck.chat.setThinking({ runtimeId, level }),
+      successMessage: `Switched thinking to ${level}.`,
+    });
   }
 
   async function handlePickAttachments(): Promise<void> {
@@ -7666,6 +7801,12 @@ export function App(): ReactElement {
         activeRealModel={activeRealModel}
         realThinkingLevels={availableRealThinkingLevels}
         selectedSession={selectedSession}
+        configurationPending={
+          configurationPendingByRuntime[selectedSession.id] === true
+        }
+        configurationUncertain={
+          configurationUncertainByRuntime[selectedSession.id] === true
+        }
         allowAttachments={true}
         multitaskMode={multitaskState?.mode}
         multitaskTasks={multitaskState?.tasks ?? []}
@@ -14465,6 +14606,8 @@ function Composer(props: {
   activeRealModel: ChatModelSummary | undefined;
   realThinkingLevels: string[];
   selectedSession: SessionViewModel;
+  configurationPending: boolean;
+  configurationUncertain: boolean;
   allowAttachments: boolean;
   multitaskMode: "sequential" | "parallel" | undefined;
   multitaskTasks: MultitaskTaskSummary[];
@@ -14714,7 +14857,11 @@ function Composer(props: {
             ) : null}
             {props.selectedSession.backendMode === "real" ? (
               <PiModelThinkingMenu
-                disabled={isActionPending}
+                disabled={
+                  isActionPending ||
+                  props.configurationPending ||
+                  props.configurationUncertain
+                }
                 models={props.realModels}
                 selectedModel={selectedRealModel}
                 selectedThinking={props.selectedSession.thinkingLevel}
@@ -14752,6 +14899,16 @@ function Composer(props: {
               role="alert"
             >
               {props.error}
+            </span>
+          ) : props.configurationUncertain ? (
+            <span className="composer-status composer-error" role="alert">
+              Pi configuration is unconfirmed. Model and thinking changes stay
+              disabled until the session is reconciled; the change will not be
+              resent automatically.
+            </span>
+          ) : props.configurationPending ? (
+            <span className="composer-status" role="status">
+              Updating Pi configuration…
             </span>
           ) : isActionPending ? (
             <span className="composer-status">

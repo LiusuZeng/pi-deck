@@ -254,6 +254,7 @@ import {
   workflowRuntimeMutationBlockedMessage,
 } from "./workflowRuntimeDestructiveGuards.js";
 import { SettingsStore } from "./settings/settingsStore.js";
+import { RuntimeConfigurationTransactionQueue } from "./runtimeConfigurationTransaction.js";
 import {
   applyThemePreference,
   effectiveWindowBackground,
@@ -439,6 +440,10 @@ let chatRuntimeId: string | undefined;
 let chatBackendMode: ChatBackendMode | undefined;
 const chatRuntimeIds = new Set<string>();
 const chatRuntimeModes = new Map<string, ChatBackendMode>();
+// Both configuration fields share this per-runtime queue. This is the backend
+// ordering boundary; renderer freshness checks cannot order IPC delivery.
+const chatRuntimeConfigurationTransactions =
+  new RuntimeConfigurationTransactionQueue();
 const chatWorkerCwds = new Map<string, string>();
 const chatRuntimeSessionFiles = new Map<string, string>();
 const chatRuntimeProjectIds = new Map<string, string>();
@@ -4590,6 +4595,7 @@ function forgetChatRuntime(
   // forgetChatRuntime runs only after adapter ownership has ended (normally
   // from worker_exit), so a quarantined runtime may now accept a reused id.
   pendingExtensionUiRequests.releaseRuntime(runtimeId);
+  chatRuntimeConfigurationTransactions.retire(runtimeId);
   chatRuntimeIds.delete(runtimeId);
   chatRuntimeModes.delete(runtimeId);
   chatWorkerCwds.delete(runtimeId);
@@ -6825,14 +6831,23 @@ async function setChatModel(
 ): Promise<ChatSnapshot> {
   const adapter = await ensureChatAdapter(store, diagnosticsService);
   const activeRuntimeId = resolveActiveChatRuntimeId(adapter, runtimeId);
-  assertChatRuntimeSessionNotMutating(activeRuntimeId, "changing its model");
-  await adapter.request(activeRuntimeId, "set_model", { provider, modelId });
-  return getChatSnapshotForRuntime(
-    adapter,
-    activeRuntimeId,
-    chatRuntimeModes.get(activeRuntimeId) ?? resolveChatBackendMode(),
-    { skipMessages: true },
-  );
+  return chatRuntimeConfigurationTransactions.run(activeRuntimeId, async () => {
+    // Recheck inside the shared transaction, not just when IPC arrives: a
+    // queued model/thinking request must not mutate a worker that began a turn
+    // or was retired while an earlier configuration request was completing.
+    const currentRuntimeId = resolveActiveChatRuntimeId(
+      adapter,
+      activeRuntimeId,
+    );
+    assertChatRuntimeSessionNotMutating(currentRuntimeId, "changing its model");
+    await adapter.request(currentRuntimeId, "set_model", { provider, modelId });
+    return getChatSnapshotForRuntime(
+      adapter,
+      currentRuntimeId,
+      chatRuntimeModes.get(currentRuntimeId) ?? resolveChatBackendMode(),
+      { skipMessages: true },
+    );
+  });
 }
 
 async function setChatThinking(
@@ -6843,17 +6858,23 @@ async function setChatThinking(
 ): Promise<ChatSnapshot> {
   const adapter = await ensureChatAdapter(store, diagnosticsService);
   const activeRuntimeId = resolveActiveChatRuntimeId(adapter, runtimeId);
-  assertChatRuntimeSessionNotMutating(
-    activeRuntimeId,
-    "changing its thinking level",
-  );
-  await adapter.request(activeRuntimeId, "set_thinking_level", { level });
-  return getChatSnapshotForRuntime(
-    adapter,
-    activeRuntimeId,
-    chatRuntimeModes.get(activeRuntimeId) ?? resolveChatBackendMode(),
-    { skipMessages: true },
-  );
+  return chatRuntimeConfigurationTransactions.run(activeRuntimeId, async () => {
+    const currentRuntimeId = resolveActiveChatRuntimeId(
+      adapter,
+      activeRuntimeId,
+    );
+    assertChatRuntimeSessionNotMutating(
+      currentRuntimeId,
+      "changing its thinking level",
+    );
+    await adapter.request(currentRuntimeId, "set_thinking_level", { level });
+    return getChatSnapshotForRuntime(
+      adapter,
+      currentRuntimeId,
+      chatRuntimeModes.get(currentRuntimeId) ?? resolveChatBackendMode(),
+      { skipMessages: true },
+    );
+  });
 }
 
 async function listChatSessions(
