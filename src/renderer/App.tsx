@@ -2,6 +2,7 @@ import {
   lazy,
   memo,
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -375,6 +376,8 @@ interface CanonicalWorkflowMutationOptions {
 
 /** A renderer-lifetime editor is owned by the workspace it was opened in. */
 interface WorkflowBuilderEditor {
+  /** Opaque App-owned identity for one Create/Edit editor lifetime. */
+  sessionId: string;
   definition?: WorkflowDefinition;
   draft?: AgentWorkflowBuilderDraft;
 }
@@ -382,9 +385,10 @@ type WorkflowBuilderEditors = Record<string, WorkflowBuilderEditor | undefined>;
 
 function isCurrentWorkflowBuilderSave(
   editor: WorkflowBuilderEditor | undefined,
+  editorSessionId: string,
   savedDraft: AgentWorkflowBuilderDraft,
 ): boolean {
-  if (!editor?.draft) return false;
+  if (!editor?.draft || editor.sessionId !== editorSessionId) return false;
   if (editor.draft.revision === savedDraft.revision) return true;
   // Saving an unapplied JSON draft synchronously updates Build, whose retained
   // draft effect has not necessarily reached App before workspace navigation
@@ -400,12 +404,16 @@ function isCurrentWorkflowBuilderSave(
 function completeWorkflowBuilderSave(
   editors: WorkflowBuilderEditors,
   workspaceId: string,
+  editorSessionId: string,
   savedDraft: AgentWorkflowBuilderDraft,
 ): WorkflowBuilderEditors {
   const editor = editors[workspaceId];
   // Do not let an old IPC completion erase text entered after Save captured its
   // payload. The builder increments this revision for every retained change.
-  if (!isCurrentWorkflowBuilderSave(editor, savedDraft)) return editors;
+  // Revision/text coincidence is not identity: a cancelled editor may have
+  // been replaced by another new editor at revision zero.
+  if (!isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft))
+    return editors;
   const { [workspaceId]: _savedEditor, ...remaining } = editors;
   return remaining;
 }
@@ -413,11 +421,15 @@ function completeWorkflowBuilderSave(
 function retainWorkflowBuilderSaveFailure(
   editors: WorkflowBuilderEditors,
   workspaceId: string,
+  editorSessionId: string,
   savedDraft: AgentWorkflowBuilderDraft,
   message: string,
 ): WorkflowBuilderEditors {
   const editor = editors[workspaceId];
-  if (!editor?.draft || !isCurrentWorkflowBuilderSave(editor, savedDraft))
+  if (
+    !editor?.draft ||
+    !isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft)
+  )
     return editors;
   return {
     ...editors,
@@ -430,10 +442,28 @@ function retainWorkflowBuilderSaveFailure(
   };
 }
 
+function retainWorkflowBuilderDraft(
+  editors: WorkflowBuilderEditors,
+  workspaceId: string,
+  editorSessionId: string,
+  draft: AgentWorkflowBuilderDraft,
+): WorkflowBuilderEditors {
+  const editor = editors[workspaceId];
+  // A callback from an unmounted/replaced builder must not resurrect its
+  // draft. Do not allocate a new editor map when the stable callback reports
+  // the draft App already retains.
+  if (editor?.sessionId !== editorSessionId) return editors;
+  if (editor.draft && JSON.stringify(editor.draft) === JSON.stringify(draft))
+    return editors;
+  return { ...editors, [workspaceId]: { ...editor, draft } };
+}
+
 function withoutWorkflowBuilderEditor(
   editors: WorkflowBuilderEditors,
   workspaceId: string,
+  editorSessionId: string,
 ): WorkflowBuilderEditors {
+  if (editors[workspaceId]?.sessionId !== editorSessionId) return editors;
   const { [workspaceId]: _discardedEditor, ...remaining } = editors;
   return remaining;
 }
@@ -1574,6 +1604,7 @@ export function App(): ReactElement {
   // editors per workspace so returning to one cannot revive another's edits.
   const [workflowBuilderEditors, setWorkflowBuilderEditors] =
     useState<WorkflowBuilderEditors>({});
+  const workflowBuilderEditorSessionSequence = useRef(0);
   const workflowBuilderEditor = workflowBuilderEditors[currentWorkspace.id];
   const [workflowOccurrenceRunId, setWorkflowOccurrenceRunId] = useState<
     string | undefined
@@ -4163,6 +4194,7 @@ export function App(): ReactElement {
   }
 
   async function handleSaveAgentWorkflow(
+    editorSessionId: string,
     workflow: WorkflowDefinition,
     scopeWorkspaceId: string | null,
     saveDraft: AgentWorkflowBuilderDraft,
@@ -4170,6 +4202,10 @@ export function App(): ReactElement {
     const generation = beginNavigation();
     const workspaceId = currentWorkspaceRef.current.id;
     const editorAtSave = workflowBuilderEditors[workspaceId];
+    // The callback belongs to a specific Create/Edit opening. A stale mounted
+    // callback can still start an IPC request, but it cannot mutate a newer
+    // editor when that request settles.
+    if (editorAtSave?.sessionId !== editorSessionId) return;
     try {
       const saved = editorAtSave?.definition
         ? await window.piDeck.workflows.updateWorkflow({
@@ -4201,7 +4237,12 @@ export function App(): ReactElement {
       // after workspace navigation, while the route/message remain owned by
       // the newer workspace.
       setWorkflowBuilderEditors((current) =>
-        completeWorkflowBuilderSave(current, workspaceId, saveDraft),
+        completeWorkflowBuilderSave(
+          current,
+          workspaceId,
+          editorSessionId,
+          saveDraft,
+        ),
       );
       if (isNavigationCurrent(generation)) {
         showWorkflowSurface("workflows", generation);
@@ -4216,6 +4257,7 @@ export function App(): ReactElement {
         retainWorkflowBuilderSaveFailure(
           current,
           workspaceId,
+          editorSessionId,
           saveDraft,
           message,
         ),
@@ -4224,6 +4266,22 @@ export function App(): ReactElement {
       throw error;
     }
   }
+
+  const handleWorkflowBuilderDraftChange = useCallback(
+    (draft: AgentWorkflowBuilderDraft): void => {
+      const editorSessionId = workflowBuilderEditor?.sessionId;
+      if (editorSessionId === undefined) return;
+      setWorkflowBuilderEditors((current) =>
+        retainWorkflowBuilderDraft(
+          current,
+          currentWorkspace.id,
+          editorSessionId,
+          draft,
+        ),
+      );
+    },
+    [currentWorkspace.id, workflowBuilderEditor?.sessionId],
+  );
 
   const updateLegacyWorkflowRun = (run: WorkflowRun): void => {
     setLegacyWorkflowRuns((current) => [
@@ -8245,22 +8303,14 @@ export function App(): ReactElement {
                 </div>
               ) : workflowView === "builder" ? (
                 <AgentWorkflowBuilder
-                  key={`${currentWorkspace.id}:${workflowBuilderEditor?.definition?.id ?? "new-agent-workflow"}`}
+                  key={workflowBuilderEditor?.sessionId}
                   {...(workflowBuilderEditor?.definition === undefined
                     ? {}
                     : { initialDefinition: workflowBuilderEditor.definition })}
                   {...(workflowBuilderEditor?.draft === undefined
                     ? {}
                     : { initialDraft: workflowBuilderEditor.draft })}
-                  onDraftChange={(draft) =>
-                    setWorkflowBuilderEditors((current) => ({
-                      ...current,
-                      [currentWorkspace.id]: {
-                        ...current[currentWorkspace.id],
-                        draft,
-                      },
-                    }))
-                  }
+                  onDraftChange={handleWorkflowBuilderDraftChange}
                   modelChoices={workflowModelChoices}
                   initialScopeWorkspaceId={
                     workflowBuilderEditor?.definition === undefined
@@ -8270,12 +8320,21 @@ export function App(): ReactElement {
                   }
                   workspaceChoices={workflowScopeChoices}
                   thinkingChoices={workflowThinkingChoices}
-                  onSave={handleSaveAgentWorkflow}
+                  onSave={(workflow, scopeWorkspaceId, saveDraft) =>
+                    handleSaveAgentWorkflow(
+                      workflowBuilderEditor!.sessionId,
+                      workflow,
+                      scopeWorkspaceId,
+                      saveDraft,
+                    )
+                  }
                   onCancel={() => {
+                    const editorSessionId = workflowBuilderEditor!.sessionId;
                     setWorkflowBuilderEditors((current) =>
                       withoutWorkflowBuilderEditor(
                         current,
                         currentWorkspace.id,
+                        editorSessionId,
                       ),
                     );
                     showWorkflowSurface("workflows");
@@ -8397,16 +8456,21 @@ export function App(): ReactElement {
                     showWorkflowSurface("legacyRun");
                   }}
                   onCreate={() => {
+                    const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
                     setWorkflowBuilderEditors((current) => ({
                       ...current,
-                      [currentWorkspace.id]: {},
+                      [currentWorkspace.id]: { sessionId },
                     }));
                     showWorkflowSurface("builder");
                   }}
                   onEdit={(workflow) => {
+                    const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
                     setWorkflowBuilderEditors((current) => ({
                       ...current,
-                      [currentWorkspace.id]: { definition: workflow },
+                      [currentWorkspace.id]: {
+                        sessionId,
+                        definition: workflow,
+                      },
                     }));
                     showWorkflowSurface("builder");
                   }}
@@ -16031,6 +16095,7 @@ export const __rendererTestHooks = {
   workflowThinkingChoicesFor,
   completeWorkflowBuilderSave,
   retainWorkflowBuilderSaveFailure,
+  retainWorkflowBuilderDraft,
   withoutWorkflowBuilderEditor,
   agentWorkflowsForHome,
   activeWorkflowScopeChoices,

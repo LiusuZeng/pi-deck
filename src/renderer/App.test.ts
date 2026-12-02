@@ -1062,8 +1062,9 @@ it("keeps workspace-owned workflow drafts through navigation and fences delayed 
     view: "json" as const,
   };
   const editors = {
-    "workspace-a": { draft },
+    "workspace-a": { sessionId: "editor-a", draft },
     "workspace-b": {
+      sessionId: "editor-b",
       draft: { ...draft, revision: 1, scopeWorkspaceId: "workspace-b" },
     },
   };
@@ -1074,6 +1075,7 @@ it("keeps workspace-owned workflow drafts through navigation and fences delayed 
     __rendererTestHooks.retainWorkflowBuilderSaveFailure(
       editors,
       "workspace-a",
+      "editor-a",
       draft,
       "disk full",
     )["workspace-a"]?.draft,
@@ -1082,8 +1084,14 @@ it("keeps workspace-owned workflow drafts through navigation and fences delayed 
   // retain its failure even if App has the preceding draft revision.
   expect(
     __rendererTestHooks.retainWorkflowBuilderSaveFailure(
-      { "workspace-a": { draft: { ...draft, revision: 3 } } },
+      {
+        "workspace-a": {
+          sessionId: "editor-a",
+          draft: { ...draft, revision: 3 },
+        },
+      },
       "workspace-a",
+      "editor-a",
       draft,
       "disk full",
     )["workspace-a"]?.draft,
@@ -1093,10 +1101,14 @@ it("keeps workspace-owned workflow drafts through navigation and fences delayed 
   expect(
     __rendererTestHooks.completeWorkflowBuilderSave(
       {
-        "workspace-a": { draft: { ...draft, revision: 5 } },
+        "workspace-a": {
+          sessionId: "editor-a",
+          draft: { ...draft, revision: 5 },
+        },
         "workspace-b": editors["workspace-b"],
       },
       "workspace-a",
+      "editor-a",
       draft,
     ),
   ).toHaveProperty("workspace-a");
@@ -1104,9 +1116,83 @@ it("keeps workspace-owned workflow drafts through navigation and fences delayed 
     __rendererTestHooks.completeWorkflowBuilderSave(
       editors,
       "workspace-a",
+      "editor-a",
       draft,
     ),
   ).toEqual({ "workspace-b": editors["workspace-b"] });
+
+  // A new workflow can have precisely the same local draft/revision as a
+  // cancelled predecessor. The session identity, not text or revision, fences
+  // both delayed success and delayed failure.
+  const reopened = {
+    "workspace-a": {
+      sessionId: "editor-new",
+      draft: { ...draft, revision: 0 },
+    },
+  };
+  const oldSave = { ...draft, revision: 0 };
+  expect(
+    __rendererTestHooks.completeWorkflowBuilderSave(
+      reopened,
+      "workspace-a",
+      "editor-old",
+      oldSave,
+    ),
+  ).toBe(reopened);
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+      reopened,
+      "workspace-a",
+      "editor-old",
+      oldSave,
+      "disk full",
+    ),
+  ).toBe(reopened);
+  expect(
+    __rendererTestHooks.retainWorkflowBuilderDraft(
+      reopened,
+      "workspace-a",
+      "editor-old",
+      oldSave,
+    ),
+  ).toBe(reopened);
+
+  // Session fencing also applies when the replacement edits the same saved
+  // workflow or a different one: editor identity is intentionally independent
+  // of the workflow ID and the local revision/text happen to match.
+  const sameWorkflowReopened = {
+    "workspace-a": {
+      sessionId: "editor-same-workflow-reopen",
+      definition,
+      draft: oldSave,
+    },
+  };
+  const differentWorkflow = {
+    "workspace-a": {
+      sessionId: "editor-different-workflow",
+      definition: defaultAgentWorkflowDefinition(),
+      draft: oldSave,
+    },
+  };
+  for (const replacement of [sameWorkflowReopened, differentWorkflow]) {
+    expect(
+      __rendererTestHooks.completeWorkflowBuilderSave(
+        replacement,
+        "workspace-a",
+        "editor-old",
+        oldSave,
+      ),
+    ).toBe(replacement);
+    expect(
+      __rendererTestHooks.retainWorkflowBuilderSaveFailure(
+        replacement,
+        "workspace-a",
+        "editor-old",
+        oldSave,
+        "disk full",
+      ),
+    ).toBe(replacement);
+  }
 });
 
 it("progressively discloses the stable default workspace", () => {

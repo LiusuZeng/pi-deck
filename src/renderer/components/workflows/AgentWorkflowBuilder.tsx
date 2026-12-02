@@ -61,6 +61,28 @@ export interface AgentWorkflowBuilderDraft {
   /** A persistence failure must survive an in-app editor remount. */
   saveError?: string;
 }
+function initialDraftScope(
+  initialDraft: AgentWorkflowBuilderDraft | undefined,
+  initialScopeWorkspaceId: string | null | undefined,
+): string | null {
+  // null is an intentional global scope, not an absent fallback value.
+  return initialDraft === undefined
+    ? (initialScopeWorkspaceId ?? null)
+    : initialDraft.scopeWorkspaceId;
+}
+
+function initialDraftBaselineScope(
+  initialDraft: AgentWorkflowBuilderDraft | undefined,
+  initialScopeWorkspaceId: string | null | undefined,
+): string | null {
+  // Old retained drafts may lack this field. New drafts always include it,
+  // including a meaningful null baseline.
+  return initialDraft !== undefined &&
+    "baselineScopeWorkspaceId" in initialDraft
+    ? initialDraft.baselineScopeWorkspaceId
+    : (initialScopeWorkspaceId ?? null);
+}
+
 const modelChoiceValue = (
   choice: Pick<WorkflowModelChoice, "provider" | "id">,
 ) => [choice.provider, choice.id].filter(Boolean).join("/");
@@ -158,11 +180,8 @@ export function AgentWorkflowBuilder(props: {
   const [view, setView] = useState<View>(
     () => props.initialDraft?.view ?? "build",
   );
-  const [scopeWorkspaceId, setScopeWorkspaceId] = useState<string | null>(
-    () =>
-      props.initialDraft?.scopeWorkspaceId ??
-      props.initialScopeWorkspaceId ??
-      null,
+  const [scopeWorkspaceId, setScopeWorkspaceId] = useState<string | null>(() =>
+    initialDraftScope(props.initialDraft, props.initialScopeWorkspaceId),
   );
   const [selectedId, setSelectedId] = useState(
     () => props.initialDraft?.selectedId ?? definition.entryNodeId,
@@ -197,7 +216,7 @@ export function AgentWorkflowBuilder(props: {
     definitionJson(props.initialDraft?.baselineDefinition ?? definition),
   );
   const initialScopeRef = useRef(
-    props.initialDraft?.baselineScopeWorkspaceId ?? scopeWorkspaceId,
+    initialDraftBaselineScope(props.initialDraft, scopeWorkspaceId),
   );
   const draftRevisionRef = useRef(props.initialDraft?.revision ?? 0);
   const draftFingerprintRef = useRef<string | undefined>(undefined);
@@ -305,10 +324,10 @@ export function AgentWorkflowBuilder(props: {
       draft,
       selectedId,
       scopeWorkspaceId,
-      baselineScopeWorkspaceId:
-        props.initialDraft?.baselineScopeWorkspaceId ??
-        props.initialScopeWorkspaceId ??
-        null,
+      baselineScopeWorkspaceId: initialDraftBaselineScope(
+        props.initialDraft,
+        props.initialScopeWorkspaceId,
+      ),
       view,
       ...(saveError === undefined ? {} : { saveError }),
     } satisfies Omit<AgentWorkflowBuilderDraft, "revision">;
@@ -535,10 +554,10 @@ export function AgentWorkflowBuilder(props: {
       draft,
       selectedId: result.definition.entryNodeId,
       scopeWorkspaceId,
-      baselineScopeWorkspaceId:
-        props.initialDraft?.baselineScopeWorkspaceId ??
-        props.initialScopeWorkspaceId ??
-        null,
+      baselineScopeWorkspaceId: initialDraftBaselineScope(
+        props.initialDraft,
+        props.initialScopeWorkspaceId,
+      ),
       revision: saveRevision,
       view,
     };

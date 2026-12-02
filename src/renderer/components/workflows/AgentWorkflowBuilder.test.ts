@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { act, createElement } from "react";
+import { act, createElement, useCallback, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -17,6 +17,10 @@ import {
 
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("AgentWorkflowBuilder UUID identities", () => {
   let root: Root | undefined;
@@ -761,6 +765,81 @@ describe("AgentWorkflowBuilder UUID identities", () => {
       container!.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved Build and JSON changes");
     expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("preserves a global scope baseline after scope-only navigation remount", () => {
+    const onCancel = vi.fn();
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "global-before-navigation",
+          initialScopeWorkspaceId: null,
+          workspaceChoices: [{ id: "workspace-a", name: "Alpha" }],
+          onDraftChange: (draft) => {
+            retained = draft;
+          },
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    select("Workflow scope", "workspace-a");
+    expect(retained!.baselineScopeWorkspaceId).toBeNull();
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "global-after-navigation",
+          initialDraft: retained!,
+          workspaceChoices: [{ id: "workspace-a", name: "Alpha" }],
+          onSave: vi.fn(),
+          onCancel,
+        }),
+      ),
+    );
+    click("Cancel");
+    expect(
+      container!.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Discard unsaved Build and JSON changes");
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("does not re-publish a draft when its retaining caller rerenders", () => {
+    const notifications = vi.fn();
+    let rerenderCaller: (() => void) | undefined;
+    function RetainingCaller() {
+      const [retained, setRetained] = useState<
+        AgentWorkflowBuilderDraft | undefined
+      >();
+      const [, setTick] = useState(0);
+      rerenderCaller = () => setTick((current) => current + 1);
+      const onDraftChange = useCallback((draft: AgentWorkflowBuilderDraft) => {
+        notifications(draft);
+        setRetained((current) =>
+          current?.revision === draft.revision ? current : draft,
+        );
+      }, []);
+      return createElement(AgentWorkflowBuilder, {
+        key: "stable-editor-session",
+        initialDraft: retained,
+        onDraftChange,
+        onSave: vi.fn(),
+        onCancel: vi.fn(),
+      });
+    }
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root?.render(createElement(RetainingCaller)));
+    // The initial parent retention causes one synchronizing publication. A
+    // caller rerender must not make the stable App callback restart that loop.
+    expect(notifications).toHaveBeenCalledTimes(2);
+    act(() => rerenderCaller?.());
+    expect(notifications).toHaveBeenCalledTimes(2);
   });
 
   it("does not overwrite unresolved JSON with a conflicting Build edit or Cancel", () => {
