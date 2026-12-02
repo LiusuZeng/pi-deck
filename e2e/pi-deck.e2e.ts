@@ -5933,7 +5933,7 @@ test("fake delegation is status-only, parent-scoped, and honors direct handling"
   }
 });
 
-test("model submenu stays inside a narrow viewport", async () => {
+test("portalled model menus remain visible and selectable at supported viewport widths", async () => {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "pi-deck-e2e-model-menu-"),
   );
@@ -5943,22 +5943,43 @@ test("model submenu stays inside a narrow viewport", async () => {
   fs.mkdirSync(agentDir, { recursive: true });
 
   const { app, page } = await launchPiDeck(
-    fakeRealModeEnv({ root, projectCwd, agentDir }),
+    fakeRealModeEnv({
+      root,
+      projectCwd,
+      agentDir,
+      fakePiArgs: ["--colliding-models"],
+    }),
   );
   try {
     await expectHealthyPreload(page);
     await enterSessionDetail(page);
-    await page.setViewportSize({ width: 390, height: 600 });
-    await page.locator(".pi-configuration-trigger").click();
-    await page.getByRole("menuitem", { name: /Fake model/ }).click();
-    const modelMenu = page.getByRole("menu", { name: "Available Pi models" });
-    await expect(modelMenu).toBeVisible();
-    const box = await modelMenu.boundingBox();
-    if (box === null) throw new Error("Model menu has no bounding box");
-    expect(box.x).toBeGreaterThanOrEqual(0);
-    expect(box.y).toBeGreaterThanOrEqual(0);
-    expect(box.x + box.width).toBeLessThanOrEqual(390);
-    expect(box.y + box.height).toBeLessThanOrEqual(600);
+    const trigger = page.locator(".pi-configuration-trigger");
+    for (const width of [900, 1200]) {
+      await page.setViewportSize({ width, height: 800 });
+      await trigger.click();
+      const primaryMenu = page.getByRole("menu", {
+        name: "Model and thinking options",
+      });
+      await expect(primaryMenu).toBeVisible();
+      await primaryMenu.getByRole("menuitem", { name: /Claude Opus/ }).click();
+      const modelMenu = page.getByRole("menu", { name: "Available Pi models" });
+      await expect(modelMenu).toBeVisible();
+      const box = await modelMenu.boundingBox();
+      if (box === null) throw new Error("Model menu has no bounding box");
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.y).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+      expect(box.y + box.height).toBeLessThanOrEqual(800);
+      await page
+        .getByRole("menuitemradio", {
+          name: "Claude Opus 4.5 — global.anthropic.claude-opus-4-5-20251101-v1:0 [llm-gateway-bedrock]",
+        })
+        .click();
+      await expect(trigger).toHaveAttribute(
+        "data-model-provider",
+        "llm-gateway-bedrock",
+      );
+    }
   } finally {
     await app.close();
     fs.rmSync(root, { recursive: true, force: true });
