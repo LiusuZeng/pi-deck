@@ -25,7 +25,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     act(() => root?.unmount());
     container?.remove();
   });
-  const render = (onSave = vi.fn()) => {
+  const render = (onSave = vi.fn(), options = {}) => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -34,6 +34,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
         createElement(AgentWorkflowBuilder, {
           onSave,
           onCancel: () => undefined,
+          ...options,
         }),
       ),
     );
@@ -267,6 +268,132 @@ describe("AgentWorkflowBuilder UUID identities", () => {
 
       act(() =>
         close.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(container!.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(card);
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
+  it("keeps portalled model controls in the compact inspector focus boundary", () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: () => ({
+        matches: true,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      }),
+    });
+    try {
+      render(vi.fn(), {
+        modelChoices: [
+          {
+            provider: "fixture-provider",
+            id: "fixture-model",
+            label: "Fixture model",
+          },
+        ],
+      });
+      const card = container!.querySelector<HTMLButtonElement>(
+        ".agent-workflow-step-card",
+      )!;
+      act(() => card.click());
+      const dialog = container!.querySelector<HTMLElement>('[role="dialog"]')!;
+      const advanced = dialog.querySelector<HTMLDetailsElement>(
+        ".agent-workflow-inspector-section",
+      )!;
+      act(() => {
+        advanced.open = true;
+      });
+      const configuration = dialog.querySelector<HTMLButtonElement>(
+        ".pi-configuration-trigger",
+      )!;
+      act(() => configuration.click());
+      const modelTrigger = document.querySelector<HTMLButtonElement>(
+        ".pi-configuration-option.model",
+      )!;
+      act(() => modelTrigger.click());
+
+      const selector =
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+      const dialogControls = Array.from(
+        dialog.querySelectorAll<HTMLElement>(selector),
+      );
+      const portal = document.querySelector<HTMLElement>(
+        `[data-pi-focus-boundary-owner="${dialog.id}"]`,
+      )!;
+      const portalControls = Array.from(
+        portal.querySelectorAll<HTMLElement>(selector),
+      );
+      const firstPortal = portalControls[0]!;
+      const lastPortal = portalControls.at(-1)!;
+
+      lastPortal.focus();
+      act(() =>
+        lastPortal.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Tab",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(document.activeElement).toBe(dialogControls[0]);
+
+      firstPortal.focus();
+      act(() =>
+        firstPortal.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Tab",
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(document.activeElement).toBe(dialogControls.at(-1));
+
+      const submenuChoice = document.querySelector<HTMLButtonElement>(
+        ".pi-model-submenu .model-choice",
+      )!;
+      submenuChoice.focus();
+      act(() =>
+        submenuChoice.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(container!.querySelector('[role="dialog"]')).toBe(dialog);
+      expect(document.activeElement).toBe(modelTrigger);
+
+      act(() =>
+        modelTrigger.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      expect(container!.querySelector('[role="dialog"]')).toBe(dialog);
+      expect(document.activeElement).toBe(configuration);
+
+      act(() =>
+        configuration.dispatchEvent(
           new KeyboardEvent("keydown", {
             key: "Escape",
             bubbles: true,

@@ -69,6 +69,8 @@ interface FakeOptions {
   extraModel: boolean;
   textOnlyModel: boolean;
   collidingModels: boolean;
+  /** Synthetic catalog for model-menu layout regressions. */
+  largeModelCatalog: boolean;
   productionShaped: boolean;
   includeUsage: boolean;
   /** Omit only the reported dollar cost from otherwise complete fake usage. */
@@ -237,6 +239,7 @@ function parseOptions(argv: string[]): FakeOptions {
     extraModel: false,
     textOnlyModel: false,
     collidingModels: false,
+    largeModelCatalog: false,
     productionShaped: false,
     includeUsage: false,
     omitUsageCost: false,
@@ -360,6 +363,8 @@ function parseOptions(argv: string[]): FakeOptions {
       options.textOnlyModel = true;
     } else if (arg === "--colliding-models") {
       options.collidingModels = true;
+    } else if (arg === "--large-model-catalog") {
+      options.largeModelCatalog = true;
     } else if (arg === "--production-shaped") {
       options.productionShaped = true;
     } else if (arg === "--include-usage") {
@@ -1299,63 +1304,71 @@ class FakeRpcServer {
         break;
       case "get_available_models":
         this.respond(command.id, name, {
-          models: this.options.collidingModels
-            ? [
-                {
-                  id: "claude-opus-4-5",
-                  name: this.modelDisplayName("claude-opus-4-5"),
-                  provider: this.modelDisplayProvider("claude-opus-4-5"),
-                  reasoning: true,
-                  input: ["text", "image"],
-                },
-                {
-                  id: "global.anthropic.claude-opus-4-5-20251101-v1:0",
-                  name: this.modelDisplayName(
-                    "global.anthropic.claude-opus-4-5-20251101-v1:0",
-                  ),
-                  provider: this.modelDisplayProvider(
-                    "global.anthropic.claude-opus-4-5-20251101-v1:0",
-                  ),
-                  reasoning: true,
-                  input: ["text", "image"],
-                },
-                {
-                  id: "claude-opus-4-5-20251101",
-                  name: this.modelDisplayName("claude-opus-4-5-20251101"),
-                  provider: this.modelDisplayProvider(
-                    "claude-opus-4-5-20251101",
-                  ),
-                  reasoning: true,
-                  input: ["text", "image"],
-                },
-              ]
-            : [
-                {
-                  id: "fake-model",
-                  name: this.modelDisplayName("fake-model"),
-                  provider: this.modelDisplayProvider("fake-model"),
-                  reasoning: true,
-                  thinkingLevelMap: {
-                    minimal: "minimal",
-                    xhigh: "xhigh",
-                    max: "max",
+          models: this.options.largeModelCatalog
+            ? Array.from({ length: 236 }, (_, index) => ({
+                id: `synthetic-model-${index}`,
+                name: `Synthetic catalog model ${index}`,
+                provider: "synthetic-provider",
+                reasoning: true,
+                input: ["text", "image"],
+              }))
+            : this.options.collidingModels
+              ? [
+                  {
+                    id: "claude-opus-4-5",
+                    name: this.modelDisplayName("claude-opus-4-5"),
+                    provider: this.modelDisplayProvider("claude-opus-4-5"),
+                    reasoning: true,
+                    input: ["text", "image"],
                   },
-                  input: this.options.textOnlyModel
-                    ? ["text"]
-                    : ["text", "image"],
-                },
-                ...(this.options.extraModel
-                  ? [
-                      {
-                        id: "fake-model-2",
-                        name: this.modelDisplayName("fake-model-2"),
-                        provider: this.modelDisplayProvider("fake-model-2"),
-                        reasoning: true,
-                        input: ["text", "image"],
-                      },
-                    ]
-                  : []),
-              ],
+                  {
+                    id: "global.anthropic.claude-opus-4-5-20251101-v1:0",
+                    name: this.modelDisplayName(
+                      "global.anthropic.claude-opus-4-5-20251101-v1:0",
+                    ),
+                    provider: this.modelDisplayProvider(
+                      "global.anthropic.claude-opus-4-5-20251101-v1:0",
+                    ),
+                    reasoning: true,
+                    input: ["text", "image"],
+                  },
+                  {
+                    id: "claude-opus-4-5-20251101",
+                    name: this.modelDisplayName("claude-opus-4-5-20251101"),
+                    provider: this.modelDisplayProvider(
+                      "claude-opus-4-5-20251101",
+                    ),
+                    reasoning: true,
+                    input: ["text", "image"],
+                  },
+                ]
+              : [
+                  {
+                    id: "fake-model",
+                    name: this.modelDisplayName("fake-model"),
+                    provider: this.modelDisplayProvider("fake-model"),
+                    reasoning: true,
+                    thinkingLevelMap: {
+                      minimal: "minimal",
+                      xhigh: "xhigh",
+                      max: "max",
+                    },
+                    input: this.options.textOnlyModel
+                      ? ["text"]
+                      : ["text", "image"],
+                  },
+                  ...(this.options.extraModel
+                    ? [
+                        {
+                          id: "fake-model-2",
+                          name: this.modelDisplayName("fake-model-2"),
+                          provider: this.modelDisplayProvider("fake-model-2"),
+                          reasoning: true,
+                          input: ["text", "image"],
+                        },
+                      ]
+                    : []),
+                ],
         });
         break;
       case "get_available_thinking_levels":

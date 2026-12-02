@@ -6107,7 +6107,16 @@ test("bootstrap creates no saved session and the first draft send creates one", 
       });
       throw error;
     }
-    await expect(configuration).toHaveCSS("width", "90px");
+    await expect(configuration).toContainText("Fake model");
+    const configurationBox = await configuration.boundingBox();
+    if (configurationBox === null)
+      throw new Error("Model configuration trigger has no bounding box");
+    // Identity may grow beyond the old thinking-only 90px control, but must
+    // remain compact enough to leave composer actions hit-testable.
+    expect(configurationBox.width).toBeGreaterThan(90);
+    expect(configurationBox.width).toBeLessThanOrEqual(190);
+    await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
     await configuration.click();
     const maxThinking = page.getByRole("menuitemradio", {
       name: "max",

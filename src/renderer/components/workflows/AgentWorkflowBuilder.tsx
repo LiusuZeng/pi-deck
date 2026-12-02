@@ -103,6 +103,32 @@ const connectionLabel = (equals: boolean | string | undefined): string =>
 const isCompactViewport = () =>
   typeof window !== "undefined" &&
   window.matchMedia?.("(max-width: 720px)").matches === true;
+const focusableSelector =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+function dialogFocusableElements(
+  dialog: HTMLElement | null,
+  ownerId: string,
+): HTMLElement[] {
+  const isFocusable = (element: HTMLElement) => {
+    const closedDetails = element.closest("details:not([open])");
+    return !closedDetails || element === closedDetails.querySelector("summary");
+  };
+  const contained = Array.from(
+    dialog?.querySelectorAll<HTMLElement>(focusableSelector) ?? [],
+  ).filter(isFocusable);
+  // Menus are portalled to escape the inspector's overflow. Associate their
+  // controls with this dialog so Tab cannot enter the document behind it.
+  const portalled = Array.from(
+    document.querySelectorAll<HTMLElement>("[data-pi-focus-boundary-owner]"),
+  )
+    .filter((portal) => portal.dataset.piFocusBoundaryOwner === ownerId)
+    .flatMap((portal) =>
+      Array.from(portal.querySelectorAll<HTMLElement>(focusableSelector)),
+    )
+    .filter(isFocusable);
+  return [...contained, ...portalled];
+}
 
 /** Canonical agentWorkflow editor. Build mutations only update the canonical workflow document. */
 export function AgentWorkflowBuilder(props: {
@@ -366,23 +392,28 @@ export function AgentWorkflowBuilder(props: {
       return;
     }
     if (event.key !== "Tab") return;
-    const focusable = Array.from(
-      inspectorRef.current?.querySelectorAll<HTMLElement>(
-        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
-      ) ?? [],
-    ).filter((element) => {
-      const closedDetails = element.closest("details:not([open])");
-      return (
-        !closedDetails || element === closedDetails.querySelector("summary")
-      );
-    });
+    const focusable = dialogFocusableElements(
+      inspectorRef.current,
+      inspectorId,
+    );
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (!first || !last) return;
-    if (event.shiftKey && document.activeElement === first) {
+    const active = document.activeElement as HTMLElement | null;
+    if (!first || !last || active === null) return;
+    const portalled = !inspectorRef.current?.contains(active);
+    if (portalled && focusable.includes(active)) {
+      // Browser tab order follows the body, not React's portal ownership.
+      // Move every portal-originating Tab through the dialog's virtual order.
+      event.preventDefault();
+      const index = focusable.indexOf(active);
+      const next =
+        (index + (event.shiftKey ? -1 : 1) + focusable.length) %
+        focusable.length;
+      focusable[next]?.focus();
+    } else if (event.shiftKey && active === first) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && active === last) {
       event.preventDefault();
       first.focus();
     }
@@ -1427,6 +1458,9 @@ export function AgentWorkflowBuilder(props: {
                     thinkingLevels={menuThinkingLevels}
                     selectedThinking={selectedThinkingValue || undefined}
                     disabled={false}
+                    {...(compactLayout && inspectorOpen
+                      ? { focusBoundaryOwnerId: inspectorId }
+                      : {})}
                     onSelectModel={(provider, modelId) => {
                       const model = `${provider}/${modelId}`;
                       const nextChoice = props.modelChoices?.find(

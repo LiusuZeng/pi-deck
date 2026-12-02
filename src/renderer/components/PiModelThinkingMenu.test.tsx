@@ -50,6 +50,7 @@ function renderMenu(
     models?: ChatModelSummary[];
     selectedModel?: ChatModelSummary;
     onSelectModel?: (provider: string, modelId: string) => void;
+    onKeyDown?: (event: KeyboardEvent) => void;
   } = {},
 ) {
   const props = {
@@ -64,7 +65,15 @@ function renderMenu(
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
-  act(() => root?.render(createElement(PiModelThinkingMenu, props)));
+  act(() =>
+    root?.render(
+      createElement(
+        "div",
+        { onKeyDown: initial.onKeyDown },
+        createElement(PiModelThinkingMenu, props),
+      ),
+    ),
+  );
   return props;
 }
 
@@ -209,6 +218,42 @@ describe("PiModelThinkingMenu", () => {
     ).find((option) => option.dataset.modelId === "providerless");
     expect(unavailable?.disabled).toBe(true);
     expect(unavailable?.getAttribute("aria-label")).toContain("unavailable");
+  });
+
+  it("consumes menu Escape before it reaches a surrounding dialog", () => {
+    const onKeyDown = vi.fn();
+    renderMenu({ onKeyDown });
+    openModelSubmenu();
+    const search = document.querySelector<HTMLInputElement>(
+      ".pi-model-search__input",
+    );
+
+    act(() =>
+      search?.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+    expect(document.querySelector(".pi-model-submenu")).toBeNull();
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    const modelTrigger = document.querySelector<HTMLButtonElement>(
+      ".pi-configuration-option.model",
+    );
+    act(() =>
+      modelTrigger?.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+    expect(document.querySelector(".pi-configuration-popover")).toBeNull();
+    expect(onKeyDown).not.toHaveBeenCalled();
   });
 
   it("shows no results, supports keyboard navigation from search, and resets search on reopen", () => {

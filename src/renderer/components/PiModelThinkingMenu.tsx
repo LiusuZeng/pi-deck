@@ -121,6 +121,11 @@ export function PiModelThinkingMenu(props: {
   thinkingLevels: string[];
   selectedThinking: string | undefined;
   disabled: boolean;
+  /**
+   * Dialog ID whose focus boundary owns this portalled menu. The menu remains
+   * in document.body for clipping, while its controls stay in that boundary.
+   */
+  focusBoundaryOwnerId?: string;
   onSelectModel(provider: string, modelId: string): void;
   onSelectThinking(level: string): void;
 }): ReactElement {
@@ -248,9 +253,13 @@ export function PiModelThinkingMenu(props: {
   const menus = open
     ? createPortal(
         <div
+          data-pi-focus-boundary-owner={props.focusBoundaryOwnerId}
           onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
             if (event.key === "Escape") {
+              // React bubbles events from a portal through its logical parent.
+              // This Escape belongs to the menu, not to a surrounding dialog.
               event.preventDefault();
+              event.stopPropagation();
               if (modelMenuOpen) {
                 setModelMenuOpen(false);
                 modelTriggerRef.current?.focus();
