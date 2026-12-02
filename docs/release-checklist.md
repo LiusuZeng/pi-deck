@@ -16,8 +16,8 @@ template; it becomes evidence only after its commands are run on the final HEAD.
    successful exact-head protected CI and an up-to-date base. Do not push
    directly to `main`, use an admin bypass, force-push, or change protection or
    validation workflows to obtain a release. Resolve or explicitly disposition
-   any release-blocking work; the v0.6.5 record is
-   [`reviews/v0.6.5-release-readiness.md`](reviews/v0.6.5-release-readiness.md).
+   any release-blocking work; the current v0.6.6 preparation record is
+   [`reviews/v0.6.6-release-readiness.md`](reviews/v0.6.6-release-readiness.md).
 3. Pin the final merged `main` SHA, require a clean isolated checkout, and require
    successful **Verify desktop app** on the exact resulting-main commit. Verify
    workflow/event/check identity, not merely a green check on the PR or an older
@@ -156,7 +156,7 @@ SM-016 Steer and Follow-up evidence (both actions):
 RPC, queue, durable-message and visible-transcript evidence:
 Screenshots/traces/HTML report reviewed (with hashes or immutable URLs):
 Failures/retries and their disposition:
-PR #218 disposition for v0.6.5 (include or explicitly defer; not implicit):
+Candidate-specific release-blocker dispositions (include or explicitly defer, with rationale):
 
 ## Candidate-specific task-session checks
 
