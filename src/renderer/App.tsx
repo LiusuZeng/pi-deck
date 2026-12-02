@@ -5067,6 +5067,17 @@ export function App(): ReactElement {
         draftSession.projectId ?? projectIdForWorkspace(draftWorkspace);
       const initialMultitaskMode =
         multitask[draftSession.id]?.mode ?? "sequential";
+      // An unsent draft choice is local to that draft. Reserve default
+      // promotion only when its real runtime creation is dispatched, then
+      // confirm it after every startup configuration RPC succeeds. This shares
+      // the attached-runtime intent clock, so a later confirmed attached
+      // choice wins even if this materialization finishes afterwards.
+      const materializationIntent =
+        draftSession.backendMode === "real"
+          ? configurationTransactionsRef.current.beginWorkspaceMaterialization(
+              draftSession.workspaceId,
+            )
+          : undefined;
       let snapshot = await createSessionForWorkspace(
         window.piDeck,
         draftWorkspace,
@@ -5140,6 +5151,18 @@ export function App(): ReactElement {
         title: draftSession.title,
       };
       backendSession = initializedSession;
+      // A real runtime now confirms the draft's actual model/thinking state.
+      // Do not rewrite other unsent draft snapshots: only future drafts read
+      // the promoted workspace defaults.
+      if (
+        initializedSession.backendMode === "real" &&
+        materializationIntent !== undefined &&
+        configurationTransactionsRef.current.confirmWorkspaceDefaults(
+          materializationIntent,
+        )
+      ) {
+        rememberPiDefaults(initializedSession);
+      }
       // Creation changes a renderer-only workspace draft into a native-file
       // draft. Migrate synchronously before prompt acceptance so reload cannot
       // resurrect the old shell or lose a rejected first send.
@@ -5206,9 +5229,6 @@ export function App(): ReactElement {
         moveOutputRevisionTarget(current, draftSession, initializedSession),
       );
       if (initializedSession.backendMode === "real") {
-        // The draft already captured its explicit defaults through the shared
-        // intent clock. Its delayed startup snapshot is observational only and
-        // must not overwrite a newer attached-runtime choice in this workspace.
         loadRealCapabilities(initializedSession.id);
       }
       if (isNavigationCurrent(generation) && snapshot.projectId !== undefined) {
@@ -7416,27 +7436,9 @@ export function App(): ReactElement {
         requestedThinking === undefined
           ? undefined
           : clampThinkingLevel(requestedThinking, nextThinkingLevels);
-      // Draft choices are successful explicit workspace-default intents too.
-      // Reserve/confirm them on the same monotonic clock as attached changes,
-      // so an older attached confirmation cannot overwrite this choice.
-      const workspaceIntent =
-        configurationTransactionsRef.current.beginWorkspaceIntent(
-          selectedSession.workspaceId,
-        );
-      if (
-        configurationTransactionsRef.current.confirmWorkspaceDefaults(
-          workspaceIntent,
-        )
-      ) {
-        commitProjectModelConfiguration(selectedSession.workspaceId, {
-          ...currentDefaults,
-          activeModel: nextModel ?? { id: modelId, provider },
-          ...(nextThinking !== undefined
-            ? { thinkingLevel: nextThinking }
-            : {}),
-          thinkingLevels: nextThinkingLevels,
-        });
-      }
+      // This choice belongs only to the unmaterialized draft. It becomes a
+      // workspace default only after first-send runtime initialization has
+      // confirmed the actual configuration.
       setSessions((items) =>
         items.map((session) =>
           session.id === selectedSession.id
@@ -7476,25 +7478,8 @@ export function App(): ReactElement {
     }
     setComposerError(null);
     if (selectedSession.draftSession === true) {
-      const currentDefaults =
-        draftDefaultsForWorkspace(
-          projectModelConfigurationRef.current,
-          selectedSession.workspaceId,
-        ) ?? emptyDraftModelConfiguration();
-      const workspaceIntent =
-        configurationTransactionsRef.current.beginWorkspaceIntent(
-          selectedSession.workspaceId,
-        );
-      if (
-        configurationTransactionsRef.current.confirmWorkspaceDefaults(
-          workspaceIntent,
-        )
-      ) {
-        commitProjectModelConfiguration(selectedSession.workspaceId, {
-          ...currentDefaults,
-          thinkingLevel: level,
-        });
-      }
+      // Unsent drafts retain their own choices; future drafts continue using
+      // the last backend-confirmed workspace defaults until this draft starts.
       setSessions((items) =>
         items.map((session) =>
           session.id === selectedSession.id

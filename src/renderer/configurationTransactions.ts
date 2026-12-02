@@ -56,18 +56,20 @@ export class RuntimeConfigurationTransactions<Result> {
   private readonly latestWorkspaceSuccess = new Map<string, number>();
 
   /**
-   * Reserve a workspace-default intent at the moment of an explicit choice.
-   * Attached and draft choices must use this same clock: completion order is
-   * not user intent order when different runtimes are concurrent.
+   * Reserve the default-promotion order when first-send dispatches a real
+   * draft runtime. Unmaterialized draft edits deliberately do not use this
+   * seam: they are local snapshots until startup has confirmed them.
    */
-  beginWorkspaceIntent(workspaceId: string): WorkspaceConfigurationIntent {
-    return { workspaceId, intentOrder: ++this.nextIntentOrder };
+  beginWorkspaceMaterialization(
+    workspaceId: string,
+  ): WorkspaceConfigurationIntent {
+    return this.reserveWorkspaceIntent(workspaceId);
   }
 
   /**
-   * Records a successfully applied explicit workspace choice. Failed intents
-   * deliberately do not advance this watermark, preserving the last known
-   * good defaults.
+   * Records a successfully confirmed attached choice or materialization.
+   * Failed intents deliberately do not advance this watermark, preserving the
+   * last known-good defaults.
    */
   confirmWorkspaceDefaults(intent: WorkspaceConfigurationIntent): boolean {
     const latestSuccess = this.latestWorkspaceSuccess.get(intent.workspaceId);
@@ -80,7 +82,7 @@ export class RuntimeConfigurationTransactions<Result> {
 
   submit(intent: ConfigurationIntent<Result>): Promise<Result> {
     const queue = this.queueFor(intent.runtimeId);
-    const workspaceIntent = this.beginWorkspaceIntent(intent.workspaceId);
+    const workspaceIntent = this.reserveWorkspaceIntent(intent.workspaceId);
     const generation = queue.generation;
 
     if (queue.retired || !intent.isRuntimeCurrent()) {
@@ -156,6 +158,12 @@ export class RuntimeConfigurationTransactions<Result> {
     for (const runtimeId of this.queues.keys()) {
       if (!liveRuntimeIds.has(runtimeId)) this.retire(runtimeId);
     }
+  }
+
+  private reserveWorkspaceIntent(
+    workspaceId: string,
+  ): WorkspaceConfigurationIntent {
+    return { workspaceId, intentOrder: ++this.nextIntentOrder };
   }
 
   private queueFor(runtimeId: string): RuntimeQueue {

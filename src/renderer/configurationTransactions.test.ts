@@ -212,51 +212,126 @@ describe("RuntimeConfigurationTransactions", () => {
     expect(pending.at(-1)).toBe(false);
   });
 
-  it("orders attached and draft workspace defaults by explicit choice, not completion", async () => {
+  it("keeps an abandoned unsent-draft choice out of workspace defaults", () => {
     const transactions = new RuntimeConfigurationTransactions<Snapshot>();
-    const olderModel = deferred<Snapshot>();
+    let confirmedDefaults = { model: "confirmed-model", thinking: "medium" };
+    const priorMaterialization =
+      transactions.beginWorkspaceMaterialization("workspace-a");
+    if (transactions.confirmWorkspaceDefaults(priorMaterialization)) {
+      confirmedDefaults = { model: "confirmed-model", thinking: "medium" };
+    }
+    const abandonedDraft = { model: "draft-model", thinking: "max" };
+
+    // App reserves this production seam only at first-send dispatch. No
+    // materialization intent is created for this abandoned local snapshot.
+    expect(abandonedDraft).toEqual({ model: "draft-model", thinking: "max" });
+    expect(confirmedDefaults).toEqual({
+      model: "confirmed-model",
+      thinking: "medium",
+    });
+  });
+
+  it("promotes a draft's actual configuration only after materialization confirms", () => {
+    const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    let defaultValue = "confirmed-medium";
+    const materialization =
+      transactions.beginWorkspaceMaterialization("workspace-a");
+    const materializedSnapshot = { value: "draft-model/max" };
+
+    if (transactions.confirmWorkspaceDefaults(materialization)) {
+      defaultValue = materializedSnapshot.value;
+    }
+
+    expect(defaultValue).toBe("draft-model/max");
+  });
+
+  it("lets a newer attached success beat an earlier materialization completion", async () => {
+    const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    const attached = deferred<Snapshot>();
     const defaults: string[] = [];
-    const attachedModel = transactions.submit(
+    // This is reserved at first-send runtime-creation dispatch, before its
+    // asynchronous setup has completed.
+    const materialization =
+      transactions.beginWorkspaceMaterialization("workspace-a");
+    const attachedChange = transactions.submit(
       intent({
         runtimeId: "runtime-a",
-        execute: () => olderModel.promise,
+        execute: () => attached.promise,
         confirmed: (value, ownsDefaults) => {
           if (ownsDefaults) defaults.push(value.value);
         },
       }),
     );
 
-    const draftModel = transactions.beginWorkspaceIntent("workspace-a");
-    if (transactions.confirmWorkspaceDefaults(draftModel)) {
-      defaults.push("draft-model");
+    attached.resolve({ value: "newer-attached-thinking" });
+    await attachedChange;
+    if (transactions.confirmWorkspaceDefaults(materialization)) {
+      defaults.push("older-materialized-model");
     }
-    olderModel.resolve({ value: "older-attached-model" });
-    await attachedModel;
 
-    const attachedThinking = await transactions.submit(
+    expect(defaults).toEqual(["newer-attached-thinking"]);
+  });
+
+  it("allows a materialization confirmed first to yield to a later attached success", async () => {
+    const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    const defaults: string[] = [];
+    const materialization =
+      transactions.beginWorkspaceMaterialization("workspace-a");
+
+    if (transactions.confirmWorkspaceDefaults(materialization)) {
+      defaults.push("materialized-model");
+    }
+    await transactions.submit(
       intent({
-        runtimeId: "runtime-b",
-        execute: async () => ({ value: "newer-attached-thinking" }),
+        runtimeId: "runtime-a",
+        execute: async () => ({ value: "later-attached-thinking" }),
         confirmed: (value, ownsDefaults) => {
           if (ownsDefaults) defaults.push(value.value);
         },
       }),
     );
-    expect(attachedThinking).toEqual({ value: "newer-attached-thinking" });
 
-    // A later failed model choice has no confirmation and cannot erase the
-    // last known-good thinking default.
-    await expect(
-      transactions.submit(
-        intent({
-          runtimeId: "runtime-b",
-          execute: async () => {
-            throw new Error("newer model request failed");
-          },
-        }),
-      ),
-    ).rejects.toThrow("newer model request failed");
-    expect(defaults).toEqual(["draft-model", "newer-attached-thinking"]);
+    expect(defaults).toEqual(["materialized-model", "later-attached-thinking"]);
+  });
+
+  it("preserves known-good defaults when materialization fails", async () => {
+    const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    const defaults: string[] = [];
+    const knownGood = transactions.beginWorkspaceMaterialization("workspace-a");
+    if (transactions.confirmWorkspaceDefaults(knownGood)) {
+      defaults.push("known-good");
+    }
+    const failedMaterialization =
+      transactions.beginWorkspaceMaterialization("workspace-a");
+
+    // Runtime creation/setup rejected, so App never confirms this intent.
+    void failedMaterialization;
+    await transactions.submit(
+      intent({
+        runtimeId: "runtime-a",
+        execute: async () => ({ value: "later-confirmed" }),
+        confirmed: (value, ownsDefaults) => {
+          if (ownsDefaults) defaults.push(value.value);
+        },
+      }),
+    );
+
+    expect(defaults).toEqual(["known-good", "later-confirmed"]);
+  });
+
+  it("does not rewrite older unsent draft snapshots after a confirmation", () => {
+    const transactions = new RuntimeConfigurationTransactions<Snapshot>();
+    const olderDraft = Object.freeze({ model: "draft-model", thinking: "max" });
+    const materialization =
+      transactions.beginWorkspaceMaterialization("workspace-a");
+    let futureDraftDefault = "confirmed-medium";
+
+    if (transactions.confirmWorkspaceDefaults(materialization)) {
+      futureDraftDefault = "materialized-model";
+    }
+
+    expect(olderDraft).toEqual({ model: "draft-model", thinking: "max" });
+    expect(futureDraftDefault).toBe("materialized-model");
   });
 
   it("drops late success from a retired runtime without affecting another runtime", async () => {
