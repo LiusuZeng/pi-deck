@@ -1182,6 +1182,32 @@ it("carries durable saved-session completion metadata into Work", () => {
   expect(buildActivityInbox([source as any]).groups.completed).toHaveLength(1);
 });
 
+it("qualifies estimated and partial saved-session metadata in the rendered time copy", () => {
+  const session = __rendererTestHooks.sessionFromSummary(
+    {
+      id: "/sessions/capped.jsonl",
+      sessionFile: "/sessions/capped.jsonl",
+      title: "Capped saved session",
+      updatedAtMs: Date.now() - 60_000,
+      messageCount: 63,
+      messageCountIsComplete: false,
+      updatedAtIsEstimated: true,
+    } as any,
+    "workspace-a",
+  );
+
+  // These helpers are the same ones used by the Saved sessions row's visible
+  // relative time and title/accessible name, not a duplicate test projection.
+  expect(session.updatedAt).toContain("estimated time");
+  expect(session.updatedAt).toContain("partial summary");
+  expect(__rendererTestHooks.savedSessionTimeDescription(session)).toContain(
+    "Estimated update time from the file modification time",
+  );
+  expect(__rendererTestHooks.savedSessionTimeDescription(session)).toContain(
+    "Partial session summary; preview and message count may be incomplete",
+  );
+});
+
 it("re-homes fake fixtures to the bootstrapped workspace", () => {
   const sessions = __rendererTestHooks.fakeSessionsForWorkspace({
     id: "fixture-bootstrap",

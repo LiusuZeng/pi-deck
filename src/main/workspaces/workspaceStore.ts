@@ -1736,11 +1736,11 @@ function sessionRefFromSummary(
       : existing?.titleOverride
         ? { titleOverride: existing.titleOverride }
         : {}),
-    ...(summary.preview
-      ? { preview: summary.preview }
-      : existing?.preview
-        ? { preview: existing.preview }
-        : {}),
+    // Repository summaries are authoritative: an omitted preview means the
+    // fresh scan could not establish one, not that a stale cached preview is
+    // still valid. Metadata-only snapshots pre-populate their retained fields
+    // in upsertSessionRefFromSnapshot before arriving here.
+    ...(summary.preview ? { preview: summary.preview } : {}),
     ...(existing?.archivedAtMs !== undefined
       ? { archivedAtMs: existing.archivedAtMs }
       : {}),
@@ -1759,16 +1759,14 @@ function sessionRefFromSummary(
       ? { completedAtMs: summary.completedAtMs }
       : {}),
     messageCount: summary.messageCount,
+    // Accuracy fields describe this repository result. Do not revive a prior
+    // capped/estimated qualification when a fresh complete result omits it.
     ...(summary.messageCountIsComplete !== undefined
       ? { messageCountIsComplete: summary.messageCountIsComplete }
-      : existing?.messageCountIsComplete !== undefined
-        ? { messageCountIsComplete: existing.messageCountIsComplete }
-        : {}),
+      : {}),
     ...(summary.updatedAtIsEstimated !== undefined
       ? { updatedAtIsEstimated: summary.updatedAtIsEstimated }
-      : existing?.updatedAtIsEstimated !== undefined
-        ? { updatedAtIsEstimated: existing.updatedAtIsEstimated }
-        : {}),
+      : {}),
   };
 }
 

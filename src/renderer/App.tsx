@@ -9672,8 +9672,14 @@ function sessionFromSummary(
       ? "Idle · attached real Pi session"
       : "Saved · click to resume",
     status: "idle",
-    updatedAt: formatRelativeTime(summary.updatedAtMs),
+    updatedAt: formatSavedSessionRelativeTime(summary),
     updatedAtMs: summary.updatedAtMs,
+    ...(summary.updatedAtIsEstimated === true
+      ? { updatedAtIsEstimated: true }
+      : {}),
+    ...(summary.messageCountIsComplete === false
+      ? { messageCountIsComplete: false }
+      : {}),
     baseState: "idle",
     overlays: { ...emptyOverlays },
     runtimeBacked: summary.attachedRuntimeId !== undefined,
@@ -9698,6 +9704,32 @@ function sessionFromSummary(
         ]
       : [],
   };
+}
+
+function formatSavedSessionRelativeTime(summary: ChatSessionSummary): string {
+  const qualifications = [
+    ...(summary.updatedAtIsEstimated === true ? ["estimated time"] : []),
+    ...(summary.messageCountIsComplete === false ? ["partial summary"] : []),
+  ];
+  const relative = formatRelativeTime(summary.updatedAtMs);
+  return qualifications.length > 0
+    ? `${relative} · ${qualifications.join(", ")}`
+    : relative;
+}
+
+function savedSessionTimeDescription(session: SessionViewModel): string {
+  const qualifications = [
+    ...(session.updatedAtIsEstimated === true
+      ? ["Estimated update time from the file modification time"]
+      : []),
+    ...(session.messageCountIsComplete === false
+      ? ["Partial session summary; preview and message count may be incomplete"]
+      : []),
+  ];
+  const timestamp = formatReadableTimestamp(session.updatedAtMs);
+  return qualifications.length > 0
+    ? `${qualifications.join(". ")}. ${timestamp}`
+    : timestamp;
 }
 
 function isAttachedSessionSummary(session: SessionViewModel): boolean {
@@ -10904,7 +10936,7 @@ function SessionSidebar(props: {
       <div className="session-item-wrap" key={session.id}>
         <Button
           className={`session-item ${session.id === props.selectedSessionId ? "active" : ""}`}
-          aria-label={`Session: ${session.title}`}
+          aria-label={`Session: ${session.title}. ${savedSessionTimeDescription(session)}`}
           onClick={() => props.onSelect(session.id)}
         >
           <StateIndicator session={session} />
@@ -10924,7 +10956,7 @@ function SessionSidebar(props: {
           </span>
           <span
             className="session-time"
-            title={formatReadableTimestamp(session.updatedAtMs)}
+            title={savedSessionTimeDescription(session)}
           >
             {session.updatedAt}
           </span>
@@ -15868,6 +15900,8 @@ export const __rendererTestHooks = {
   initialDraftMultitaskState,
   sessionFromSnapshot,
   sessionFromSummary,
+  formatSavedSessionRelativeTime,
+  savedSessionTimeDescription,
   fakeSessionsForWorkspace,
   workflowOccurrenceSessionReference,
   executeCanonicalWorkflowMutation,
