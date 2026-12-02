@@ -4379,20 +4379,18 @@ body {
   gap: 2px;
 }
 
+/* Timed status belongs to the workspace flow, never over an action surface. */
 .ui-status-message {
-  position: fixed;
-  grid-row: 1;
-  z-index: 30;
-  top: 54px;
-  right: 14px;
+  grid-row: 2;
   overflow: hidden;
-  max-width: min(420px, calc(100vw - 32px));
+  max-width: 100%;
+  max-height: 48px;
   border: 1px solid var(--color-border);
-  border-radius: 9px;
+  border-radius: 0;
   padding: 7px 10px;
   color: var(--color-text-muted);
   background: color-mix(in srgb, var(--color-surface) 96%, transparent);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-sm);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4402,8 +4400,12 @@ body {
 @keyframes status-message-dismiss {
   to {
     visibility: hidden;
+    max-height: 0;
+    border-top-width: 0;
+    border-bottom-width: 0;
+    padding-top: 0;
+    padding-bottom: 0;
     opacity: 0;
-    transform: translateY(-4px);
   }
 }
 

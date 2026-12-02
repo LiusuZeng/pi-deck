@@ -35,6 +35,64 @@ async function launch(
   return { app, page };
 }
 
+test("timed workflow status never overlaps Save or Cancel at supported widths", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-toast-bounds-"));
+  const env = {
+    PI_DECK_BACKEND: "real",
+    PI_DECK_PI_BINARY: fakePiBinary(root),
+    PI_DECK_PROJECT_CWD: root,
+    PI_CODING_AGENT_DIR: path.join(root, "agent"),
+    PI_DECK_HOME: path.join(root, "pideck-home"),
+    PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+  };
+  const { app, page } = await launch(env);
+  try {
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    for (const width of [900, 1200]) {
+      await page.setViewportSize({ width, height: 760 });
+      await page.getByRole("button", { name: /New workflow/i }).click();
+      await page.getByLabel("Workflow name").fill(`Bounds ${width}`);
+      await page
+        .getByLabel("Focused role inspector")
+        .getByLabel("Name")
+        .fill("Check bounds");
+      await page.getByLabel("Instructions").fill("Keep actions visible.");
+      await page.getByRole("button", { name: "Save workflow" }).click();
+      const toast = page.locator(".ui-status-message");
+      await expect(toast).toBeVisible();
+      await page.getByRole("button", { name: /New workflow/i }).click();
+      const save = page.getByRole("button", { name: "Save workflow" });
+      const cancel = page.getByRole("button", { name: "Cancel", exact: true });
+      await expect(save).toBeVisible();
+      await expect(cancel).toBeVisible();
+      const [toastBox, saveBox, cancelBox] = await Promise.all([
+        toast.boundingBox(),
+        save.boundingBox(),
+        cancel.boundingBox(),
+      ]);
+      expect(toastBox).not.toBeNull();
+      expect(saveBox).not.toBeNull();
+      expect(cancelBox).not.toBeNull();
+      for (const actionBox of [saveBox!, cancelBox!]) {
+        expect(
+          toastBox!.x >= actionBox.x + actionBox.width ||
+            toastBox!.x + toastBox!.width <= actionBox.x ||
+            toastBox!.y >= actionBox.y + actionBox.height ||
+            toastBox!.y + toastBox!.height <= actionBox.y,
+        ).toBe(true);
+      }
+      await cancel.focus();
+      await page.keyboard.press("Enter");
+      await expect(
+        page.getByRole("button", { name: /New workflow/i }),
+      ).toBeVisible();
+    }
+  } finally {
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("workflow builder remains interactive after renaming workflow and step", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-builder-ui-"));
   const env = {
