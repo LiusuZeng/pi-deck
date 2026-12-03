@@ -75,8 +75,12 @@
   },
   "open_decisions": [
     {
-      "decision": "publication_date_final_public_wording_and_candidate_freeze",
-      "status": "pending_final_confirmation"
+      "decision": "publication_date_and_public_wording",
+      "status": "finalized_for_2026-12-03"
+    },
+    {
+      "decision": "candidate_freeze_and_exact_sha",
+      "status": "pending_normal_merge_and_exact_main_ci"
     },
     {
       "decision": "github_prerelease_and_latest_flags",
