@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.6] - 2026-12-02
+## [0.6.6] - 2026-12-03
 
-Patch-release preparation focused on workflow editing and execution,
+Patch stabilization focused on workflow editing and execution,
 model/thinking changes, saved-session metadata, and manual Outputs usability.
 This entry records the intended release date and source changes, not publication
 or final-candidate certification; see the
