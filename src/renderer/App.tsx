@@ -6963,7 +6963,6 @@ export function App(): ReactElement {
           draft ? [...savedRows, draft] : savedRows,
         );
       });
-      settleActivityDiscovery(sessionListRequest);
       if (!isNavigationCurrent(generation)) return;
       setCurrentProject(project);
       setRecentProjects(projects);
@@ -6999,13 +6998,10 @@ export function App(): ReactElement {
           `Project view switched to ${project.displayName}. No Pi worker was closed; ${backgroundCount} background active work item${backgroundCount === 1 ? "" : "s"} ${backgroundCount === 1 ? "remains" : "remain"} in Active work.`,
         );
       }
-    } catch (error) {
+    } finally {
+      // Preserve the caller's existing project-selection error handling while
+      // settling only this still-current discovery owner.
       settleActivityDiscovery(sessionListRequest);
-      if (isNavigationCurrent(generation)) {
-        setUiMessage(
-          `Failed to open project: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
     }
   }
 
