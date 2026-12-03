@@ -1686,6 +1686,25 @@ export function App(): ReactElement {
   const activityScrollTopByScope = useRef(new Map<string, number>());
   const lastOpenedActivityItemId = useRef<string | undefined>(undefined);
   const sessionListGeneration = useRef(0);
+
+  // One current saved-session scan owns the Work discovery status. A
+  // superseding scan must make pending visible immediately, while an obsolete
+  // completion must not settle the newer owner.
+  function beginActivityDiscovery(): number {
+    const request = ++sessionListGeneration.current;
+    setActivityDiscoverySettled(false);
+    return request;
+  }
+
+  function settleActivityDiscovery(request: number): void {
+    if (
+      !rendererDisposedRef.current &&
+      request === sessionListGeneration.current
+    ) {
+      setActivityDiscoverySettled(true);
+    }
+  }
+
   const reconciliationRetryTimers = useRef(new Map<string, number>());
   const reconciliationRetryAttempts = useRef(new Map<string, number>());
   const onRecoverChatTimelineSession = useStableEvent(
@@ -2629,7 +2648,7 @@ export function App(): ReactElement {
           );
         }
       } finally {
-        if (canReportRefresh()) setActivityDiscoverySettled(true);
+        if (canReportRefresh()) settleActivityDiscovery(sessionListRequest);
       }
     }
 
@@ -2819,12 +2838,11 @@ export function App(): ReactElement {
         setAppearanceTheme(bootstrap.settings.theme);
 
         if (bootstrap.backendMode === "real") {
-          setActivityDiscoverySettled(false);
           startProjectModelDiscovery(
             bootstrapWorkspace.id,
             modelDiscoveryRequestForWorkspace(bootstrapWorkspace),
           );
-          const sessionListRequest = ++sessionListGeneration.current;
+          const sessionListRequest = beginActivityDiscovery();
           const navigationRequest = navigationGeneration.current;
           // Two animation frames guarantee the ready shell has an opportunity
           // to commit and paint before main begins its potentially expensive
@@ -6197,7 +6215,7 @@ export function App(): ReactElement {
     preferredSessionId?: string,
     generation = navigationGeneration.current,
   ): Promise<boolean> {
-    const sessionListRequest = ++sessionListGeneration.current;
+    const sessionListRequest = beginActivityDiscovery();
     if (isNavigationCurrent(generation)) {
       setComposerError(null);
       resetProjectModelConfiguration(workspace.id);
@@ -6277,6 +6295,7 @@ export function App(): ReactElement {
             )
           : mergeSessions(draft ? [draft] : [], items),
       );
+      settleActivityDiscovery(sessionListRequest);
       if (!isNavigationCurrent(generation)) {
         return false;
       }
@@ -6300,6 +6319,9 @@ export function App(): ReactElement {
       );
       return true;
     } catch (error) {
+      // A failure is terminal only for the still-current scan. A newer scan
+      // remains pending until it reports its own result.
+      settleActivityDiscovery(sessionListRequest);
       if (isNavigationCurrent(generation)) {
         setUiMessage(
           `Failed to open workspace: ${error instanceof Error ? error.message : String(error)}`,
@@ -6873,7 +6895,6 @@ export function App(): ReactElement {
     projects: ProjectRef[],
     generation = navigationGeneration.current,
   ): Promise<void> {
-    const sessionListRequest = ++sessionListGeneration.current;
     if (!isRealBackendMode) {
       if (isNavigationCurrent(generation)) {
         setCurrentProject(project);
@@ -6882,6 +6903,7 @@ export function App(): ReactElement {
       }
       return;
     }
+    const sessionListRequest = beginActivityDiscovery();
     setComposerError(null);
     resetProjectModelConfiguration(project.id);
     setUiMessage(
@@ -6890,86 +6912,100 @@ export function App(): ReactElement {
     const modelDiscovery = startProjectModelDiscovery(project.id, {
       projectId: project.id,
     });
-    const listedSessions = await window.piDeck.chat.listSessions({
-      projectId: project.id,
-    });
-    if (sessionListRequest !== sessionListGeneration.current) {
-      return;
-    }
-    const savedRows = listedSessions.sessions.map((summary) =>
-      sessionFromSummary(summary, project.id),
-    );
-    const existingProjectRuntime = sessions
-      .filter(
-        (session) => session.runtimeBacked && session.projectId === project.id,
-      )
-      .sort(
-        (left, right) =>
-          Number(right.status === "working") -
-          Number(left.status === "working"),
-      )[0];
-    const existingProjectDraft = sessions.find(
-      (session) =>
-        session.draftSession === true && session.projectId === project.id,
-    );
-    const selectedId =
-      existingProjectRuntime?.id ??
-      savedRows.find((session) => session.runtimeBacked)?.id ??
-      existingProjectDraft?.id ??
-      createId("draft-session");
-    const draft =
-      existingProjectRuntime === undefined &&
-      !savedRows.some((session) => session.runtimeBacked) &&
-      existingProjectDraft === undefined
-        ? draftSessionForProject(project, selectedId)
-        : undefined;
-
-    setSessions((items) => {
-      // Keep every attached runtime and drafts from other projects. Replace
-      // only stale saved rows for the destination project with the fresh scan.
-      const retained = items.filter(
-        (session) =>
-          session.runtimeBacked ||
-          session.draftSession === true ||
-          hasComposerDraft(composerDraftsRef.current, session.id) ||
-          session.projectId !== project.id,
-      );
-      return mergeSessions(retained, draft ? [...savedRows, draft] : savedRows);
-    });
-    if (!isNavigationCurrent(generation)) return;
-    setCurrentProject(project);
-    setRecentProjects(projects);
-    setSelectedSessionId(selectedId);
-    void modelDiscovery.completion.then(() => {
-      if (
-        sessionListRequest !== sessionListGeneration.current ||
-        !isNavigationCurrent(generation)
-      ) {
+    try {
+      const listedSessions = await window.piDeck.chat.listSessions({
+        projectId: project.id,
+      });
+      if (sessionListRequest !== sessionListGeneration.current) {
         return;
       }
-      // Discovery may finish before this legacy view creates its draft. Apply
-      // the latest owner-bound defaults again without committing an old result.
-      const result = draftDefaultsForWorkspace(
-        projectModelConfigurationRef.current,
-        project.id,
+      const savedRows = listedSessions.sessions.map((summary) =>
+        sessionFromSummary(summary, project.id),
       );
-      if (result !== undefined && !rendererDisposedRef.current) {
-        setSessions((items) =>
-          applyPiDefaultsToDraftSessions(items, project.id, result),
+      const existingProjectRuntime = sessions
+        .filter(
+          (session) =>
+            session.runtimeBacked && session.projectId === project.id,
+        )
+        .sort(
+          (left, right) =>
+            Number(right.status === "working") -
+            Number(left.status === "working"),
+        )[0];
+      const existingProjectDraft = sessions.find(
+        (session) =>
+          session.draftSession === true && session.projectId === project.id,
+      );
+      const selectedId =
+        existingProjectRuntime?.id ??
+        savedRows.find((session) => session.runtimeBacked)?.id ??
+        existingProjectDraft?.id ??
+        createId("draft-session");
+      const draft =
+        existingProjectRuntime === undefined &&
+        !savedRows.some((session) => session.runtimeBacked) &&
+        existingProjectDraft === undefined
+          ? draftSessionForProject(project, selectedId)
+          : undefined;
+
+      setSessions((items) => {
+        // Keep every attached runtime and drafts from other projects. Replace
+        // only stale saved rows for the destination project with the fresh scan.
+        const retained = items.filter(
+          (session) =>
+            session.runtimeBacked ||
+            session.draftSession === true ||
+            hasComposerDraft(composerDraftsRef.current, session.id) ||
+            session.projectId !== project.id,
+        );
+        return mergeSessions(
+          retained,
+          draft ? [...savedRows, draft] : savedRows,
+        );
+      });
+      settleActivityDiscovery(sessionListRequest);
+      if (!isNavigationCurrent(generation)) return;
+      setCurrentProject(project);
+      setRecentProjects(projects);
+      setSelectedSessionId(selectedId);
+      void modelDiscovery.completion.then(() => {
+        if (
+          sessionListRequest !== sessionListGeneration.current ||
+          !isNavigationCurrent(generation)
+        ) {
+          return;
+        }
+        // Discovery may finish before this legacy view creates its draft. Apply
+        // the latest owner-bound defaults again without committing an old result.
+        const result = draftDefaultsForWorkspace(
+          projectModelConfigurationRef.current,
+          project.id,
+        );
+        if (result !== undefined && !rendererDisposedRef.current) {
+          setSessions((items) =>
+            applyPiDefaultsToDraftSessions(items, project.id, result),
+          );
+        }
+      });
+      if (existingProjectRuntime?.runtimeBacked) {
+        loadRealCapabilities(existingProjectRuntime.id);
+      }
+      const backgroundCount = sessionsRef.current.filter(
+        (session) =>
+          session.projectId !== project.id && isBackgroundActiveWork(session),
+      ).length;
+      if (isNavigationCurrent(generation)) {
+        setUiMessage(
+          `Project view switched to ${project.displayName}. No Pi worker was closed; ${backgroundCount} background active work item${backgroundCount === 1 ? "" : "s"} ${backgroundCount === 1 ? "remains" : "remain"} in Active work.`,
         );
       }
-    });
-    if (existingProjectRuntime?.runtimeBacked) {
-      loadRealCapabilities(existingProjectRuntime.id);
-    }
-    const backgroundCount = sessionsRef.current.filter(
-      (session) =>
-        session.projectId !== project.id && isBackgroundActiveWork(session),
-    ).length;
-    if (isNavigationCurrent(generation)) {
-      setUiMessage(
-        `Project view switched to ${project.displayName}. No Pi worker was closed; ${backgroundCount} background active work item${backgroundCount === 1 ? "" : "s"} ${backgroundCount === 1 ? "remains" : "remain"} in Active work.`,
-      );
+    } catch (error) {
+      settleActivityDiscovery(sessionListRequest);
+      if (isNavigationCurrent(generation)) {
+        setUiMessage(
+          `Failed to open project: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   }
 
@@ -7018,18 +7054,19 @@ export function App(): ReactElement {
     if (!isRealBackendMode || loadState.state !== "ready") {
       return;
     }
-    const sessionListRequest = ++sessionListGeneration.current;
+    const sessionListRequest = beginActivityDiscovery();
     const workspace = currentWorkspace;
+    const isCurrentRefresh = (): boolean =>
+      !rendererDisposedRef.current &&
+      sessionListRequest === sessionListGeneration.current &&
+      currentWorkspaceRef.current.id === workspace.id;
     setUiMessage("Refreshing saved Pi sessions…");
     try {
       const listedSessions = await listSessionsForWorkspaces(
         window.piDeck,
         workspaces.length > 0 ? workspaces : [workspace],
       );
-      if (
-        sessionListRequest !== sessionListGeneration.current ||
-        currentWorkspaceRef.current.id !== workspace.id
-      ) {
+      if (!isCurrentRefresh()) {
         return;
       }
       setSessions((items) =>
@@ -7044,9 +7081,13 @@ export function App(): ReactElement {
         `Found ${listedSessions.length} saved session(s) across ${workspaces.length} workspace(s).`,
       );
     } catch (error) {
-      setUiMessage(
-        `Failed to refresh sessions: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      if (isCurrentRefresh()) {
+        setUiMessage(
+          `Failed to refresh sessions: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } finally {
+      if (isCurrentRefresh()) settleActivityDiscovery(sessionListRequest);
     }
   }
 
