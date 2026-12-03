@@ -7526,6 +7526,15 @@ test("OpenAI Codex auth repair stays pending across relaunch until an explicit p
       secondLaunch.page.getByRole("button", { name: "Check again / Resume" }),
     ).toBeVisible();
     await expect(
+      secondLaunch.page.getByText(
+        "Reopened saved Pi session. Authentication verification is pending; send an explicit new prompt after repairing Pi login.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      secondLaunch.page.getByRole("button", { name: "Check again / Resume" }),
+    ).toBeEnabled();
+    await expect(
       secondLaunch.page
         .getByText("Provided authentication token is expired.")
         .first(),
