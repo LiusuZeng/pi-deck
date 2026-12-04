@@ -7185,6 +7185,10 @@ async function listWorkspaceChatSessionsUnderLease(
     sessions.map((session) => session.sessionFile),
     diagnostics,
   );
+  await recordWorkspaceForkCleanupTargetCandidates(
+    blockedCandidates,
+    workspace.id,
+  );
   assertActive();
   const defaultProject = workspace.defaultProjectId
     ? await ensureProjectStore()
@@ -7320,6 +7324,31 @@ async function recordBlockedSessionCandidate(
     (await safeRealpath(sessionFile)) ??
       (await canonicalSessionPathForMissingFile(sessionFile)),
   );
+}
+
+/**
+ * Restart recovery removes stale target membership, so workspace delete-all
+ * cannot learn that protected target from its ordinary ref-only discovery.
+ * Journal target inventory contributes only an unavailable count; it never
+ * enters the mutable session list or authorizes a delete. Recheck after
+ * canonicalization because durable cleanup may complete across that await.
+ */
+async function recordWorkspaceForkCleanupTargetCandidates(
+  tracker: BlockedSessionCandidateTracker | undefined,
+  workspaceId: string,
+): Promise<void> {
+  if (tracker === undefined) return;
+  const journal = ensureForkCleanupJournal();
+  const targetSessionFiles =
+    await journal.blockedTargetSessionFilesForWorkspace(workspaceId);
+  for (const sessionFile of targetSessionFiles) {
+    const canonical =
+      (await safeRealpath(sessionFile)) ??
+      (await canonicalSessionPathForMissingFile(sessionFile));
+    if (await journal.blocks(sessionFile)) {
+      tracker.record(canonical);
+    }
+  }
 }
 
 async function filterForkCleanupBlockedSessions<
