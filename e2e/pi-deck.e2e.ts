@@ -8887,19 +8887,49 @@ test("fork crash phases retain source-only/target reservations through restart",
         const workspaceState = JSON.parse(
           fs.readFileSync(workspaceFile, "utf8"),
         ) as {
-          sessionRefs: Array<Record<string, unknown>>;
+          sessionRefs: Array<Record<string, unknown> & { sessionFile: string }>;
         };
+        const canonicalSource = canonicalSessionIdentity(source.sessionFile);
+        const canonicalTarget = fs.realpathSync(targetFile);
         const sourceRef = workspaceState.sessionRefs.find(
-          (ref) => ref.sessionFile === source.sessionFile,
+          (ref) =>
+            canonicalSessionIdentity(ref.sessionFile) === canonicalSource &&
+            ref.workspaceId === source.workspaceId,
         );
         expect(sourceRef).toBeDefined();
-        workspaceState.sessionRefs.push({
-          ...sourceRef,
-          sessionFile: fs.realpathSync(targetFile),
-          sessionId: "fork-crash-target",
-          addedAtMs: Date.now(),
-          lastSeenAtMs: Date.now(),
-        });
+        const targetRefs = workspaceState.sessionRefs.filter(
+          (ref) =>
+            canonicalSessionIdentity(ref.sessionFile) === canonicalTarget,
+        );
+        // Upsert the one stale target claim. The crash may already have written
+        // it, so pushing blindly would make the fixture invalid and exercise
+        // corrupt-store recovery instead of stale-membership recovery.
+        workspaceState.sessionRefs = [
+          ...workspaceState.sessionRefs.filter(
+            (ref) =>
+              canonicalSessionIdentity(ref.sessionFile) !== canonicalTarget,
+          ),
+          {
+            ...(targetRefs[0] ?? sourceRef!),
+            sessionFile: canonicalTarget,
+            sessionId: "fork-crash-target",
+            addedAtMs: Date.now(),
+            lastSeenAtMs: Date.now(),
+          },
+        ];
+        expect(
+          workspaceState.sessionRefs.filter(
+            (ref) =>
+              canonicalSessionIdentity(ref.sessionFile) === canonicalSource &&
+              ref.workspaceId === source.workspaceId,
+          ),
+        ).toEqual([sourceRef]);
+        expect(
+          workspaceState.sessionRefs.filter(
+            (ref) =>
+              canonicalSessionIdentity(ref.sessionFile) === canonicalTarget,
+          ),
+        ).toHaveLength(1);
         fs.writeFileSync(workspaceFile, `${JSON.stringify(workspaceState)}\n`);
       }
 
@@ -8983,6 +9013,18 @@ test("fork crash phases retain source-only/target reservations through restart",
       );
       expect(
         workspaceRefs.filter((ref) => ref.sessionFile === canonicalTarget),
+      ).toEqual([]);
+      expect(
+        workspaceRefs.filter(
+          (ref) =>
+            ref.sessionFile === canonicalSessionIdentity(source.sessionFile) &&
+            ref.workspaceId === source.workspaceId,
+        ),
+      ).toHaveLength(1);
+      expect(
+        fs
+          .readdirSync(path.join(root, "pideck-home"))
+          .filter((file) => file.startsWith("workspaces.json.corrupt-")),
       ).toEqual([]);
     } finally {
       await crashedApp?.close().catch(() => undefined);
