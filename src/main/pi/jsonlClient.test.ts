@@ -763,12 +763,13 @@ test("fake RPC can record a prompt and disconnect before responding", async () =
   }
 });
 
-test("fake RPC releases a timed-out prompt response when fs.watch misses its notification", async () => {
+async function assertTimedOutPromptResponseBarrier(
+  spawnClient: (barrierDir: string) => JsonlRpcClient,
+): Promise<void> {
   const barrierDir = mkdtempSync(
     path.join(tmpdir(), "pi-deck-prompt-response-barrier-"),
   );
-  const client =
-    spawnFakeWithDroppedPromptBarrierWatchNotifications(barrierDir);
+  const client = spawnClient(barrierDir);
   let childClose:
     | { code: number | null; signal: NodeJS.Signals | null }
     | undefined;
@@ -807,6 +808,18 @@ test("fake RPC releases a timed-out prompt response when fs.watch misses its not
     client.close();
     rmSync(barrierDir, { recursive: true, force: true });
   }
+}
+
+test("fake RPC can record a prompt and delay its success response past the client timeout", async () => {
+  await assertTimedOutPromptResponseBarrier((barrierDir) =>
+    spawnFake(["--prompt-response-barrier-dir", barrierDir]),
+  );
+});
+
+test("fake RPC releases a timed-out prompt response when fs.watch misses its notification", async () => {
+  await assertTimedOutPromptResponseBarrier(
+    spawnFakeWithDroppedPromptBarrierWatchNotifications,
+  );
 });
 
 test("JSONL RPC client captures stderr diagnostics", async () => {
