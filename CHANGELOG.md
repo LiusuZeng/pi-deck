@@ -77,6 +77,10 @@ source changes, not publication or final-candidate certification; see the
 
 ### Tests
 
+- Made the fake-RPC prompt-response barrier observe its release-file condition
+  independently of filesystem notification delivery, retaining normal-watch
+  coverage and adding a controlled missed-notification regression
+  ([#268](https://github.com/LiusuZeng/pi-deck/pull/268)).
 - Made the auth-repair E2E wait for the completed UI reopen and re-enabled
   recovery control before direct IPC inspection; application behavior is unchanged
   ([#266](https://github.com/LiusuZeng/pi-deck/pull/266)).

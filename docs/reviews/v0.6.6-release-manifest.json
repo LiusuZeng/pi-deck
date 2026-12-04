@@ -10,15 +10,24 @@
   "proposed_tag": "v0.6.6",
   "previous_published_tag": "v0.6.5",
   "previous_published_sha": "15c528e3f4ae18c1128a6ae74d062131fd5d7422",
-  "included_merged_prs_since_previous_tag": [235, 250, 254, 266],
-  "pending_candidate_pr": {
-    "number": 267,
-    "reviewed_commit": "39cb3711fef9d032d27f6fe3588aa78a4ee7d288",
-    "summary": "Remove stale failed-fork target workspace/project references on restart without deleting the target file or releasing its reservation.",
-    "independent_review": "approved",
-    "pr_ci": "pending",
-    "required_before_freeze": "normal_squash_merge_to_current_main"
-  },
+  "intended_application_and_validation_prs": [235, 250, 254, 266, 267, 268],
+  "validation_corrections": [
+    {
+      "number": 267,
+      "reviewed_commit": "a2c2f8fedf7ac1f5cc1de34b280d2de73a0cb546",
+      "summary": "Remove stale failed-fork target references on restart while retaining target files/reservations and protected bulk-delete accounting.",
+      "independent_review": "approved",
+      "required_before_freeze": "protected_exact_head_ci_and_normal_merge"
+    },
+    {
+      "number": 268,
+      "reviewed_commit": "14220657fccef63097f3f8dcb81b7993131dc005",
+      "summary": "Make the fake RPC release-file condition independent of watch notification delivery; retain normal and controlled missed-notification tests.",
+      "independent_review": "approved",
+      "qualification": "Controlled watch-delivery dependency reproduced; exact cause of the original hosted diagnostic timeout is not established.",
+      "required_before_freeze": "protected_exact_head_ci_and_normal_merge"
+    }
+  ],
   "closed_review_issues": [
     236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249
   ],
@@ -39,11 +48,11 @@
     "observed_conclusion": "success",
     "certifies_release_preparation_commit": false
   },
-  "current_pre_freeze_state": {
+  "historical_failed_validation_snapshot": {
     "old_frozen_candidate_sha": "9dd61ab",
     "old_frozen_candidate_result": "failed",
-    "latest_main_sha": "2a4325da459fdd58c3e34413d4f8babfe691a465",
-    "latest_main_result": "failed_fork_crash_path",
+    "observed_main_sha": "2a4325da459fdd58c3e34413d4f8babfe691a465",
+    "observed_main_result": "failed_fork_crash_path",
     "final_candidate_sha_known": false,
     "final_candidate_validation_passed": false
   },
@@ -108,7 +117,7 @@
     },
     {
       "decision": "candidate_freeze_and_exact_sha",
-      "status": "pending_267_normal_squash_merge_and_exact_main_ci"
+      "status": "pending_validation_correction_and_metadata_merges_then_exact_final_main_ci"
     },
     {
       "decision": "github_prerelease_and_latest_flags",
