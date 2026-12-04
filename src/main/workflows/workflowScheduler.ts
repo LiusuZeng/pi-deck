@@ -152,7 +152,10 @@ export class WorkflowScheduler {
   private readonly runs = new Map<string, WorkflowRun>();
   private readonly activeByRuntime = new Map<string, ActiveStep>();
   /** Retains claims/capacity after a close that did not prove child exit. */
-  private readonly closingByRuntime = new Map<string, ActiveStep>();
+  private readonly closingByRuntime = new Map<
+    string,
+    Pick<ActiveStep, "claim">
+  >();
   private readonly pumping = new Set<string>();
   private readonly mutationVersions = new Map<string, number>();
   private readonly now: () => number;
@@ -749,8 +752,9 @@ export class WorkflowScheduler {
     owner: { claim?: WorkflowRuntimeOwnershipClaim | undefined },
   ): Promise<boolean> {
     owner.claim?.markPhase("closing");
-    if ("runId" in owner)
-      this.closingByRuntime.set(runtimeId, owner as ActiveStep);
+    // Register before awaiting close even for a pre-active allocation. Its
+    // worker_exit is the only reliable proof that an unconfirmed child died.
+    this.closingByRuntime.set(runtimeId, owner);
     try {
       const result = await this.dependencies.closeSession(runtimeId);
       // Production adapters must return WorkflowCloseResult. Keep historical
@@ -929,7 +933,10 @@ export class WorkflowOccurrenceScheduler {
   /** A runtime is owned by one occurrence; deleting it before mutation makes late events harmless. */
   private readonly active = new Map<string, ActiveOccurrence>();
   /** Live child claims retained after an unconfirmed close. */
-  private readonly closing = new Map<string, ActiveOccurrence>();
+  private readonly closing = new Map<
+    string,
+    Pick<ActiveOccurrence, "claim"> & { runId?: string }
+  >();
   private readonly now: () => number;
   /** Serialize read-modify-write transitions for each canonical run. */
   private readonly mutationTails = new Map<string, Promise<unknown>>();
@@ -1322,8 +1329,13 @@ export class WorkflowOccurrenceScheduler {
     // Remove ownership before the first await so queued sibling events cannot
     // route new work after the stopped transition has linearized.
     for (const [runtimeId] of siblings) this.active.delete(runtimeId);
-    for (const [runtimeId, owner] of siblings)
-      await this.closeAndReleaseQuietly(runtimeId, owner);
+    // Start every close before waiting for any one child. Main close may wait
+    // for exit, so serial draining could leave later siblings still executing.
+    await Promise.all(
+      siblings.map(([runtimeId, owner]) =>
+        this.closeAndReleaseQuietly(runtimeId, owner),
+      ),
+    );
   }
 
   private async drainClosingRun(runId: string): Promise<void> {
@@ -1666,8 +1678,9 @@ export class WorkflowOccurrenceScheduler {
     owner: { claim?: WorkflowRuntimeOwnershipClaim | undefined },
   ): Promise<boolean> {
     owner.claim?.markPhase("closing");
-    if ("runId" in owner)
-      this.closing.set(runtimeId, owner as ActiveOccurrence);
+    // Keep even a pre-active allocation discoverable by worker_exit. Such a
+    // child can be cancelled while creation/configuration is still in flight.
+    this.closing.set(runtimeId, owner);
     try {
       const result = await this.dependencies.closeSession(runtimeId);
       const confirmed = result?.shutdownConfirmed !== false;
