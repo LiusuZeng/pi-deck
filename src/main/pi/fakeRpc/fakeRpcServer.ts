@@ -711,6 +711,7 @@ class FakeRpcServer {
   private forkStateBarrierTimer: NodeJS.Timeout | undefined;
   private promptResponseBarrierUsed = false;
   private promptResponseBarrierWatcher: fs.FSWatcher | undefined;
+  private promptResponseBarrierPoll: NodeJS.Timeout | undefined;
   private agentActive = false;
   private currentModel = this.options.collidingModels
     ? "claude-opus-4-5"
@@ -3072,6 +3073,7 @@ class FakeRpcServer {
       this.pendingExtensionUi = undefined;
     }
     this.cancelForkStateBarrier();
+    this.cancelPromptResponseBarrier();
     for (const timer of this.currentTimers) {
       clearTimeout(timer);
     }
@@ -3156,15 +3158,29 @@ class FakeRpcServer {
     const release = (): void => {
       if (released || !fs.existsSync(releaseFile)) return;
       released = true;
-      watcher.close();
-      if (this.promptResponseBarrierWatcher === watcher) {
-        this.promptResponseBarrierWatcher = undefined;
-      }
+      this.cancelPromptResponseBarrier();
       this.respond(id, "prompt");
     };
-    const watcher = fs.watch(barrierDir, release);
-    this.promptResponseBarrierWatcher = watcher;
-    watcher.once("error", () => this.cancelPromptResponseBarrier());
+
+    // fs.watch is only a latency hint: its callback can be lost and the watcher
+    // can error. The release file remains the authoritative barrier condition.
+    try {
+      const watcher = fs.watch(barrierDir, release);
+      this.promptResponseBarrierWatcher = watcher;
+      watcher.once("error", () => {
+        if (this.promptResponseBarrierWatcher === watcher) {
+          this.promptResponseBarrierWatcher = undefined;
+        }
+        try {
+          watcher.close();
+        } catch {
+          // Polling below remains responsible for observing the release file.
+        }
+      });
+    } catch {
+      // Polling below keeps the release condition usable if fs.watch cannot open.
+    }
+    this.promptResponseBarrierPoll = setInterval(release, 5);
     // Close the subscribe/check race if the test released before watch started.
     release();
   }
@@ -3172,6 +3188,10 @@ class FakeRpcServer {
   private cancelPromptResponseBarrier(): void {
     const watcher = this.promptResponseBarrierWatcher;
     this.promptResponseBarrierWatcher = undefined;
+    if (this.promptResponseBarrierPoll !== undefined) {
+      clearInterval(this.promptResponseBarrierPoll);
+      this.promptResponseBarrierPoll = undefined;
+    }
     try {
       watcher?.close();
     } catch {

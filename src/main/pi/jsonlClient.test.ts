@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import { it as test, vi } from "vitest";
-import { spawnFakeRpc } from "../../test/fakeRpcHarness.js";
+import { buildFakeRpcServer, spawnFakeRpc } from "../../test/fakeRpcHarness.js";
 import {
   JsonlRpcClient,
   JsonlRpcDeliveryError,
@@ -23,6 +23,41 @@ function spawnFake(
   options: JsonlRpcClientOptions = {},
 ): JsonlRpcClient {
   return spawnFakeRpc(args, options);
+}
+
+function spawnFakeWithDroppedPromptBarrierWatchNotifications(
+  barrierDir: string,
+): JsonlRpcClient {
+  const preload = path.join(barrierDir, "drop-barrier-watch-notifications.cjs");
+  // Deliberately suppress the child's fs.watch callback. This models a missed
+  // filesystem notification without changing the fake RPC fixture itself.
+  writeFileSync(
+    preload,
+    `const fs = require("node:fs");
+const { EventEmitter } = require("node:events");
+const originalWatch = fs.watch;
+fs.watch = function (filename) {
+  if (String(filename) === ${JSON.stringify(barrierDir)}) {
+    const watcher = new EventEmitter();
+    watcher.close = () => watcher.removeAllListeners();
+    return watcher;
+  }
+  return originalWatch.apply(this, arguments);
+};
+`,
+  );
+  return spawnJsonlRpcClient(
+    process.execPath,
+    [
+      "--require",
+      preload,
+      buildFakeRpcServer(),
+      "--prompt-response-barrier-dir",
+      barrierDir,
+    ],
+    { cwd: process.cwd(), env: process.env },
+    { requestTimeoutMs: 5_000 },
+  );
 }
 
 function waitForEvent(
@@ -54,11 +89,17 @@ function waitForDiagnostic(
   client: JsonlRpcClient,
   predicate: (message: string) => boolean,
   timeoutMs = 5_000,
+  timeoutDetails?: () => string,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error("Timed out waiting for RPC diagnostic"));
+      const details = timeoutDetails?.();
+      reject(
+        new Error(
+          `Timed out waiting for RPC diagnostic${details ? `: ${details}` : ""}`,
+        ),
+      );
     }, timeoutMs);
     const listener = (message: string): void => {
       if (!predicate(message)) return;
@@ -722,11 +763,18 @@ test("fake RPC can record a prompt and disconnect before responding", async () =
   }
 });
 
-test("fake RPC can record a prompt and delay its success response past the client timeout", async () => {
+test("fake RPC releases a timed-out prompt response when fs.watch misses its notification", async () => {
   const barrierDir = mkdtempSync(
     path.join(tmpdir(), "pi-deck-prompt-response-barrier-"),
   );
-  const client = spawnFake(["--prompt-response-barrier-dir", barrierDir]);
+  const client =
+    spawnFakeWithDroppedPromptBarrierWatchNotifications(barrierDir);
+  let childClose:
+    | { code: number | null; signal: NodeJS.Signals | null }
+    | undefined;
+  client.once("close", (status) => {
+    childClose = status;
+  });
   try {
     const started = waitForEvent(
       client,
@@ -745,10 +793,15 @@ test("fake RPC can record a prompt and delay its success response past the clien
     assert.ok(existsSync(path.join(barrierDir, "prompt-response-held")));
     // Subscribe before releasing the held response: it arrives after its
     // request timed out and must therefore be reported as unknown.
-    const lateResponse = waitForDiagnostic(client, (message) =>
-      /unknown RPC id/.test(message),
+    const releaseFile = path.join(barrierDir, "release-prompt-response");
+    const lateResponse = waitForDiagnostic(
+      client,
+      (message) => /unknown RPC id/.test(message),
+      5_000,
+      () =>
+        `releasePresent=${existsSync(releaseFile)}, childClose=${childClose ? `${childClose.code ?? "null"}/${childClose.signal ?? "null"}` : "still-running"}, pending=${client.pendingCount}`,
     );
-    writeFileSync(path.join(barrierDir, "release-prompt-response"), "");
+    writeFileSync(releaseFile, "");
     assert.match(await lateResponse, /unknown RPC id/);
   } finally {
     client.close();
