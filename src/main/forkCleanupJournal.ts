@@ -621,6 +621,33 @@ export class ForkCleanupJournal {
     }
   }
 
+  /**
+   * Returns only target reservations scoped to one workspace for
+   * unavailable-candidate accounting. This inventory is not deletion
+   * authority: callers must keep these paths out of their mutable candidate
+   * list and continue to use blocks() at every destructive boundary.
+   */
+  async blockedTargetSessionFilesForWorkspace(
+    workspaceId: string,
+  ): Promise<string[]> {
+    const requestedWorkspaceId = z.string().uuid().parse(workspaceId);
+    await this.loadIfNeeded();
+    if (this.corrupt) return [];
+    const sessionFiles = new Set<string>();
+    for (const entry of [
+      ...this.state.entries,
+      ...this.ephemeralEntries.values(),
+    ]) {
+      if (
+        entry.kind === "target" &&
+        entry.workspaceId === requestedWorkspaceId
+      ) {
+        sessionFiles.add(entry.sessionFile);
+      }
+    }
+    return [...sessionFiles];
+  }
+
   async complete(sessionFile: string): Promise<void> {
     await this.loadIfNeeded();
     await this.transact(() => ({
