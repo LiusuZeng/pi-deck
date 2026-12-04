@@ -8878,6 +8878,31 @@ test("fork crash phases retain source-only/target reservations through restart",
       await crashedApp.close().catch(() => undefined);
       crashedApp = undefined;
 
+      if (phase === "after-target-discovery") {
+        // The crash can occur after the target was durably reserved but while
+        // its initial workspace claim is being persisted. Model that exact
+        // stale-membership side effect so restart recovery must remove it
+        // while retaining the target reservation.
+        const workspaceFile = path.join(root, "pideck-home", "workspaces.json");
+        const workspaceState = JSON.parse(
+          fs.readFileSync(workspaceFile, "utf8"),
+        ) as {
+          sessionRefs: Array<Record<string, unknown>>;
+        };
+        const sourceRef = workspaceState.sessionRefs.find(
+          (ref) => ref.sessionFile === source.sessionFile,
+        );
+        expect(sourceRef).toBeDefined();
+        workspaceState.sessionRefs.push({
+          ...sourceRef,
+          sessionFile: fs.realpathSync(targetFile),
+          sessionId: "fork-crash-target",
+          addedAtMs: Date.now(),
+          lastSeenAtMs: Date.now(),
+        });
+        fs.writeFileSync(workspaceFile, `${JSON.stringify(workspaceState)}\n`);
+      }
+
       const recovered = await launchPiDeck(
         fakeRealModeEnv({
           root,

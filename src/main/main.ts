@@ -718,6 +718,13 @@ async function bootstrap(): Promise<void> {
         workspacesStore,
         projects,
       );
+      // A durable target reservation can outlive a crash after its workspace
+      // claim persisted but before fork registration committed. Remove only
+      // that stale metadata; the journal continues to block the target.
+      await failedForkCleanup.removeTargetRefsAfterRestart(
+        workspacesStore,
+        projects,
+      );
       if (chatLifecycleStopRequested) return;
       const hadWorkspaceMetadata =
         (await workspacesStore.list()).workspaces.length > 0;

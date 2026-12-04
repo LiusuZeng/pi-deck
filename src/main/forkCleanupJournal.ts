@@ -509,6 +509,54 @@ export class ForkCleanupJournal {
   }
 
   /**
+   * A crash may interrupt after a target's workspace/project claim was
+   * persisted but before the journal completion checkpoint. Remove only that
+   * stale membership on restart; retain the target entry so it remains
+   * unavailable until explicit durable cleanup repair.
+   *
+   * This does not require an exit proof because it never touches the target
+   * file or releases its reservation. A foreign owner is fail-closed, matching
+   * live retry behavior.
+   */
+  async removeTargetRefsAfterRestart(
+    workspaceStore: WorkspaceStore,
+    projectStore: ProjectStore | undefined,
+  ): Promise<void> {
+    await this.loadIfNeeded();
+    if (this.corrupt) return;
+    for (const entry of this.state.entries) {
+      if (entry.kind !== "target") continue;
+      try {
+        const owner = await workspaceStore.getSessionOwner(entry.sessionFile);
+        if (owner !== undefined && owner.workspaceId !== entry.workspaceId) {
+          throw new Error(
+            `Failed fork cleanup target moved from its reserved workspace ${entry.workspaceId}.`,
+          );
+        }
+        await workspaceStore.removeSession(
+          entry.workspaceId,
+          entry.sessionFile,
+        );
+        if (entry.projectId !== undefined) {
+          if (projectStore === undefined) {
+            throw new Error(
+              "Failed fork cleanup project store is unavailable.",
+            );
+          }
+          await projectStore.removeSessionRef(
+            entry.projectId,
+            entry.sessionFile,
+          );
+        }
+      } catch (error) {
+        this.diagnostics?.recordError(
+          `Failed to remove stale fork target refs for ${entry.sessionFile}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+
+  /**
    * Safe only while this process has not attempted worker creation. A crashed
    * pre-spawn record intentionally has no caller for this method.
    */
