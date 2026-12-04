@@ -46,7 +46,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
   };
   const click = (text: string) =>
     act(() =>
-      [...container!.querySelectorAll("button")]
+      [...document.querySelectorAll("button")]
         .find((button) => button.textContent === text)
         ?.dispatchEvent(new MouseEvent("click", { bubbles: true })),
     );
@@ -150,6 +150,104 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     const decider = loop.nodes.find((node) => node.role === "decider")!;
     expect(decider.id).toMatch(uuid);
     expect(decider.managedBy).toBe(orchestrator.id);
+  });
+
+  it("puts dirty confirmation in a body modal with safe focus and inert background", () => {
+    render();
+    const name = container!.querySelectorAll<HTMLInputElement>("input")[0]!;
+    setValue(name, "Dirty workflow");
+    const cancel = [...container!.querySelectorAll("button")].find(
+      (button) => button.textContent === "Cancel",
+    )!;
+    act(() => cancel.click());
+    const dialog = document.querySelector<HTMLDialogElement>(
+      '[role="alertdialog"]',
+    )!;
+    const keep = dialog.querySelector<HTMLButtonElement>(
+      "[data-workflow-confirmation-default]",
+    )!;
+    expect(dialog.parentElement).toBe(document.body);
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(container!.hasAttribute("inert")).toBe(true);
+    expect(document.activeElement).toBe(keep);
+
+    act(() =>
+      keep.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Tab",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+    expect(document.activeElement).toBe(
+      Array.from(dialog.querySelectorAll<HTMLElement>("button")).at(-1),
+    );
+    click("Keep editing");
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(container!.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(cancel);
+  });
+
+  it("holds Loop mode and its authored decider unchanged until Fan-out is confirmed", () => {
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    const withOrchestrator = addRole(
+      defaultAgentWorkflowDefinition(),
+      "orchestrator",
+    ).definition;
+    const orchestrator = withOrchestrator.nodes.find(
+      (node) => node.role === "orchestrator",
+    )!;
+    const loop = setOrchestratorMode(withOrchestrator, orchestrator.id, "loop");
+    const decider = loop.nodes.find((node) => node.role === "decider")!;
+    const authoredLoop = {
+      ...loop,
+      nodes: loop.nodes.map((node) =>
+        node.id === decider.id && node.role === "decider"
+          ? { ...node, name: "Authored completion decision" }
+          : node,
+      ),
+    } as typeof loop;
+    render(vi.fn(), {
+      initialDefinition: authoredLoop,
+      onDraftChange: (draft: AgentWorkflowBuilderDraft) => {
+        retained = draft;
+      },
+    });
+    const card = container!.querySelector<HTMLButtonElement>(
+      `[data-workflow-node-id="${orchestrator.id}"]`,
+    )!;
+    act(() => card.click());
+    const mode = [...container!.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("Mode"))!
+      .querySelector<HTMLSelectElement>("select")!;
+    setValue(mode, "fanout");
+
+    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain("Authored completion decision");
+    expect(mode.value).toBe("loop");
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(true);
+
+    act(() =>
+      dialog.dispatchEvent(
+        new Event("cancel", { bubbles: true, cancelable: true }),
+      ),
+    );
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(mode.value).toBe("loop");
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(true);
+
+    setValue(mode, "fanout");
+    click("Switch to Fan-out");
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(false);
+    expect(validateBuildDraft(retained!.definition).repairable).toBe(true);
   });
 
   it("lists active workspace scopes, excludes archived choices supplied by App, and saves the selected ID", async () => {
@@ -822,7 +920,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     );
     click("Cancel");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved Build and JSON changes");
     expect(onCancel).not.toHaveBeenCalled();
   });
@@ -863,7 +961,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     );
     click("Cancel");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved Build and JSON changes");
     expect(onCancel).not.toHaveBeenCalled();
   });
@@ -926,7 +1024,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     const name = container!.querySelectorAll<HTMLInputElement>("input")[0]!;
     setValue(name, "Build overwrite");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Build change has not been made");
     click("Keep editing JSON");
     click("JSON");
@@ -937,7 +1035,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     ).toBe(text);
     click("Cancel");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved");
     click("Keep editing");
     expect(onCancel).not.toHaveBeenCalled();

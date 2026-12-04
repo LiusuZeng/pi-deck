@@ -119,6 +119,44 @@ test("timed workflow status never overlaps Save or Cancel at supported widths", 
   }
 });
 
+test("dirty workflow confirmation is a visible top-layer modal at minimum geometry", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-builder-modal-"));
+  const env = {
+    PI_DECK_BACKEND: "real",
+    PI_DECK_PI_BINARY: fakePiBinary(root),
+    PI_DECK_PROJECT_CWD: root,
+    PI_CODING_AGENT_DIR: path.join(root, "agent"),
+    PI_DECK_HOME: path.join(root, "pideck-home"),
+    PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+  };
+  const { app, page } = await launch(env);
+  try {
+    await page.setViewportSize({ width: 900, height: 600 });
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    await page.getByRole("button", { name: /New workflow/i }).click();
+    await page.getByLabel("Workflow name").fill("Needs confirmation");
+    const cancel = page.getByRole("button", { name: "Cancel", exact: true });
+    await cancel.click();
+    const dialog = page.getByRole("alertdialog", {
+      name: "Discard unsaved changes?",
+    });
+    await expect(dialog).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Keep editing" }),
+    ).toBeFocused();
+    const box = await dialog.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y).toBeGreaterThanOrEqual(0);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(600);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(cancel).toBeFocused();
+  } finally {
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("workflow builder remains interactive after renaming workflow and step", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-builder-ui-"));
   const env = {

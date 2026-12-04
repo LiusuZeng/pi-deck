@@ -52,7 +52,9 @@ const settings = {
   sessionSounds: { needsAttention: true, completed: true },
 };
 
-function installApi(createWorkflow: () => Promise<unknown>): void {
+function installApi(
+  createWorkflow: (request?: unknown) => Promise<unknown>,
+): void {
   const api = {
     app: {
       getBootstrapState: vi.fn().mockResolvedValue({
@@ -151,7 +153,9 @@ describe("App workflow builder editor sessions", () => {
     Reflect.deleteProperty(window, "piDeck");
   });
 
-  async function openNewEditor(createWorkflow: () => Promise<unknown>) {
+  async function openNewEditor(
+    createWorkflow: (request?: unknown) => Promise<unknown>,
+  ) {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
       value: () => ({
@@ -185,6 +189,52 @@ describe("App workflow builder editor sessions", () => {
     }
     await waitFor(container, "label.workflow-field input");
   }
+
+  it("submits one persisted create for same-turn repeated Save activation", async () => {
+    const pending = deferred<unknown>();
+    const persisted: Array<{ id: string; name: string }> = [];
+    await openNewEditor((request) => {
+      const workflow = (request as { workflow: { id: string; name: string } })
+        .workflow;
+      persisted.push(workflow);
+      return pending.promise;
+    });
+    const name = container!.querySelectorAll<HTMLInputElement>(
+      "label.workflow-field input",
+    )[0]!;
+    act(() => {
+      const setValue = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!;
+      setValue.call(name, "One persisted workflow");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+      name.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const save = await waitForButton(container!, "Save workflow");
+    act(() => {
+      save.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      save.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(persisted).toHaveLength(1);
+
+    const workflow = defaultAgentWorkflowDefinition();
+    workflow.id = persisted[0]!.id;
+    workflow.name = persisted[0]!.name;
+    await act(async () => {
+      pending.resolve({ workflow, scopeWorkspaceId: null });
+      await flush();
+    });
+
+    // This asserts the App-visible persisted outcome, not merely a callback:
+    // one workflow reaches the returned list and no duplicate error/builder
+    // reset replaces the successful route.
+    expect(persisted.map((item) => item.name)).toEqual([
+      "One persisted workflow",
+    ]);
+    expect(container!.textContent).toContain("One persisted workflow");
+    expect(container!.textContent).not.toContain("already exists");
+  });
 
   for (const outcome of ["success", "failure"] as const) {
     it(`keeps a reopened editor when a deferred save ${

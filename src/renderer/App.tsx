@@ -426,16 +426,31 @@ function completeWorkflowBuilderSave(
   workspaceId: string,
   editorSessionId: string,
   savedDraft: AgentWorkflowBuilderDraft,
+  savedWorkflow: WorkflowDefinition,
+  savedScopeWorkspaceId: string | null,
 ): WorkflowBuilderEditors {
   const editor = editors[workspaceId];
-  // Do not let an old IPC completion erase text entered after Save captured its
-  // payload. The builder increments this revision for every retained change.
-  // Revision/text coincidence is not identity: a cancelled editor may have
-  // been replaced by another new editor at revision zero.
-  if (!isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft))
-    return editors;
-  const { [workspaceId]: _savedEditor, ...remaining } = editors;
-  return remaining;
+  if (!editor || editor.sessionId !== editorSessionId) return editors;
+  // An exact saved snapshot can retire normally. If the user kept editing
+  // while persistence was pending, preserve that newer draft but attach the
+  // newly allocated identity and durable baseline before unlatching Save.
+  if (isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft)) {
+    const { [workspaceId]: _savedEditor, ...remaining } = editors;
+    return remaining;
+  }
+  if (!editor.draft) return editors;
+  return {
+    ...editors,
+    [workspaceId]: {
+      ...editor,
+      definition: savedWorkflow,
+      draft: {
+        ...editor.draft,
+        baselineDefinition: savedWorkflow,
+        baselineScopeWorkspaceId: savedScopeWorkspaceId,
+      },
+    },
+  };
 }
 
 function retainWorkflowBuilderSaveFailure(
@@ -1627,6 +1642,22 @@ export function App(): ReactElement {
   // editors per workspace so returning to one cannot revive another's edits.
   const [workflowBuilderEditors, setWorkflowBuilderEditors] =
     useState<WorkflowBuilderEditors>({});
+  const workflowBuilderEditorsRef = useRef<WorkflowBuilderEditors>({});
+  // This registry deliberately is not retained with the draft. It is acquired
+  // before navigation or IPC so a remount of the same editor cannot submit a
+  // second request in the same event turn.
+  const workflowBuilderSaveOperations = useRef(new Map<string, symbol>());
+  const [workflowBuilderSavePending, setWorkflowBuilderSavePending] = useState<
+    Record<string, true>
+  >({});
+  const replaceWorkflowBuilderEditors = useCallback(
+    (update: (current: WorkflowBuilderEditors) => WorkflowBuilderEditors) => {
+      const next = update(workflowBuilderEditorsRef.current);
+      workflowBuilderEditorsRef.current = next;
+      setWorkflowBuilderEditors(next);
+    },
+    [],
+  );
   const workflowBuilderEditorSessionSequence = useRef(0);
   const workflowBuilderEditor = workflowBuilderEditors[currentWorkspace.id];
   const [workflowOccurrenceRunId, setWorkflowOccurrenceRunId] = useState<
@@ -4334,13 +4365,33 @@ export function App(): ReactElement {
     scopeWorkspaceId: string | null,
     saveDraft: AgentWorkflowBuilderDraft,
   ): Promise<void> {
-    const generation = beginNavigation();
     const workspaceId = currentWorkspaceRef.current.id;
-    const editorAtSave = workflowBuilderEditors[workspaceId];
-    // The callback belongs to a specific Create/Edit opening. A stale mounted
-    // callback can still start an IPC request, but it cannot mutate a newer
-    // editor when that request settles.
-    if (editorAtSave?.sessionId !== editorSessionId) return;
+    const editorAtSave = workflowBuilderEditorsRef.current[workspaceId];
+    // Acquire App-owned identity before navigation fencing or IPC. A mounted
+    // retained editor can call twice before React has painted a disabled Save.
+    if (
+      editorAtSave?.sessionId !== editorSessionId ||
+      workflowBuilderSaveOperations.current.has(editorSessionId)
+    )
+      return;
+    const operation = Symbol(editorSessionId);
+    workflowBuilderSaveOperations.current.set(editorSessionId, operation);
+    setWorkflowBuilderSavePending((current) => ({
+      ...current,
+      [editorSessionId]: true,
+    }));
+    const generation = beginNavigation();
+    const release = () => {
+      if (
+        workflowBuilderSaveOperations.current.get(editorSessionId) !== operation
+      )
+        return;
+      workflowBuilderSaveOperations.current.delete(editorSessionId);
+      setWorkflowBuilderSavePending((current) => {
+        const { [editorSessionId]: _completed, ...remaining } = current;
+        return remaining;
+      });
+    };
     try {
       const saved = editorAtSave?.definition
         ? await window.piDeck.workflows.updateWorkflow({
@@ -4371,14 +4422,20 @@ export function App(): ReactElement {
       // Clear only the exact snapshot accepted by persistence. This runs even
       // after workspace navigation, while the route/message remain owned by
       // the newer workspace.
-      setWorkflowBuilderEditors((current) =>
+      replaceWorkflowBuilderEditors((current) =>
         completeWorkflowBuilderSave(
           current,
           workspaceId,
           editorSessionId,
           saveDraft,
+          saved.workflow,
+          saved.scopeWorkspaceId,
         ),
       );
+      // The draft/baseline transition above is queued before the matching
+      // operation is released, so returning to a retained editor cannot issue
+      // a create with the old anonymous identity.
+      release();
       if (isNavigationCurrent(generation)) {
         showWorkflowSurface("workflows", generation);
         setWorkflowError(undefined);
@@ -4388,7 +4445,7 @@ export function App(): ReactElement {
       const message = error instanceof Error ? error.message : String(error);
       // This update deliberately does not depend on the current workspace:
       // the request can fail after navigation unmounted its builder.
-      setWorkflowBuilderEditors((current) =>
+      replaceWorkflowBuilderEditors((current) =>
         retainWorkflowBuilderSaveFailure(
           current,
           workspaceId,
@@ -4397,6 +4454,7 @@ export function App(): ReactElement {
           message,
         ),
       );
+      release();
       if (isNavigationCurrent(generation)) setWorkflowError(message);
       throw error;
     }
@@ -4406,7 +4464,7 @@ export function App(): ReactElement {
     (draft: AgentWorkflowBuilderDraft): void => {
       const editorSessionId = workflowBuilderEditor?.sessionId;
       if (editorSessionId === undefined) return;
-      setWorkflowBuilderEditors((current) =>
+      replaceWorkflowBuilderEditors((current) =>
         retainWorkflowBuilderDraft(
           current,
           currentWorkspace.id,
@@ -8559,6 +8617,12 @@ export function App(): ReactElement {
                     ? {}
                     : { initialDraft: workflowBuilderEditor.draft })}
                   onDraftChange={handleWorkflowBuilderDraftChange}
+                  saving={
+                    workflowBuilderEditor !== undefined &&
+                    workflowBuilderSavePending[
+                      workflowBuilderEditor.sessionId
+                    ] === true
+                  }
                   modelChoices={workflowModelChoices}
                   initialScopeWorkspaceId={
                     workflowBuilderEditor?.definition === undefined
@@ -8578,7 +8642,7 @@ export function App(): ReactElement {
                   }
                   onCancel={() => {
                     const editorSessionId = workflowBuilderEditor!.sessionId;
-                    setWorkflowBuilderEditors((current) =>
+                    replaceWorkflowBuilderEditors((current) =>
                       withoutWorkflowBuilderEditor(
                         current,
                         currentWorkspace.id,
@@ -8733,7 +8797,7 @@ export function App(): ReactElement {
                   }}
                   onCreate={() => {
                     const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
-                    setWorkflowBuilderEditors((current) => ({
+                    replaceWorkflowBuilderEditors((current) => ({
                       ...current,
                       [currentWorkspace.id]: { sessionId },
                     }));
@@ -8741,7 +8805,7 @@ export function App(): ReactElement {
                   }}
                   onEdit={(workflow) => {
                     const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
-                    setWorkflowBuilderEditors((current) => ({
+                    replaceWorkflowBuilderEditors((current) => ({
                       ...current,
                       [currentWorkspace.id]: {
                         sessionId,
