@@ -56,6 +56,95 @@ test("failed fork cleanup remains blocked through restart until both stores pers
   await fs.rm(root, { recursive: true, force: true });
 });
 
+test("restart removes stale target refs without releasing the durable target block", async () => {
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "pi-deck-fork-journal-stale-target-"),
+  );
+  try {
+    const home = path.join(root, "home");
+    const projectPath = path.join(root, "project");
+    const sessionFile = path.join(root, "fork-target.jsonl");
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.writeFile(sessionFile, "");
+    const projectId = await fs.realpath(projectPath);
+    const workspaces = new WorkspaceStore(home);
+    const workspace = await workspaces.create({ name: "Forks" });
+    const projects = new ProjectStore(home);
+    await projects.upsertAndActivateProject(projectId);
+    await workspaces.upsertSessionRefFromSnapshot({
+      workspaceId: workspace.id,
+      sessionFile,
+    });
+    await projects.upsertSessionRefFromSnapshot({ projectId, sessionFile });
+
+    const journal = new ForkCleanupJournal(home);
+    await journal.reserve({
+      sessionFile,
+      workspaceId: workspace.id,
+      projectId,
+    });
+
+    const restarted = new ForkCleanupJournal(home);
+    await restarted.removeTargetRefsAfterRestart(
+      new WorkspaceStore(home),
+      new ProjectStore(home),
+    );
+
+    assert.equal(await restarted.blocks(sessionFile), true);
+    assert.equal(
+      (await new WorkspaceStore(home).getSessionRefs(workspace.id)).length,
+      0,
+    );
+    assert.equal(
+      (await new ProjectStore(home).getSessionRefs(projectId)).length,
+      0,
+    );
+    await fs.access(sessionFile);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("workspace target accounting exposes only current reservations in that workspace", async () => {
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "pi-deck-fork-journal-workspace-targets-"),
+  );
+  try {
+    const journal = new ForkCleanupJournal(path.join(root, "home"));
+    const firstWorkspaceId = "9f9b3c42-841c-4ef5-8a9b-9a229924ad1e";
+    const secondWorkspaceId = "3f8a3c42-841c-4ef5-8a9b-9a229924ad1e";
+    const sourceSessionFile = path.join(root, "fork-source.jsonl");
+    const firstTargetSessionFile = path.join(root, "fork-target-one.jsonl");
+    const secondTargetSessionFile = path.join(root, "fork-target-two.jsonl");
+
+    await journal.reserveSource({
+      sourceSessionFile,
+      transactionId: "0f9b3c42-841c-4ef5-8a9b-9a229924ad1e",
+      workspaceId: firstWorkspaceId,
+    });
+    await journal.reserve({
+      sessionFile: firstTargetSessionFile,
+      workspaceId: firstWorkspaceId,
+    });
+    await journal.reserve({
+      sessionFile: secondTargetSessionFile,
+      workspaceId: secondWorkspaceId,
+    });
+
+    assert.deepEqual(
+      await journal.blockedTargetSessionFilesForWorkspace(firstWorkspaceId),
+      [firstTargetSessionFile],
+    );
+    await journal.complete(firstTargetSessionFile);
+    assert.deepEqual(
+      await journal.blockedTargetSessionFilesForWorkspace(firstWorkspaceId),
+      [],
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("persistent reserve failure remains process-blocked until cleanup succeeds", async () => {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), "pi-deck-fork-journal-ephemeral-"),

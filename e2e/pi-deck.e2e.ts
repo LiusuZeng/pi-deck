@@ -8878,6 +8878,61 @@ test("fork crash phases retain source-only/target reservations through restart",
       await crashedApp.close().catch(() => undefined);
       crashedApp = undefined;
 
+      if (phase === "after-target-discovery") {
+        // The crash can occur after the target was durably reserved but while
+        // its initial workspace claim is being persisted. Model that exact
+        // stale-membership side effect so restart recovery must remove it
+        // while retaining the target reservation.
+        const workspaceFile = path.join(root, "pideck-home", "workspaces.json");
+        const workspaceState = JSON.parse(
+          fs.readFileSync(workspaceFile, "utf8"),
+        ) as {
+          sessionRefs: Array<Record<string, unknown> & { sessionFile: string }>;
+        };
+        const canonicalSource = canonicalSessionIdentity(source.sessionFile);
+        const canonicalTarget = fs.realpathSync(targetFile);
+        const sourceRef = workspaceState.sessionRefs.find(
+          (ref) =>
+            canonicalSessionIdentity(ref.sessionFile) === canonicalSource &&
+            ref.workspaceId === source.workspaceId,
+        );
+        expect(sourceRef).toBeDefined();
+        const targetRefs = workspaceState.sessionRefs.filter(
+          (ref) =>
+            canonicalSessionIdentity(ref.sessionFile) === canonicalTarget,
+        );
+        // Upsert the one stale target claim. The crash may already have written
+        // it, so pushing blindly would make the fixture invalid and exercise
+        // corrupt-store recovery instead of stale-membership recovery.
+        workspaceState.sessionRefs = [
+          ...workspaceState.sessionRefs.filter(
+            (ref) =>
+              canonicalSessionIdentity(ref.sessionFile) !== canonicalTarget,
+          ),
+          {
+            ...(targetRefs[0] ?? sourceRef!),
+            sessionFile: canonicalTarget,
+            sessionId: "fork-crash-target",
+            addedAtMs: Date.now(),
+            lastSeenAtMs: Date.now(),
+          },
+        ];
+        expect(
+          workspaceState.sessionRefs.filter(
+            (ref) =>
+              canonicalSessionIdentity(ref.sessionFile) === canonicalSource &&
+              ref.workspaceId === source.workspaceId,
+          ),
+        ).toEqual([sourceRef]);
+        expect(
+          workspaceState.sessionRefs.filter(
+            (ref) =>
+              canonicalSessionIdentity(ref.sessionFile) === canonicalTarget,
+          ),
+        ).toHaveLength(1);
+        fs.writeFileSync(workspaceFile, `${JSON.stringify(workspaceState)}\n`);
+      }
+
       const recovered = await launchPiDeck(
         fakeRealModeEnv({
           root,
@@ -8958,6 +9013,18 @@ test("fork crash phases retain source-only/target reservations through restart",
       );
       expect(
         workspaceRefs.filter((ref) => ref.sessionFile === canonicalTarget),
+      ).toEqual([]);
+      expect(
+        workspaceRefs.filter(
+          (ref) =>
+            ref.sessionFile === canonicalSessionIdentity(source.sessionFile) &&
+            ref.workspaceId === source.workspaceId,
+        ),
+      ).toHaveLength(1);
+      expect(
+        fs
+          .readdirSync(path.join(root, "pideck-home"))
+          .filter((file) => file.startsWith("workspaces.json.corrupt-")),
       ).toEqual([]);
     } finally {
       await crashedApp?.close().catch(() => undefined);
