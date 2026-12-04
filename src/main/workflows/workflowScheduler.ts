@@ -68,7 +68,8 @@ export interface WorkflowSchedulerDependencies {
   ): Promise<WorkflowSessionSnapshot>;
   prompt(runtimeId: string, text: string): Promise<void>;
   getSnapshot(runtimeId: string): Promise<WorkflowSessionSnapshot>;
-  closeSession(runtimeId: string): Promise<void>;
+  /** Close result is authoritative: cleanup errors alone do not prove child exit. */
+  closeSession(runtimeId: string): Promise<WorkflowCloseResult>;
   configureSession?(
     runtimeId: string,
     settings: {
@@ -91,6 +92,10 @@ interface ActiveStep {
   transitionRunId?: string;
   claim?: WorkflowRuntimeOwnershipClaim | undefined;
 }
+
+export type WorkflowCloseResult =
+  | { shutdownConfirmed: true; cleanupError?: unknown }
+  | { shutdownConfirmed: false; error: unknown };
 
 type RuntimeOwnership = { runtimeId: string; active: ActiveStep };
 
@@ -146,6 +151,8 @@ const conditionJudgeSchema = z
 export class WorkflowScheduler {
   private readonly runs = new Map<string, WorkflowRun>();
   private readonly activeByRuntime = new Map<string, ActiveStep>();
+  /** Retains claims/capacity after a close that did not prove child exit. */
+  private readonly closingByRuntime = new Map<string, ActiveStep>();
   private readonly pumping = new Set<string>();
   private readonly mutationVersions = new Map<string, number>();
   private readonly now: () => number;
@@ -209,13 +216,19 @@ export class WorkflowScheduler {
   async handleRuntimeEvent(event: WorkflowRuntimeEvent): Promise<void> {
     const active = this.activeByRuntime.get(event.runtimeId);
     if (active === undefined) {
+      const closing = this.closingByRuntime.get(event.runtimeId);
+      if (event.type === "worker_exit" && closing !== undefined) {
+        this.closingByRuntime.delete(event.runtimeId);
+        closing.claim?.release();
+      }
       if (event.type === "worker_exit") await this.pumpQueuedRuns();
       return;
     }
 
-    // Pi can emit an intermediate error agent_end before its automatic retry.
-    // Keep ownership of the runtime until the authoritative terminal event.
-    if (event.type === "agent_end" && event.willRetry === true) return;
+    // Pi 0.85 agent_end is an intermediate boundary (including non-retry
+    // recovery); only agent_settled can classify a successful final snapshot.
+    if (event.type === "agent_end") return;
+    if (event.type !== "agent_settled" && event.type !== "worker_exit") return;
     active.claim?.markPhase("terminal");
     const ownership: RuntimeOwnership = { runtimeId: event.runtimeId, active };
     const run = await this.getOwnedRun(ownership);
@@ -244,46 +257,13 @@ export class WorkflowScheduler {
         }
       } finally {
         const released = await this.releaseOwnership(ownership);
-        if (released)
-          await this.closeAndReleaseQuietly(event.runtimeId, active);
+        if (released) active.claim?.release();
       }
       await this.pumpQueuedRuns();
       return;
     }
-    if (event.type !== "agent_end") return;
-
-    const status = typeof event.status === "string" ? event.status : undefined;
-    if (status === "error" || status === "aborted") {
-      try {
-        const current = await this.getOwnedRun(ownership);
-        if (current === undefined) return;
-        if (active.kind === "step" && active.stepRunId !== undefined) {
-          await this.finishFailed(
-            current,
-            active.stepRunId,
-            typeof event.error === "string"
-              ? event.error
-              : `Pi agent ended with status: ${status}.`,
-            ownership,
-          );
-        } else if (active.transitionRunId !== undefined) {
-          await this.finishConditionFailed(
-            current,
-            active.transitionRunId,
-            typeof event.error === "string"
-              ? event.error
-              : `Condition judge ended with status: ${status}.`,
-            ownership,
-          );
-        }
-      } finally {
-        const released = await this.releaseOwnership(ownership);
-        if (released)
-          await this.closeAndReleaseQuietly(event.runtimeId, active);
-      }
-      await this.pumpQueuedRuns();
-      return;
-    }
+    // agent_settled has no status payload. Classify the settled snapshot below,
+    // including errors/aborts recorded in its final assistant message.
 
     try {
       const snapshot = await this.dependencies.getSnapshot(event.runtimeId);
@@ -325,11 +305,15 @@ export class WorkflowScheduler {
           }
         }
       } else if (active.stepRunId !== undefined) {
-        if (finalAssistant?.error === true) {
+        if (
+          finalAssistant?.error === true ||
+          !finalAssistant?.content ||
+          !finalAssistant.content.trim()
+        ) {
           await this.finishFailed(
             current,
             active.stepRunId,
-            finalAssistant.errorMessage ?? "Pi returned an assistant error.",
+            finalAssistant?.errorMessage ?? "Pi returned no assistant result.",
             ownership,
           );
         } else {
@@ -760,24 +744,27 @@ export class WorkflowScheduler {
     }
   }
 
-  private async closeQuietly(runtimeId: string): Promise<void> {
-    try {
-      await this.dependencies.closeSession(runtimeId);
-    } catch {
-      // The workflow result is already persisted. A dead worker is reclaimed
-      // by the main runtime event router, so cleanup failure is non-fatal here.
-    }
-  }
-
   private async closeAndReleaseQuietly(
     runtimeId: string,
     owner: { claim?: WorkflowRuntimeOwnershipClaim | undefined },
-  ): Promise<void> {
+  ): Promise<boolean> {
     owner.claim?.markPhase("closing");
+    if ("runId" in owner)
+      this.closingByRuntime.set(runtimeId, owner as ActiveStep);
     try {
-      await this.closeQuietly(runtimeId);
-    } finally {
-      owner.claim?.release();
+      const result = await this.dependencies.closeSession(runtimeId);
+      // Production adapters must return WorkflowCloseResult. Keep historical
+      // in-process fakes compatible while treating real false/throws as live.
+      const confirmed = result?.shutdownConfirmed !== false;
+      if (confirmed) {
+        this.closingByRuntime.delete(runtimeId);
+        owner.claim?.release();
+      }
+      return confirmed;
+    } catch {
+      // An exception is not evidence of exit. Keep the claim and closing slot
+      // until worker_exit confirms it or Retry shutdown attempts another close.
+      return false;
     }
   }
 
@@ -941,6 +928,8 @@ export class WorkflowOccurrenceScheduler {
   private readonly runs = new Map<string, WorkflowRoleRun>();
   /** A runtime is owned by one occurrence; deleting it before mutation makes late events harmless. */
   private readonly active = new Map<string, ActiveOccurrence>();
+  /** Live child claims retained after an unconfirmed close. */
+  private readonly closing = new Map<string, ActiveOccurrence>();
   private readonly now: () => number;
   /** Serialize read-modify-write transitions for each canonical run. */
   private readonly mutationTails = new Map<string, Promise<unknown>>();
@@ -1086,7 +1075,10 @@ export class WorkflowOccurrenceScheduler {
           throw new Error(
             `Workflow run changed before stop: expected revision ${expectedRevision}, found ${run.revision}.`,
           );
-        if (run.status === "stopped") return run;
+        if (run.status === "stopped") {
+          await this.drainClosingRun(runId);
+          return run;
+        }
         await preemptiveClose;
         await this.cancelActiveRun(runId);
         const stopped = await this.save(stopWorkflowRoleRun(run, this.now()));
@@ -1142,24 +1134,34 @@ export class WorkflowOccurrenceScheduler {
       const next = await this.save(
         answerWorkflowHumanOccurrence(run, occurrenceId, value, this.now()),
       );
+      if (next.status === "stopped") await this.finalizeStoppedRun(next.id);
       return this.pump(next.id);
     });
   }
   async handleRuntimeEvent(event: WorkflowRuntimeEvent): Promise<void> {
-    // A worker process exit has the same ownership and failure semantics as an
-    // error end event; completed occurrences are never recreated by this path.
-    if (event.type !== "agent_end" && event.type !== "worker_exit") return;
+    // agent_end is not final in Pi 0.85, even when willRetry is false.
+    if (event.type === "agent_end") return;
+    if (event.type !== "agent_settled" && event.type !== "worker_exit") return;
     const owner = this.active.get(event.runtimeId);
-    if (!owner) return;
-    // Pi may emit an intermediate failed end while retaining this runtime for
-    // automatic retry. Keep ownership so its eventual completion is accepted.
-    if (event.type === "agent_end" && event.willRetry === true) return;
+    if (!owner) {
+      if (event.type === "worker_exit") {
+        const closing = this.closing.get(event.runtimeId);
+        if (closing) {
+          this.closing.delete(event.runtimeId);
+          closing.claim?.release();
+        }
+      }
+      return;
+    }
     owner.claim?.markPhase("terminal");
     this.active.delete(event.runtimeId);
     await this.serialize(owner.runId, async () => {
       try {
         const run = await this.current(owner.runId);
         if (!run) return;
+        // Stop intent is recorded before its serialized mutation. A terminal
+        // event that was accepted earlier must not commit/reroute ahead of it.
+        if (this.hasStopIntent(run)) return;
         const occurrence = run.occurrences.find(
           (item) => item.id === owner.occurrenceId,
         );
@@ -1169,11 +1171,7 @@ export class WorkflowOccurrenceScheduler {
           occurrence.status !== "running"
         )
           return;
-        if (
-          event.type === "worker_exit" ||
-          event.status === "error" ||
-          event.status === "aborted"
-        ) {
+        if (event.type === "worker_exit") {
           await this.save(
             failWorkflowOccurrence(
               run,
@@ -1200,7 +1198,7 @@ export class WorkflowOccurrenceScheduler {
           );
           return;
         }
-        if (!answer?.content || answer.error) {
+        if (!answer?.content || !answer.content.trim() || answer.error) {
           await this.save(
             failWorkflowOccurrence(
               run,
@@ -1263,7 +1261,11 @@ export class WorkflowOccurrenceScheduler {
             ),
           );
       } finally {
-        await this.closeAndReleaseQuietly(event.runtimeId, owner);
+        const finalRun = await this.current(owner.runId);
+        if (finalRun?.status === "stopped")
+          await this.finalizeStoppedRun(owner.runId, event.runtimeId);
+        if (event.type === "worker_exit") owner.claim?.release();
+        else await this.closeAndReleaseQuietly(event.runtimeId, owner);
         await this.pump(owner.runId);
       }
     });
@@ -1305,6 +1307,29 @@ export class WorkflowOccurrenceScheduler {
     );
     for (const [runtimeId, owner] of owned) {
       await this.closeActiveRuntime(runtimeId, owner);
+    }
+  }
+
+  /** Runs inside the current mutation; never calls public stop()/serialize(). */
+  private async finalizeStoppedRun(
+    runId: string,
+    sourceRuntimeId?: string,
+  ): Promise<void> {
+    const siblings = [...this.active.entries()].filter(
+      ([runtimeId, owner]) =>
+        runtimeId !== sourceRuntimeId && owner.runId === runId,
+    );
+    // Remove ownership before the first await so queued sibling events cannot
+    // route new work after the stopped transition has linearized.
+    for (const [runtimeId] of siblings) this.active.delete(runtimeId);
+    for (const [runtimeId, owner] of siblings)
+      await this.closeAndReleaseQuietly(runtimeId, owner);
+  }
+
+  private async drainClosingRun(runId: string): Promise<void> {
+    for (const [runtimeId, owner] of [...this.closing.entries()]) {
+      if (owner.runId === runId)
+        await this.closeAndReleaseQuietly(runtimeId, owner);
     }
   }
   private async closeActiveRuntime(
@@ -1636,23 +1661,24 @@ export class WorkflowOccurrenceScheduler {
     this.lifecycleQueued.clear();
   }
 
-  private async closeQuietly(runtimeId: string): Promise<void> {
-    try {
-      await this.dependencies.closeSession(runtimeId);
-    } catch {
-      /* already closed */
-    }
-  }
-
   private async closeAndReleaseQuietly(
     runtimeId: string,
     owner: { claim?: WorkflowRuntimeOwnershipClaim | undefined },
-  ): Promise<void> {
+  ): Promise<boolean> {
     owner.claim?.markPhase("closing");
+    if ("runId" in owner)
+      this.closing.set(runtimeId, owner as ActiveOccurrence);
     try {
-      await this.closeQuietly(runtimeId);
-    } finally {
-      owner.claim?.release();
+      const result = await this.dependencies.closeSession(runtimeId);
+      const confirmed = result?.shutdownConfirmed !== false;
+      if (confirmed) {
+        this.closing.delete(runtimeId);
+        owner.claim?.release();
+      }
+      return confirmed;
+    } catch {
+      // Keep live ownership on cleanup/close failure until worker_exit.
+      return false;
     }
   }
 }

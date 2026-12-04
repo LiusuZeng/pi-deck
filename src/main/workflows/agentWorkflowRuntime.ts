@@ -1108,13 +1108,17 @@ function isNonFatalFanoutAnyFailure(
 }
 function derive(run: WorkflowRoleRun, now: number): WorkflowRoleRun {
   if (run.status === "stopped") return run;
+  // A graph-directed stop is the same logical cancellation boundary as an
+  // explicit Stop. Preserve the source's completed output/history, but cancel
+  // every remaining executable or Human occurrence and clear process-local
+  // runtime ids. Other business end labels intentionally keep their semantics.
   if (run.terminalOutcome === "stopped")
-    return workflowRoleRunSchema.parse({
-      ...run,
-      status: "stopped",
-      updatedAtMs: now,
-      completedAtMs: run.completedAtMs ?? now,
-    });
+    return workflowRoleRunSchema.parse(
+      stopWorkflowRoleRun(
+        { ...run, status: "waiting", completedAtMs: run.completedAtMs },
+        now,
+      ),
+    );
   const status = run.occurrences.some(
     (item) =>
       item.status === "failed" && !isNonFatalFanoutAnyFailure(run, item),

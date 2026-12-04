@@ -1583,6 +1583,84 @@ describe("agentWorkflow occurrence runtime", () => {
       terminalOutcome: "stopped",
     });
   });
+  it("cancels every residual occurrence for graph-directed stopped only", () => {
+    const definition: WorkflowRoleDefinition = {
+      ...base,
+      entryNodeId: ids.worker,
+      nodes: [
+        {
+          id: ids.worker,
+          name: "Stopping worker",
+          role: "worker",
+          config: { instructions: "stop" },
+        },
+        {
+          id: ids.c,
+          name: "Sibling worker",
+          role: "worker",
+          config: { instructions: "sibling" },
+        },
+        {
+          id: ids.after,
+          name: "Sibling human",
+          role: "human",
+          config: { interaction: "input", prompt: "approve" },
+        },
+      ],
+      relationships: [
+        { id: ids.plan, from: ids.worker, to: { nodeId: ids.c } },
+        { id: ids.review, from: ids.worker, to: { nodeId: ids.after } },
+        { id: ids.end, from: ids.worker, to: { end: "stopped" } },
+      ],
+    };
+    let run = createWorkflowRoleRun(definition, "workspace", {}, 1);
+    const source = run.occurrences[0]!;
+    run = {
+      ...run,
+      occurrences: [
+        source,
+        {
+          ...source,
+          id: ids.c,
+          nodeId: ids.c,
+          status: "running",
+          runtimeId: "sibling-runtime",
+        },
+        {
+          ...source,
+          id: ids.after,
+          nodeId: ids.after,
+          role: "human",
+          status: "waitingHuman",
+        },
+      ],
+    };
+    run = startWorkflowOccurrence(
+      run,
+      source.id,
+      "source-runtime",
+      "session",
+      2,
+    );
+    run = completeWorkflowOccurrence(run, source.id, "source output", 3);
+    expect(run.status).toBe("stopped");
+    expect(run.occurrences.find((item) => item.id === source.id)).toMatchObject(
+      {
+        status: "completed",
+        output: "source output",
+      },
+    );
+    expect(run.occurrences.filter((item) => item.id !== source.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: ids.c, status: "cancelled" }),
+        expect.objectContaining({ id: ids.after, status: "cancelled" }),
+      ]),
+    );
+    expect(
+      run.occurrences.find((item) => item.id === ids.c),
+    ).not.toHaveProperty("runtimeId");
+  });
+
   it("uses boolean deciders and records each bounded loop occurrence", () => {
     const definition: WorkflowRoleDefinition = {
       ...base,

@@ -333,6 +333,7 @@ import {
   WorkflowOccurrenceScheduler,
   WorkflowScheduler,
   type WorkflowRuntimeEvent,
+  type WorkflowCloseResult,
 } from "./workflows/workflowScheduler.js";
 import {
   AttachmentSelectionStore,
@@ -2825,12 +2826,7 @@ function createWorkflowScheduler(
         messages: snapshot.messages,
       };
     },
-    closeSession: async (runtimeId) => {
-      const adapter = chatAdapter;
-      if (adapter !== undefined && adapter.hasRuntime(runtimeId)) {
-        await closeAttachedChatRuntime(adapter, runtimeId);
-      }
-    },
+    closeSession: async (runtimeId) => closeWorkflowAttachedRuntime(runtimeId),
     configureSession: async (runtimeId, settings) => {
       const adapter = chatAdapter;
       if (adapter === undefined || !adapter.hasRuntime(runtimeId)) {
@@ -2941,12 +2937,7 @@ function createWorkflowOccurrenceScheduler(
         messages: snapshot.messages,
       };
     },
-    closeSession: async (runtimeId) => {
-      const adapter = chatAdapter;
-      if (adapter !== undefined && adapter.hasRuntime(runtimeId)) {
-        await closeAttachedChatRuntime(adapter, runtimeId);
-      }
-    },
+    closeSession: async (runtimeId) => closeWorkflowAttachedRuntime(runtimeId),
     configureSession: async (runtimeId, settings) => {
       const adapter = chatAdapter;
       if (adapter === undefined || !adapter.hasRuntime(runtimeId)) {
@@ -4537,6 +4528,28 @@ function resolveActiveChatRuntimeId(
   throw new Error(
     `Chat runtime is no longer attached: ${requestedRuntimeId}. Reopen the saved session or create a new session.`,
   );
+}
+
+/** Scheduler-only close proof. A cleanup exception is diagnostic, not exit proof. */
+async function closeWorkflowAttachedRuntime(
+  runtimeId: string,
+): Promise<WorkflowCloseResult> {
+  const adapter = chatAdapter;
+  if (adapter === undefined || !adapter.hasRuntime(runtimeId))
+    return { shutdownConfirmed: true };
+  try {
+    await closeAttachedChatRuntime(adapter, runtimeId);
+    return !adapter.hasRuntime(runtimeId)
+      ? { shutdownConfirmed: true }
+      : {
+          shutdownConfirmed: false,
+          error: new Error("Pi runtime remains attached after close."),
+        };
+  } catch (error) {
+    if (!adapter.hasRuntime(runtimeId))
+      return { shutdownConfirmed: true, cleanupError: error };
+    return { shutdownConfirmed: false, error };
+  }
 }
 
 async function closeAttachedChatRuntime(

@@ -234,6 +234,53 @@ const lifecycleDefinition: AgentWorkflowDefinition = {
   ],
 };
 
+const graphStoppedSiblingDefinition: AgentWorkflowDefinition = {
+  format: "pi-deck.agent-workflow",
+  schemaVersion: 2,
+  id: "00000000-0000-4000-8000-000000000701",
+  revision: 1,
+  name: "Stopped sibling drain",
+  inputs: [],
+  entryNodeId: "00000000-0000-4000-8000-000000000702",
+  nodes: [
+    {
+      id: "00000000-0000-4000-8000-000000000702",
+      name: "Entry",
+      role: "worker",
+      config: { instructions: "entry" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000703",
+      name: "Stop",
+      role: "worker",
+      config: { instructions: "stop" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000704",
+      name: "Sibling",
+      role: "worker",
+      config: { instructions: "sibling" },
+    },
+  ],
+  relationships: [
+    {
+      id: "00000000-0000-4000-8000-000000000705",
+      from: "00000000-0000-4000-8000-000000000702",
+      to: { nodeId: "00000000-0000-4000-8000-000000000703" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000706",
+      from: "00000000-0000-4000-8000-000000000702",
+      to: { nodeId: "00000000-0000-4000-8000-000000000704" },
+    },
+    {
+      id: "00000000-0000-4000-8000-000000000707",
+      from: "00000000-0000-4000-8000-000000000703",
+      to: { end: "stopped" },
+    },
+  ],
+};
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -524,7 +571,7 @@ describe("WorkflowScheduler", () => {
     });
     await fixture.scheduler.schedule(run);
     await fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
@@ -608,7 +655,7 @@ describe("WorkflowScheduler", () => {
 
     await scheduler.schedule(run);
     await scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
@@ -662,7 +709,10 @@ describe("WorkflowScheduler", () => {
       getSnapshot: async () => snapshot("runtime-shutdown", ""),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
-        throw new Error("adapter close failed");
+        return {
+          shutdownConfirmed: false,
+          error: new Error("adapter close failed"),
+        };
       },
       persist: async (run) => {
         persisted.push(run);
@@ -686,8 +736,14 @@ describe("WorkflowScheduler", () => {
       error: "Pi Deck shut down before the workflow step completed.",
     });
     expect(closed).toEqual(["runtime-shutdown"]);
-    expect(releases).toBe(1);
+    // Close rejection does not prove the child is gone.
+    expect(releases).toBe(0);
     expect(phases).toEqual(["closing"]);
+    await scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "runtime-shutdown",
+    });
+    expect(releases).toBe(1);
   });
 
   it("persists a bounded transcript from the completed Pi snapshot", async () => {
@@ -708,7 +764,7 @@ describe("WorkflowScheduler", () => {
     });
 
     await fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
@@ -815,7 +871,7 @@ describe("WorkflowScheduler", () => {
     await Promise.all([
       fixture.scheduler.update(stopped),
       fixture.scheduler.handleRuntimeEvent({
-        type: "agent_end",
+        type: "agent_settled",
         runtimeId: "runtime-1",
         status: "completed",
       }),
@@ -860,7 +916,7 @@ describe("WorkflowScheduler", () => {
     });
     await fixture.scheduler.schedule(run);
     await fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
@@ -883,7 +939,7 @@ describe("WorkflowScheduler", () => {
     });
     await fixture.scheduler.schedule(run);
     const completion = fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
@@ -913,12 +969,12 @@ describe("WorkflowScheduler", () => {
     });
     await fixture.scheduler.schedule(run);
     await fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
     await fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-2",
       status: "completed",
     });
@@ -945,12 +1001,12 @@ describe("WorkflowScheduler", () => {
     });
     await fixture.scheduler.schedule(run);
     await fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
     await fixture.scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-2",
       status: "completed",
     });
@@ -960,6 +1016,52 @@ describe("WorkflowScheduler", () => {
     expect(
       latest.stepRuns.find((step) => step.templateStepId === "yes")?.status,
     ).toBe("waiting");
+  });
+});
+
+describe("WorkflowScheduler authoritative settlement", () => {
+  it("ignores a non-retry agent_end until agent_settled snapshots the final answer", async () => {
+    const fixture = setup();
+    const run = createWorkflowRun({
+      template,
+      workspaceId: "workspace",
+      inputs: {},
+      now: 1,
+    });
+    await fixture.scheduler.schedule(run);
+    fixture.sessions.set("runtime-1", {
+      ...fixture.sessions.get("runtime-1")!,
+      messages: [{ role: "assistant", content: "INTERMEDIATE ANSWER" }],
+    });
+    await fixture.scheduler.handleRuntimeEvent({
+      type: "agent_end",
+      runtimeId: "runtime-1",
+      willRetry: false,
+      status: "error",
+      error: "intermediate overflow recovery",
+    });
+    expect(fixture.closed).toEqual([]);
+    expect(fixture.prompts).toEqual(["first prompt"]);
+    fixture.sessions.set("runtime-1", {
+      ...fixture.sessions.get("runtime-1")!,
+      messages: [{ role: "assistant", content: "FINAL SETTLED ANSWER" }],
+    });
+    await fixture.scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "runtime-1",
+    });
+    expect(fixture.closed).toEqual(["runtime-1"]);
+    expect(fixture.prompts).toEqual(["first prompt", "FINAL SETTLED ANSWER"]);
+    expect(
+      fixture.persisted.some((item) =>
+        item.stepRuns.some(
+          (step) => step.finalAnswer === "INTERMEDIATE ANSWER",
+        ),
+      ),
+    ).toBe(false);
+    expect(fixture.persisted.at(-1)?.stepRuns[0]?.finalAnswer).toBe(
+      "FINAL SETTLED ANSWER",
+    );
   });
 });
 
@@ -1043,7 +1145,7 @@ describe("WorkflowOccurrenceScheduler Stop during automatic launch", () => {
 
     await scheduler.schedule(persisted);
     const advance = scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
@@ -1154,7 +1256,7 @@ describe("WorkflowOccurrenceScheduler Stop during automatic launch", () => {
 
     await scheduler.schedule(persisted);
     const advance = scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-1",
       status: "completed",
     });
@@ -1314,7 +1416,7 @@ describe("WorkflowOccurrenceScheduler retry after Stop", () => {
     expect(closed).toEqual(["runtime-1"]);
 
     await scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-2",
       status: "completed",
     });
@@ -1634,6 +1736,128 @@ describe("WorkflowOccurrenceScheduler Stop and Human Answer races", () => {
   });
 });
 
+describe("WorkflowOccurrenceScheduler authoritative settlement", () => {
+  it("keeps a canonical Worker running through agent_end and completes from settled output", async () => {
+    let persisted = createWorkflowRoleRun(
+      lifecycleDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const closed: string[] = [];
+    let messages = [{ role: "assistant", content: "intermediate" }];
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async () => ({
+        runtimeId: "settled-runtime",
+        state: { sessionFile: "/tmp/settled.jsonl" },
+        messages: [],
+      }),
+      prompt: async () => undefined,
+      getSnapshot: async (runtimeId) => ({ runtimeId, state: {}, messages }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        persisted = run;
+        return run;
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+    await scheduler.schedule(persisted);
+    await scheduler.handleRuntimeEvent({
+      type: "agent_end",
+      runtimeId: "settled-runtime",
+      willRetry: false,
+    });
+    expect(persisted.occurrences[0]).toMatchObject({ status: "running" });
+    expect(closed).toEqual([]);
+    messages = [{ role: "assistant", content: "settled final" }];
+    await scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "settled-runtime",
+    });
+    expect(persisted.occurrences[0]).toMatchObject({
+      status: "completed",
+      output: "settled final",
+    });
+    expect(closed).toEqual(["settled-runtime"]);
+  });
+
+  it("persists graph stop then drains a concurrently owned sibling exactly once", async () => {
+    let persisted = createWorkflowRoleRun(
+      graphStoppedSiblingDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    const closed: string[] = [];
+    let nextRuntime = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async () => {
+        nextRuntime += 1;
+        return {
+          runtimeId: `graph-runtime-${nextRuntime}`,
+          state: { sessionFile: `/tmp/graph-${nextRuntime}.jsonl` },
+          messages: [],
+        };
+      },
+      prompt: async () => undefined,
+      getSnapshot: async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [
+          {
+            role: "assistant",
+            content: runtimeId === "graph-runtime-1" ? "entry" : "stop",
+          },
+        ],
+      }),
+      closeSession: async (runtimeId) => {
+        closed.push(runtimeId);
+      },
+      getRun: async () => structuredClone(persisted),
+      persist: async (run) => {
+        persisted = run;
+        return run;
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+    await scheduler.schedule(persisted);
+    await scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "graph-runtime-1",
+    });
+    expect(
+      persisted.occurrences.filter((item) => item.status === "running"),
+    ).toHaveLength(2);
+    await scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "graph-runtime-2",
+    });
+    expect(persisted.status).toBe("stopped");
+    expect(
+      persisted.occurrences.find(
+        (item) => item.runtimeId === "graph-runtime-3",
+      ),
+    ).toBeUndefined();
+    expect(closed).toEqual(
+      expect.arrayContaining([
+        "graph-runtime-1",
+        "graph-runtime-2",
+        "graph-runtime-3",
+      ]),
+    );
+    await scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "graph-runtime-3",
+    });
+    expect(closed.filter((id) => id === "graph-runtime-3")).toHaveLength(1);
+  });
+});
+
 describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
   it("refuses scheduler retry admission for an unresolved explicit join before creating a session", async () => {
     let persisted = createWorkflowRoleRun(
@@ -1755,7 +1979,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
 
     await scheduler.schedule(run);
     await scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-owned",
       status: "completed",
     });
@@ -1807,7 +2031,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
 
     await scheduler.schedule(persisted);
     await scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-decision",
       status: "completed",
     });
@@ -1821,7 +2045,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
     expect(closed).toEqual(["runtime-decision"]);
   });
 
-  it("turns whitespace binding routing failures into one durable occurrence failure", async () => {
+  it("rejects whitespace settled output before it can route a bound child", async () => {
     let persisted = createWorkflowRoleRun(
       bindingFailureDefinition,
       "workspace",
@@ -1878,7 +2102,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
 
     await scheduler.schedule(persisted);
     await scheduler.handleRuntimeEvent({
-      type: "agent_end",
+      type: "agent_settled",
       runtimeId: "runtime-binding",
       status: "completed",
     });
@@ -1887,7 +2111,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
     expect(persisted).toMatchObject({ status: "needsAttention" });
     expect(persisted.occurrences[0]).toMatchObject({
       status: "failed",
-      error: expect.stringContaining("produced no final output"),
+      error: "Pi returned no assistant result.",
     });
     expect(persisted.occurrences).toHaveLength(1);
     expect(closed).toEqual(["runtime-binding"]);
@@ -1951,7 +2175,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
     await scheduler.schedule(persisted);
     await expect(
       scheduler.handleRuntimeEvent({
-        type: "agent_end",
+        type: "agent_settled",
         runtimeId: "runtime-persist",
         status: "completed",
       }),
@@ -2008,7 +2232,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
     await scheduler.schedule(persisted);
     await expect(
       scheduler.handleRuntimeEvent({
-        type: "agent_end",
+        type: "agent_settled",
         runtimeId: "runtime-emit",
         status: "completed",
       }),
@@ -2107,14 +2331,15 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       runtimeId: "runtime-start-1",
     });
     expect(persisted.occurrences[0]).toMatchObject({ status: "failed" });
-    expect(closed).toEqual(["runtime-start-1"]);
+    // worker_exit is proof of shutdown, so do not issue another close.
+    expect(closed).toEqual([]);
     expect(releases).toBe(1);
     // A duplicate exit no longer has an owner and must not double-close it.
     await scheduler.handleRuntimeEvent({
       type: "worker_exit",
       runtimeId: "runtime-start-1",
     });
-    expect(closed).toEqual(["runtime-start-1"]);
+    expect(closed).toEqual([]);
 
     await scheduler.retry(
       persisted.id,
@@ -2126,7 +2351,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       type: "worker_exit",
       runtimeId: "runtime-start-2",
     });
-    expect(closed).toEqual(["runtime-start-1", "runtime-start-2"]);
+    expect(closed).toEqual([]);
     expect(releases).toBe(2);
   });
 
@@ -2200,7 +2425,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
     // The durable running record is not falsely rewritten in memory after the
     // rejected compensating write, but its runtime ownership is still released.
     expect(persisted.occurrences[0]).toMatchObject({ status: "running" });
-    expect(closed).toEqual(["runtime-start-persist"]);
+    expect(closed).toEqual([]);
     expect(releases).toBe(1);
   });
 
@@ -2239,7 +2464,10 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       getSnapshot: async (runtimeId) => snapshot(runtimeId, ""),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
-        throw new Error("adapter close failed");
+        return {
+          shutdownConfirmed: false,
+          error: new Error("adapter close failed"),
+        };
       },
       persist: async (run) => {
         persisted.push(run);
@@ -2258,8 +2486,14 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       error: "Pi Deck reset before the workflow occurrence completed.",
     });
     expect(closed).toEqual(["runtime-shutdown"]);
-    expect(releases).toBe(1);
+    // Close rejection keeps the runtime ownership claim until worker_exit.
+    expect(releases).toBe(0);
     expect(phases).toEqual(["closing"]);
+    await scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "runtime-shutdown",
+    });
+    expect(releases).toBe(1);
   });
 
   it("reschedules a lifecycle-conflict occurrence when the workspace is released", async () => {

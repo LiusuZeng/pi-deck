@@ -82,7 +82,7 @@ describe("Daily North America Heat Check canonical execution", () => {
       )!;
       messages.set(occurrence.runtimeId!, output);
       await scheduler.handleRuntimeEvent({
-        type: "agent_end",
+        type: "agent_settled",
         runtimeId: occurrence.runtimeId!,
         status: "completed",
       });
@@ -196,7 +196,7 @@ describe("Daily North America Heat Check canonical execution", () => {
     await Promise.all(
       ["runtime-1", "runtime-2"].map((runtimeId) =>
         scheduler.handleRuntimeEvent({
-          type: "agent_end",
+          type: "agent_settled",
           runtimeId,
           status: "completed",
         }),
@@ -205,7 +205,7 @@ describe("Daily North America Heat Check canonical execution", () => {
     await Promise.all(
       ["runtime-3", "runtime-4"].map((runtimeId) =>
         scheduler.handleRuntimeEvent({
-          type: "agent_end",
+          type: "agent_settled",
           runtimeId,
           status: "completed",
         }),
