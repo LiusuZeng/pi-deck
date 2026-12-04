@@ -10,7 +10,7 @@ Pi Deck is a Pi coding-agent GUI that gives Pi a dedicated desktop control plane
 
 > **Status:** Pi Deck is an active, pre-release personal MVP. It currently runs from source and targets macOS.
 >
-> **Release information:** The v0.6.6 source update is dated 2026-12-04: [release notes](docs/reviews/v0.6.6-github-release-notes.md) · [readiness](docs/reviews/v0.6.6-release-readiness.md) · [published releases](https://github.com/LiusuZeng/pi-deck/releases). It is not yet a validated, tagged, or published release; a source-tree version alone does not establish any of those states.
+> **Release information:** The v0.6.6 source update is dated 2026-12-04: [release notes](docs/reviews/v0.6.6-github-release-notes.md) · [readiness](docs/reviews/v0.6.6-release-readiness.md) · [published releases](https://github.com/LiusuZeng/pi-deck/releases). A source-tree version alone does not establish validation, tagging, or publication; consult the published release and its exact-candidate evidence.
 
 ## At a glance
 

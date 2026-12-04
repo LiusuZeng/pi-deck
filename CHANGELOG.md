@@ -36,8 +36,9 @@ source changes, not publication or final-candidate certification; see the
 
 ### Fixed
 
-- Kept Work discovery visibly pending for the current workspace/project scan;
-  superseded or unmounted scans cannot settle a newer view with stale results
+- Settled Work loading when the current workspace/project scan completes,
+  including after navigation supersedes bootstrap; stale or unmounted scans
+  cannot overwrite or settle a newer view
   ([#254](https://github.com/LiusuZeng/pi-deck/pull/254)).
 - On restart, remove stale workspace/project references left by a failed native
   session fork while retaining the target file and its durable reservation for
@@ -76,8 +77,8 @@ source changes, not publication or final-candidate certification; see the
 
 ### Tests
 
-- Synchronized the auth-repair E2E reopen assertion with the existing pending
-  state; this test-only change does not alter application behavior
+- Made the auth-repair E2E wait for the completed UI reopen and re-enabled
+  recovery control before direct IPC inspection; application behavior is unchanged
   ([#266](https://github.com/LiusuZeng/pi-deck/pull/266)).
 - Added regression coverage for draft ownership/editing, workflow joins and
   exception safety, configuration ordering, capped metadata, Outputs navigation,

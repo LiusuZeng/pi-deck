@@ -112,13 +112,13 @@
     },
     {
       "decision": "github_prerelease_and_latest_flags",
-      "status": "pending_final_candidate_validation_and_explicit_publication_approval",
+      "status": "release_requested_with_non_prerelease_latest_defaults_2026-12-03_all_gates_required",
       "proposed_prerelease": false,
       "proposed_latest_on_publication": true
     },
     {
       "decision": "tag_and_publication_approval",
-      "status": "pending_all_validation_gates"
+      "status": "release_requested_2026-12-03_all_validation_gates_required"
     }
   ],
   "distribution": {
