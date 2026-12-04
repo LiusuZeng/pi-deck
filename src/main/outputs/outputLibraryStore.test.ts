@@ -37,6 +37,14 @@ function source() {
   return { kind: "normal-parent" as const, runtimeId: "parent-runtime" };
 }
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
 describe("OutputLibraryStore Slice-0 publication protocol", () => {
   it("commits a complete multi-file package and replays the same receipt", async () => {
     const { store, sources, library } = await fixture();
@@ -110,6 +118,654 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
         ],
       }),
     ).rejects.toThrow("injected receipt failure");
+    expect(await store.recoverAttempt(attempt.attemptId)).toMatchObject({
+      outputId: attempt.target.outputId,
+      displayNumber: 1,
+    });
+  });
+
+  it("acknowledges an old committed receipt before a later new-output revision advances", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const first = await store.createAttempt({ workspaceId, source: source() });
+    const crashing = new OutputLibraryStore(library, () => 100, {
+      afterCommitBeforeReceipt: () => {
+        throw new Error("receipt boundary");
+      },
+    });
+    await expect(
+      crashing.publish({
+        attemptId: first.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("receipt boundary");
+    const firstHead = JSON.parse(
+      await fs.readFile(
+        path.join(library, "outputs", first.target.outputId, "output.json"),
+        "utf8",
+      ),
+    ) as { currentRevisionId: string };
+    const later = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.target.outputId,
+        expectedRevisionId: firstHead.currentRevisionId,
+      },
+    });
+    const laterReceipt = await store.publish({
+      attemptId: later.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    expect(await store.recoverAttempt(first.attemptId)).toEqual({
+      outputId: first.target.outputId,
+      revisionId: firstHead.currentRevisionId,
+      displayNumber: 1,
+    });
+    expect(
+      (await store.describeCurrent(first.target.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(laterReceipt.revisionId);
+  });
+
+  it("lets another store finalize a failed locked publisher before advancing", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const first = await store.createAttempt({ workspaceId, source: source() });
+    const entered = deferred();
+    const release = deferred();
+    const crashing = new OutputLibraryStore(library, () => 100, {
+      afterCommitBeforeReceipt: async () => {
+        entered.resolve();
+        await release.promise;
+        throw new Error("receipt boundary");
+      },
+    });
+    const firstPublish = crashing.publish({
+      attemptId: first.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    await entered.promise;
+    const firstHead = JSON.parse(
+      await fs.readFile(
+        path.join(library, "outputs", first.target.outputId, "output.json"),
+        "utf8",
+      ),
+    ) as { currentRevisionId: string };
+    const later = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.target.outputId,
+        expectedRevisionId: firstHead.currentRevisionId,
+      },
+    });
+    const laterStore = new OutputLibraryStore(library, () => 101);
+    const laterPublish = laterStore.publish({
+      attemptId: later.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    release.resolve();
+    await expect(firstPublish).rejects.toThrow("receipt boundary");
+    const latest = await laterPublish;
+    expect(await store.recoverAttempt(first.attemptId)).toEqual({
+      outputId: first.target.outputId,
+      revisionId: firstHead.currentRevisionId,
+      displayNumber: 1,
+    });
+    expect(
+      (await store.describeCurrent(first.target.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(latest.revisionId);
+  });
+
+  it("keeps a delayed revision receipt after a newer revision advances", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const delayed = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const crashing = new OutputLibraryStore(library, () => 101, {
+      afterCommitBeforeReceipt: () => {
+        throw new Error("receipt boundary");
+      },
+    });
+    await expect(
+      crashing.publish({
+        attemptId: delayed.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("receipt boundary");
+    const delayedHead = JSON.parse(
+      await fs.readFile(
+        path.join(library, "outputs", first.outputId, "output.json"),
+        "utf8",
+      ),
+    ) as { currentRevisionId: string };
+    const later = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: delayedHead.currentRevisionId,
+      },
+    });
+    const latest = await store.publish({
+      attemptId: later.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    expect(await store.recoverAttempt(delayed.attemptId)).toEqual({
+      outputId: first.outputId,
+      revisionId: delayedHead.currentRevisionId,
+      displayNumber: 2,
+    });
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(latest.revisionId);
+  });
+
+  it("retains a candidate when installation fails before its pointer can commit", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const pending = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const interrupted = new OutputLibraryStore(library, () => 101, {
+      beforeRevisionInstall: () => {
+        throw new Error("before install");
+      },
+    });
+    await expect(
+      interrupted.publish({
+        attemptId: pending.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("before install");
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(first.revisionId);
+    expect(await store.recoverAttempt(pending.attemptId)).toBeUndefined();
+  });
+
+  it("does not acknowledge an installed pre-pointer candidate after another revision wins", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const prepared = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const interrupted = new OutputLibraryStore(library, () => 101, {
+      afterRevisionInstallBeforePointer: () => {
+        throw new Error("before pointer");
+      },
+    });
+    await expect(
+      interrupted.publish({
+        attemptId: prepared.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("before pointer");
+    const winner = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const winnerReceipt = await store.publish({
+      attemptId: winner.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    await expect(store.recoverAttempt(prepared.attemptId)).rejects.toThrow(
+      "recovery is unresolved",
+    );
+    await expect(
+      store.publish({
+        attemptId: prepared.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("recovery is unresolved");
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(winnerReceipt.revisionId);
+    expect(
+      JSON.parse(
+        await fs.readFile(
+          path.join(library, ".staging", prepared.attemptId, "attempt.json"),
+          "utf8",
+        ),
+      ),
+    ).toMatchObject({ state: "preparing" });
+  });
+
+  it("fails closed when the prior head cannot be acknowledged", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    await fs.rm(
+      path.join(library, ".staging", initial.attemptId, "attempt.json"),
+    );
+    const later = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    await expect(
+      store.publish({
+        attemptId: later.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("Head acknowledgement unresolved");
+    await expect(
+      store.readCurrentPrimaryText(first.outputId, workspaceId, 1024),
+    ).resolves.toMatchObject({ content: "durable report\n" });
+  });
+
+  it("fails closed for corrupt or mismatched head acknowledgement metadata", async () => {
+    for (const mutation of ["malformed", "workspace", "receipt"] as const) {
+      const { store, sources, library } = await fixture();
+      const workspaceId = randomUUID();
+      const initial = await store.createAttempt({
+        workspaceId,
+        source: source(),
+      });
+      const first = await store.publish({
+        attemptId: initial.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      });
+      const attemptPath = path.join(
+        library,
+        ".staging",
+        initial.attemptId,
+        "attempt.json",
+      );
+      if (mutation === "malformed") {
+        await fs.writeFile(attemptPath, "not json\n");
+      } else {
+        const record = JSON.parse(await fs.readFile(attemptPath, "utf8")) as {
+          workspaceId: string;
+          receipt: { revisionId: string };
+        };
+        if (mutation === "workspace") record.workspaceId = randomUUID();
+        else record.receipt.revisionId = randomUUID();
+        await fs.writeFile(attemptPath, `${JSON.stringify(record)}\n`);
+      }
+      const otherStore = new OutputLibraryStore(library, () => 101);
+      const later = await otherStore.createAttempt({
+        workspaceId,
+        source: source(),
+        target: {
+          outputId: first.outputId,
+          expectedRevisionId: first.revisionId,
+        },
+      });
+      await expect(
+        otherStore.publish({
+          attemptId: later.attemptId,
+          title: "Report",
+          primaryFile: "report.md",
+          files: [
+            {
+              sourcePath: path.join(sources, "report.md"),
+              relativePath: "report.md",
+            },
+          ],
+        }),
+      ).rejects.toThrow("Head acknowledgement unresolved");
+      expect(
+        (await store.describeCurrent(first.outputId, workspaceId)).revision
+          .revisionId,
+      ).toBe(first.revisionId);
+    }
+  });
+
+  it("blocks advancement when writing the prior head receipt fails", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    // Simulate an old committed head whose acknowledgement was never written.
+    const attemptPath = path.join(
+      library,
+      ".staging",
+      initial.attemptId,
+      "attempt.json",
+    );
+    const unacknowledged = JSON.parse(
+      await fs.readFile(attemptPath, "utf8"),
+    ) as Record<string, unknown>;
+    delete unacknowledged.receipt;
+    unacknowledged.state = "preparing";
+    await fs.writeFile(attemptPath, `${JSON.stringify(unacknowledged)}\n`);
+    const later = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const failing = new OutputLibraryStore(library, () => 101, {
+      beforeHeadReceiptFinalization: () => {
+        throw new Error("disk full");
+      },
+    });
+    await expect(
+      failing.publish({
+        attemptId: later.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("Head acknowledgement unresolved");
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(first.revisionId);
+  });
+
+  it("uses isolated invocation scratch and converges same-attempt publishers", async () => {
+    const { store, sources, library } = await fixture();
+    const attempt = await store.createAttempt({
+      workspaceId: randomUUID(),
+      source: source(),
+    });
+    const bothStaged = deferred();
+    const release = deferred();
+    let staged = 0;
+    const afterStagingBeforeLock = async () => {
+      staged += 1;
+      if (staged === 2) bothStaged.resolve();
+      await release.promise;
+    };
+    const firstStore = new OutputLibraryStore(library, () => 100, {
+      afterStagingBeforeLock,
+    });
+    const otherStore = new OutputLibraryStore(library, () => 101, {
+      afterStagingBeforeLock,
+    });
+    const input = {
+      attemptId: attempt.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    };
+    const first = firstStore.publish(input);
+    const second = otherStore.publish(input);
+    await bothStaged.promise;
+    expect(
+      await fs.readdir(
+        path.join(library, ".staging", attempt.attemptId, "invocations"),
+      ),
+    ).toHaveLength(2);
+    release.resolve();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toEqual(b);
+  });
+
+  it("acknowledges a pointer that reported failure after its rename", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const pending = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const uncertain = new OutputLibraryStore(library, () => 101, {
+      afterPointerWriteAfterRename: () => {
+        throw new Error("pointer result uncertain");
+      },
+    });
+    await expect(
+      uncertain.publish({
+        attemptId: pending.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("pointer result uncertain");
+    const receipt = await store.recoverAttempt(pending.attemptId);
+    expect(receipt?.displayNumber).toBe(2);
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(receipt?.revisionId);
+  });
+
+  it("recovers a new output whose package rename reported failure", async () => {
+    const { store, sources, library } = await fixture();
+    const attempt = await store.createAttempt({
+      workspaceId: randomUUID(),
+      source: source(),
+    });
+    const uncertain = new OutputLibraryStore(library, () => 100, {
+      afterPointerWriteAfterRename: () => {
+        throw new Error("package rename uncertain");
+      },
+    });
+    await expect(
+      uncertain.publish({
+        attemptId: attempt.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      }),
+    ).rejects.toThrow("package rename uncertain");
     expect(await store.recoverAttempt(attempt.attemptId)).toMatchObject({
       outputId: attempt.target.outputId,
       displayNumber: 1,
@@ -329,9 +985,11 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
         files: [{ sourcePath: oversized, relativePath: "large.bin" }],
       }),
     ).rejects.toThrow("100 MiB");
-    await expect(
-      fs.stat(path.join(library, ".staging", attempt.attemptId, "files")),
-    ).resolves.toBeDefined();
+    expect(
+      await fs.readdir(
+        path.join(library, ".staging", attempt.attemptId, "invocations"),
+      ),
+    ).not.toHaveLength(0);
   });
 
   it("rebuilds from package files and detects external mutation", async () => {
