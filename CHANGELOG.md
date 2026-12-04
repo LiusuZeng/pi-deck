@@ -7,12 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.6] - 2026-12-03
+## [0.6.6] - 2026-12-04
 
-Patch stabilization focused on workflow editing and execution,
-model/thinking changes, saved-session metadata, and manual Outputs usability.
-This entry records the intended release date and source changes, not publication
-or final-candidate certification; see the
+Patch stabilization focused on workflow editing and execution, Work discovery
+and failed-fork recovery, model/thinking changes, saved-session metadata, and
+manual Outputs usability. This entry records the intended release date and
+source changes, not publication or final-candidate certification; see the
 [v0.6.6 readiness record](docs/reviews/v0.6.6-release-readiness.md).
 
 ### Added
@@ -36,6 +36,13 @@ or final-candidate certification; see the
 
 ### Fixed
 
+- Settled Work loading when the current workspace/project scan completes,
+  including after navigation supersedes bootstrap; stale or unmounted scans
+  cannot overwrite or settle a newer view
+  ([#254](https://github.com/LiusuZeng/pi-deck/pull/254)).
+- On restart, remove stale workspace/project references left by a failed native
+  session fork while retaining the target file and its durable reservation for
+  explicit cleanup repair ([#267](https://github.com/LiusuZeng/pi-deck/pull/267)).
 - Allowed workflow routes and explicit input bindings to be edited incrementally
   in repairable Build drafts without requiring every unrelated route to be
   complete. Saved, imported and runnable definitions remain strictly validated
@@ -70,6 +77,13 @@ or final-candidate certification; see the
 
 ### Tests
 
+- Made the fake-RPC prompt-response barrier observe its release-file condition
+  independently of filesystem notification delivery, retaining normal-watch
+  coverage and adding a controlled missed-notification regression
+  ([#268](https://github.com/LiusuZeng/pi-deck/pull/268)).
+- Made the auth-repair E2E wait for the completed UI reopen and re-enabled
+  recovery control before direct IPC inspection; application behavior is unchanged
+  ([#266](https://github.com/LiusuZeng/pi-deck/pull/266)).
 - Added regression coverage for draft ownership/editing, workflow joins and
   exception safety, configuration ordering, capped metadata, Outputs navigation,
   menu focus/geometry, and stable status dismissal

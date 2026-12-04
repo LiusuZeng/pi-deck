@@ -2,23 +2,59 @@
   "schema": 1,
   "status": "preparation_only_not_release_certification",
   "prepared_on": "2026-12-02",
-  "intended_publication_date": "2026-12-03",
+  "date_and_public_wording_refreshed_on": "2026-12-04",
+  "intended_publication_date": "2026-12-04",
+  "superseded_intended_publication_date": "2026-12-03",
   "repository": "LiusuZeng/pi-deck",
   "version": "0.6.6",
   "proposed_tag": "v0.6.6",
   "previous_published_tag": "v0.6.5",
   "previous_published_sha": "15c528e3f4ae18c1128a6ae74d062131fd5d7422",
-  "included_prs_since_previous_tag": [235, 250],
+  "intended_application_and_validation_prs": [235, 250, 254, 266, 267, 268],
+  "validation_corrections": [
+    {
+      "number": 267,
+      "reviewed_commit": "a2c2f8fedf7ac1f5cc1de34b280d2de73a0cb546",
+      "summary": "Remove stale failed-fork target references on restart while retaining target files/reservations and protected bulk-delete accounting.",
+      "independent_review": "approved",
+      "required_before_freeze": "protected_exact_head_ci_and_normal_merge"
+    },
+    {
+      "number": 268,
+      "reviewed_commit": "14220657fccef63097f3f8dcb81b7993131dc005",
+      "summary": "Make the fake RPC release-file condition independent of watch notification delivery; retain normal and controlled missed-notification tests.",
+      "independent_review": "approved",
+      "qualification": "Controlled watch-delivery dependency reproduced; exact cause of the original hosted diagnostic timeout is not established.",
+      "required_before_freeze": "protected_exact_head_ci_and_normal_merge"
+    }
+  ],
   "closed_review_issues": [
     236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249
   ],
-  "code_baseline": {
+  "excluded_new_issue_scope": {
+    "issues": [255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265],
+    "notable_follow_ups": {
+      "255": "authoritative Pi workflow settlement",
+      "256": "graph-stop siblings",
+      "257": "legacy workflow migration"
+    },
+    "priority_is_not_security_emergency_by_default": true
+  },
+  "historical_preparation_baseline": {
     "sha": "b0d5067212d6fb1a9279d2bc607b8ff2f689235d",
     "tree": "0e2aa02fb247d96196e59ed594ef6d17020b5bee",
     "main_ci_run": 46940769159,
     "main_ci_url": "https://github.com/LiusuZeng/pi-deck/actions/runs/46940769159",
     "observed_conclusion": "success",
     "certifies_release_preparation_commit": false
+  },
+  "historical_failed_validation_snapshot": {
+    "old_frozen_candidate_sha": "9dd61ab",
+    "old_frozen_candidate_result": "failed",
+    "observed_main_sha": "2a4325da459fdd58c3e34413d4f8babfe691a465",
+    "observed_main_result": "failed_fork_crash_path",
+    "final_candidate_sha_known": false,
+    "final_candidate_validation_passed": false
   },
   "final_candidate": {
     "sha": null,
@@ -61,7 +97,7 @@
   "release_gate": {
     "command": ["npm", "run", "verify:release"],
     "requires_macos_gui_and_authenticated_provider_approval": true,
-    "approval_status": "granted_by_user_release_request_2026-12-03",
+    "approval_status": "granted_by_user_release_request_2026-12-03_execution_and_evidence_pending",
     "pi_cli_version": "0.85.0",
     "node_requirement": ">=22.12.0",
     "ci_node_major": 22,
@@ -69,22 +105,23 @@
     "additional_acceptance": [
       "SM-016 authenticated Steer and Follow-up evidence",
       "production Parallel routing, privacy, capacity, retry, restart and archive contract",
-      "candidate-specific workflow/configuration/Outputs/session-summary/menu/Work acceptance",
+      "candidate-specific workflow/configuration/Outputs/session-summary/menu/Work and failed-fork recovery acceptance",
       "screenshots, traces and HTML reports, including failure/retry disposition"
     ]
   },
   "open_decisions": [
     {
       "decision": "publication_date_and_public_wording",
-      "status": "finalized_for_2026-12-03"
+      "status": "finalized_for_2026-12-04_before_next_candidate_freeze",
+      "supersedes": "2026-12-03"
     },
     {
       "decision": "candidate_freeze_and_exact_sha",
-      "status": "pending_normal_merge_and_exact_main_ci"
+      "status": "pending_validation_correction_and_metadata_merges_then_exact_final_main_ci"
     },
     {
       "decision": "github_prerelease_and_latest_flags",
-      "status": "release_requested_with_proposed_defaults_2026-12-03",
+      "status": "release_requested_with_non_prerelease_latest_defaults_2026-12-03_all_gates_required",
       "proposed_prerelease": false,
       "proposed_latest_on_publication": true
     },
@@ -108,6 +145,7 @@
     "deployment_confirmation": "pending"
   },
   "excluded_scope": [
+    "newly filed issues #255 through #265",
     "automatic agent publication or arbitrary multi-file Outputs",
     "unapproved Local Output Library implementation or revision comparison",
     "unapproved Agent Workflow GitHub/worktree delivery automation",
