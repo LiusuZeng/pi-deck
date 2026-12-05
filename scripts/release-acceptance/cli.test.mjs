@@ -26,9 +26,9 @@ import {
 const head = "a".repeat(40);
 const hash = "b".repeat(64);
 
-function parallelArgs(extra = []) {
+function parallelArgs(extra = [], command = "parallel") {
   return [
-    "parallel",
+    command,
     "--pi",
     "/private/pi",
     "--allow-provider",
@@ -75,6 +75,7 @@ test("strict parser accepts only the maintained command contracts", () => {
   });
   const parsed = parseCliArgs(parallelArgs(["--evidence", "/private/out"]));
   assert.equal(parsed.command, "parallel");
+  assert.equal(parseCliArgs(parallelArgs([], "sm016")).command, "sm016");
   assert.equal(parsed.expectedHead, head);
   assert.equal(parsed.expectedPiSha256, hash);
 
@@ -213,6 +214,28 @@ test("parallel stages are ordered and append allow-provider only for the interna
   ]);
 });
 
+test("SM-016 uses the same mandatory build and provider-free proof stages", async (t) => {
+  const root = temporaryDirectory(t);
+  const calls = [];
+  await runAcceptance(parseCliArgs(parallelArgs([], "sm016")), {
+    assertPlatform: () => {},
+    assertEnvironment: () => {},
+    validateCheckout: (value) => assert.equal(value, head),
+    createEvidence: () => root,
+    runStage: async (spec) => calls.push(spec),
+    verifyProof: () => path.join(root, "proof", "proof.json"),
+  });
+  assert.deepEqual(
+    calls.map((call) => call.name),
+    ["build-validation", "provider-free-proof", "sm016-live"],
+  );
+  assert.equal(calls[2].args.at(-1), "--allow-provider");
+  assert.equal(
+    calls[2].args[calls[2].args.indexOf("--evidence") + 1],
+    path.join(root, "sm016"),
+  );
+});
+
 test("a preflight failure prevents the provider-enabled harness", async (t) => {
   const root = temporaryDirectory(t);
   const calls = [];
@@ -255,6 +278,10 @@ test("proof ignores only CI's Pi binary while auth and fixture overrides stay fa
   );
   await assert.rejects(
     runAcceptance(parseCliArgs(parallelArgs()), deps),
+    /INHERITED_TEST_OR_ROUTING_ENV/,
+  );
+  await assert.rejects(
+    runAcceptance(parseCliArgs(parallelArgs([], "sm016")), deps),
     /INHERITED_TEST_OR_ROUTING_ENV/,
   );
   for (const name of [

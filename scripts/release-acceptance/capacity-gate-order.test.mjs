@@ -166,6 +166,8 @@ function assertHarnessOrder() {
       .replace(/\s+/g, " ")
       .replaceAll('"', "'")
       .replace(/\s*([().])\s*/g, "$1")
+      .replace(/\s*\.\s*/g, ".")
+      .replace(/,\s*([}\]])/g, "$1")
       .replaceAll(",)", ")");
   const normalizedSource = compact(source);
   const locate = (needle) => {
