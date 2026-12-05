@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.6.7
+
+Source-only metadata preparation for a potential v0.6.7. This entry does not
+create a tag, establish validation evidence, or publish a release; follow the
+[release checklist](docs/release-checklist.md), and treat
+[GitHub Releases](https://github.com/LiusuZeng/pi-deck/releases) as authoritative
+for published tags.
+
+### Fixed
+
+- Settled workflow work and shutdown without leaving sibling work running
+  ([#255](https://github.com/LiusuZeng/pi-deck/issues/255),
+  [#256](https://github.com/LiusuZeng/pi-deck/issues/256)).
+- Preserved supported legacy workflow meaning through lossless migration
+  ([#257](https://github.com/LiusuZeng/pi-deck/issues/257)).
+- Improved workflow Save, confirmation, run-input, and destructive session-action
+  reliability ([#258](https://github.com/LiusuZeng/pi-deck/issues/258),
+  [#259](https://github.com/LiusuZeng/pi-deck/issues/259),
+  [#260](https://github.com/LiusuZeng/pi-deck/issues/260),
+  [#261](https://github.com/LiusuZeng/pi-deck/issues/261),
+  [#262](https://github.com/LiusuZeng/pi-deck/issues/262),
+  [#263](https://github.com/LiusuZeng/pi-deck/issues/263),
+  [#264](https://github.com/LiusuZeng/pi-deck/issues/264)).
+- Preserved output-receipt reliability
+  ([#265](https://github.com/LiusuZeng/pi-deck/issues/265)).
+- Prevented a stale sidebar identity from being applied to another session
+  ([#276](https://github.com/LiusuZeng/pi-deck/pull/276)).
+
+### Maintenance
+
+- Retained maintained SM-016 and Parallel setup, focused rehearsal, report
+  retention/runbook support, and the fake fan-out barrier
+  ([#272](https://github.com/LiusuZeng/pi-deck/pull/272),
+  [#273](https://github.com/LiusuZeng/pi-deck/pull/273),
+  [#274](https://github.com/LiusuZeng/pi-deck/pull/274),
+  [#275](https://github.com/LiusuZeng/pi-deck/pull/275)).
+- Updated dependency maintenance to Electron 43.9.1 (from end-of-life 42.x),
+  Zod 4.6.7, concurrently 10.1.0, Vite 8.4.1, Vitest 4.1.12, and compatible
+  transitives ([#277](https://github.com/LiusuZeng/pi-deck/pull/277)). The
+  point-in-time zero-advisory audit result is not a security clearance or final
+  release acceptance.
+
 ## [0.6.6] - 2026-12-04
 
 Patch stabilization focused on workflow editing and execution, Work discovery
