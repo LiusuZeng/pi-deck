@@ -8,6 +8,7 @@ import {
 } from "./workflowStore.js";
 import { createWorkflowRun } from "./workflowEngine.js";
 import { createWorkflowRoleRun } from "./agentWorkflowRuntime.js";
+import { workflowExecutionModelSetting } from "./workflowScheduler.js";
 import type { WorkflowTemplateDefinition } from "../../shared/workflowSchemas.js";
 
 const dirs: string[] = [];
@@ -170,6 +171,176 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     const disk = JSON.parse(await fs.readFile(source.storeFile, "utf8"));
     expect(disk.legacyRuns).toEqual([run]);
     expect(disk.occurrences).toEqual([]);
+  });
+
+  it("round-trips representable v1 model settings without changing text prompts", async () => {
+    const store = await fresh();
+    const template = await store.createTemplate({
+      ...legacyDefinition,
+      steps: [
+        {
+          ...legacyDefinition.steps[0]!,
+          promptParts: [
+            { type: "text", text: "first" },
+            { type: "text", text: " second" },
+          ],
+          modelOverride: { provider: "provider", modelId: "model/with/slash" },
+          thinkingOverride: "high",
+        },
+      ],
+    });
+    await fs.writeFile(
+      store.storeFile,
+      JSON.stringify({ version: 1, templates: [template], runs: [] }),
+    );
+
+    const migrated = new WorkflowStore(path.dirname(store.storeFile));
+    const workflow = await migrated.getWorkflow(template.id);
+    expect(workflow.nodes[0]).toMatchObject({
+      config: { instructions: "first second" },
+      execution: { model: "provider/model/with/slash", thinking: "high" },
+    });
+    expect(
+      workflowExecutionModelSetting(workflow.nodes[0]!.execution?.model),
+    ).toEqual({ provider: "provider", modelId: "model/with/slash" });
+  });
+
+  it("rejects incompatible v1 stores without backup, corruption fallback, or replacement", async () => {
+    const cases: Array<[string, Partial<WorkflowTemplateDefinition>]> = [
+      [
+        "input default",
+        {
+          inputs: [
+            {
+              id: "topic",
+              label: "Topic",
+              type: "text",
+              required: false,
+              defaultValue: "default",
+            },
+          ],
+        },
+      ],
+      [
+        "interpolation",
+        {
+          steps: [
+            {
+              ...legacyDefinition.steps[0]!,
+              promptParts: [{ type: "workflowInput", inputId: "topic" }],
+            },
+          ],
+          inputs: [
+            { id: "topic", label: "Topic", type: "text", required: false },
+          ],
+        },
+      ],
+      ["context", { context: { objective: "do work", relevantPaths: [] } }],
+      [
+        "policy",
+        {
+          steps: [
+            {
+              ...legacyDefinition.steps[0]!,
+              inputPolicy: {
+                ...legacyDefinition.steps[0]!.inputPolicy,
+                includeParentSummary: true,
+              },
+            },
+          ],
+        },
+      ],
+      [
+        "provider slash",
+        {
+          steps: [
+            {
+              ...legacyDefinition.steps[0]!,
+              modelOverride: { provider: "a/b", modelId: "c" },
+            },
+          ],
+        },
+      ],
+      [
+        "ambiguous model",
+        {
+          steps: [
+            {
+              ...legacyDefinition.steps[0]!,
+              modelOverride: { modelId: "a/b" },
+            },
+          ],
+        },
+      ],
+      [
+        "unsure route",
+        {
+          steps: [
+            legacyDefinition.steps[0]!,
+            { ...legacyDefinition.steps[0]!, id: "next" },
+          ],
+          transitions: [
+            {
+              id: "condition",
+              fromStepId: "work",
+              kind: "condition",
+              question: "Continue?",
+              previewBeforeStart: false,
+              routes: {
+                yes: { kind: "step", stepId: "next" },
+                unsure: { kind: "stop" },
+              },
+            },
+          ],
+        },
+      ],
+    ];
+    for (const [label, definition] of cases) {
+      const store = await fresh();
+      const template = {
+        ...legacyDefinition,
+        ...definition,
+        id: "00000000-0000-4000-8000-000000000010",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+      };
+      const original = JSON.stringify({
+        version: 1,
+        templates: [template],
+        runs: [],
+      });
+      await fs.writeFile(store.storeFile, original);
+      await expect(store.listWorkflows(), label).rejects.toThrow(
+        /Could not migrate v1 workflow metadata/,
+      );
+      expect(await fs.readFile(store.storeFile, "utf8"), label).toBe(original);
+      const files = await fs.readdir(path.dirname(store.storeFile));
+      expect(
+        files.some(
+          (name) => name.includes("v1-backup") || name.includes(".corrupt-"),
+        ),
+        label,
+      ).toBe(false);
+    }
+  });
+
+  it("rejects incompatible legacy updates without changing the saved definition", async () => {
+    const store = await fresh();
+    const template = await store.createTemplate(legacyDefinition);
+    await expect(
+      store.updateTemplate(template.id, {
+        ...legacyDefinition,
+        steps: [
+          {
+            ...legacyDefinition.steps[0]!,
+            modelOverride: { provider: "only-provider" },
+          },
+        ],
+      }),
+    ).rejects.toThrow(/provider-only model override/);
+    expect(await store.getTemplate(template.id)).toMatchObject({
+      steps: [{ promptParts: [{ type: "text", text: "Do the work" }] }],
+    });
   });
 
   it("preserves a legacy template workspace scope during migration", async () => {
@@ -394,9 +565,9 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     expect(migratedRun.occurrences[0]!.nodeId).toBe(
       migratedRun.definition.entryNodeId,
     );
-    // Legacy IDs map once per workflow, including immutable run snapshots;
-    // duplicate display labels are never consulted for this resolution.
-    expect(migratedRun.definition.nodes.map((node) => node.id)).toEqual(
+    // Immutable run snapshots receive their own internally-consistent node
+    // identities; their old display labels/IDs never leak into live edits.
+    expect(migratedRun.definition.nodes.map((node) => node.id)).not.toEqual(
       workflow.nodes.map((node) => node.id),
     );
     const renamed = await migrated.updateWorkflow(

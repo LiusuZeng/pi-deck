@@ -19,6 +19,7 @@ import {
   type WorkflowRunEnvelope,
 } from "../../shared/agentWorkflowSchemas.js";
 import {
+  analyzeV1Template,
   migrateV1Template,
   migrateV2NodeIds,
   preserveLegacyRun,
@@ -377,10 +378,19 @@ export class WorkflowStore {
         .passthrough()
         .parse(parsed).version;
       if (version === 1) {
+        // Parsing a malformed source retains the established corruption path.
+        // Once a structurally valid v1 document is recognized, however, every
+        // conversion/backup/replacement failure is a migration failure, never
+        // a reason to replace the user's source with an empty store.
         const v1 = v1StoreSchema.parse(parsed);
-        await this.writeRawBackupAtomically(raw, "v1-backup");
-        this.state = migrateV1(v1);
-        await this.persist();
+        try {
+          const candidate = migrateV1(v1);
+          await this.writeRawBackupAtomically(raw, "v1-backup");
+          const confirmed = await this.persistMigrationCandidate(candidate);
+          this.state = confirmed;
+        } catch (error) {
+          throw new WorkflowStoreMigrationError("v1", error);
+        }
       } else if (version === 2) {
         await this.migrateV2NodeIds(
           raw,
@@ -442,10 +452,48 @@ export class WorkflowStore {
         version: 3,
       });
       await this.writeRawBackupAtomically(raw, "v2-node-id-backup");
-      this.state = next;
-      await this.persist();
+      this.state = await this.persistMigrationCandidate(next);
     } catch (error) {
-      throw new WorkflowStoreMigrationError(error);
+      throw new WorkflowStoreMigrationError("v2", error);
+    }
+  }
+  /** Replace only a private, schema-validated candidate and confirm the rename. */
+  private async persistMigrationCandidate(
+    candidate: WorkflowStoreFile,
+  ): Promise<WorkflowStoreFile> {
+    const temp = `${this.storeFile}.tmp-${process.pid}-${this.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      await fs.writeFile(temp, `${JSON.stringify(candidate, null, 2)}\n`, {
+        mode: 0o600,
+        flag: "wx",
+      });
+      await fs.rename(temp, this.storeFile);
+    } catch (error) {
+      await fs.rm(temp, { force: true }).catch(() => undefined);
+      // A rename can be reported ambiguously by some filesystems. Reread for
+      // diagnostics, but never infer rollback or write defaults after this.
+      const outcome = await this.readMigrationOutcome();
+      throw new Error(
+        `migration replacement failed${outcome ? `; store now contains ${outcome}` : " and its on-disk outcome could not be confirmed"}: ${errorToMessage(error)}`,
+      );
+    }
+    try {
+      return agentWorkflowStoreSchema.parse(
+        JSON.parse(await fs.readFile(this.storeFile, "utf8")),
+      );
+    } catch (error) {
+      throw new Error(
+        `migration replacement outcome is uncertain; reopen Pi Deck before retrying: ${errorToMessage(error)}`,
+      );
+    }
+  }
+  private async readMigrationOutcome(): Promise<string | undefined> {
+    try {
+      const raw = await fs.readFile(this.storeFile, "utf8");
+      const version = JSON.parse(raw) as { version?: unknown };
+      return `version ${String(version.version)}`;
+    } catch {
+      return undefined;
     }
   }
   private async writeRawBackupAtomically(
@@ -484,6 +532,9 @@ export class WorkflowStore {
 }
 
 export function migrateV1(file: V1Store): WorkflowStoreFile {
+  // Analyze every template before allocating IDs/converting any neighbor so a
+  // single unsupported definition rejects the whole atomic source document.
+  file.templates.forEach(analyzeV1Template);
   const v2 = {
     version: 2 as const,
     workflows: file.templates.map(migrateV1Template),
@@ -509,10 +560,10 @@ export class UnsupportedWorkflowStoreVersionError extends Error {
     this.name = "UnsupportedWorkflowStoreVersionError";
   }
 }
-class WorkflowStoreMigrationError extends Error {
-  constructor(error: unknown) {
+export class WorkflowStoreMigrationError extends Error {
+  constructor(version: "v1" | "v2", error: unknown) {
     super(
-      `Could not migrate v2 workflow node identities: ${errorToMessage(error)}`,
+      `Could not migrate ${version} workflow metadata safely; no empty replacement was written. Keep the original store and any raw migration backup before retrying: ${errorToMessage(error)}`,
     );
     this.name = "WorkflowStoreMigrationError";
   }

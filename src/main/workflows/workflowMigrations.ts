@@ -12,9 +12,71 @@ import {
 } from "../../shared/agentWorkflowSchemas.js";
 
 /** Converts old prompt-first templates without retaining a second v1 shape. */
+export class V1MigrationIncompatibilityError extends Error {
+  constructor(reasons: string[]) {
+    super(
+      `Cannot migrate v1 workflow without changing its behavior: ${reasons.join("; ")}`,
+    );
+    this.name = "V1MigrationIncompatibilityError";
+  }
+}
+
+/**
+ * Reject every v1 feature without an exact canonical representation. This is
+ * intentionally narrower than the v1 schema: migration must not turn a
+ * dynamic prompt or policy into inert text or broader context.
+ */
+export function analyzeV1Template(template: WorkflowTemplate): void {
+  const reasons: string[] = [];
+  const add = (reason: string) => reasons.push(`${template.name}: ${reason}`);
+  if (template.context !== undefined)
+    add("workflow context is not representable");
+  if (template.defaultModel !== undefined)
+    add("default model is not representable");
+  if (template.defaultThinkingLevel !== undefined)
+    add("default thinking level is not representable");
+  for (const input of template.inputs) {
+    if (input.defaultValue !== undefined)
+      add(`input ${input.id} has a default value`);
+  }
+  for (const step of template.steps) {
+    if (step.promptParts.some((part) => part.type !== "text"))
+      add(`step ${step.id} has prompt interpolation`);
+    if (Object.values(step.inputPolicy).some(Boolean))
+      add(`step ${step.id} has an input/context policy`);
+    const override = step.modelOverride;
+    if (override) {
+      if (override.provider !== undefined && override.modelId === undefined)
+        add(`step ${step.id} has a provider-only model override`);
+      else if (override.modelId !== undefined) {
+        if (override.modelId === "inherit")
+          add(`step ${step.id} uses reserved model value inherit`);
+        if (override.provider?.includes("/"))
+          add(`step ${step.id} provider contains / and cannot round-trip`);
+        if (override.provider === undefined && override.modelId.includes("/"))
+          add(
+            `step ${step.id} model-only override contains / and is ambiguous`,
+          );
+      }
+    }
+    if (step.thinkingOverride === "inherit")
+      add(`step ${step.id} uses reserved thinking value inherit`);
+  }
+  for (const transition of template.transitions) {
+    if (transition.kind === "condition") {
+      if (transition.routes.unsure !== undefined)
+        add(`condition ${transition.id} has an unsure route`);
+      if (transition.previewBeforeStart)
+        add(`condition ${transition.id} requires preview before start`);
+    }
+  }
+  if (reasons.length > 0) throw new V1MigrationIncompatibilityError(reasons);
+}
+
 export function migrateV1Template(
   template: WorkflowTemplate,
 ): WorkflowDefinition {
+  analyzeV1Template(template);
   // v1 step and transition IDs were user-facing slugs. They are never valid
   // canonical identities, so allocate opaque IDs before constructing the v2 document.
   const nodeIds = new Map(
@@ -34,7 +96,12 @@ export function migrateV1Template(
       ? {
           execution: {
             ...(step.modelOverride?.modelId
-              ? { model: step.modelOverride.modelId }
+              ? {
+                  model:
+                    step.modelOverride.provider === undefined
+                      ? step.modelOverride.modelId
+                      : `${step.modelOverride.provider}/${step.modelOverride.modelId}`,
+                }
               : {}),
             ...(step.thinkingOverride
               ? { thinking: step.thinkingOverride }
@@ -145,8 +212,8 @@ export function migrateV1Template(
           when: { equals: false },
           to: { end: "stopped" },
         });
-      // v1's third value has no agentWorkflow equivalent. It is explicitly normalized
-      // to the false route; agentWorkflow never fabricates a third decision value.
+      // analyzeV1Template rejects an `unsure` route: canonical deciders are
+      // binary and mapping that third outcome to false would lose behavior.
     }
   }
   const targets = new Set(
@@ -231,12 +298,11 @@ export function migrateV2NodeIds(
   LegacyV2MigrationFile,
   "workflows" | "occurrences" | "runs" | "workflowScopes"
 > {
-  // v2's UI generated `workflow-${uuid}` IDs. Keep all definitions and
-  // immutable snapshots for one old workflow associated with the same new ID.
-  // Crucially, retain the old-node-id mapping too: a run snapshot is immutable,
-  // but it must still identify the same configured node after a reload/rename.
+  // v2's UI generated `workflow-${uuid}` IDs. Keep each workflow identity,
+  // including snapshots, associated with the same new workflow ID. Node IDs
+  // are deliberately remapped per definition: old node slugs can be reused by
+  // an immutable historical snapshot with a different configuration.
   const workflowIds = new Map<string, string>();
-  const nodeIdsByWorkflow = new Map<string, Map<string, string>>();
   const workflowId = (id: string): string => {
     let result = workflowIds.get(id);
     if (!result) {
@@ -246,20 +312,13 @@ export function migrateV2NodeIds(
     return result;
   };
   const migrate = (definition: WorkflowDefinition) =>
-    migrateDefinition(
-      definition,
-      workflowId(definition.id),
-      nodeIdsByWorkflow.get(definition.id) ?? new Map(),
-    );
+    migrateDefinition(definition, workflowId(definition.id), new Map());
   return {
-    workflows: file.workflows.map((definition) => {
-      const migrated = migrate(definition);
-      nodeIdsByWorkflow.set(definition.id, migrated.nodeIds);
-      return migrated.definition;
-    }),
+    workflows: file.workflows.map(
+      (definition) => migrate(definition).definition,
+    ),
     occurrences: file.occurrences.map((occurrence) => {
       const migrated = migrate(occurrence.workflowSnapshot);
-      nodeIdsByWorkflow.set(occurrence.workflowSnapshot.id, migrated.nodeIds);
       return {
         ...occurrence,
         workflowId: workflowId(occurrence.workflowId),
@@ -272,7 +331,6 @@ export function migrateV2NodeIds(
     }),
     runs: file.runs.map((run) => {
       const migrated = migrate(run.definition);
-      nodeIdsByWorkflow.set(run.definition.id, migrated.nodeIds);
       return {
         ...run,
         definition: migrated.definition,
@@ -369,13 +427,7 @@ function migrateDefinition(
 function renderLegacyPrompt(
   parts: WorkflowTemplate["steps"][number]["promptParts"],
 ): string {
-  return parts
-    .map((part) =>
-      part.type === "text"
-        ? part.text
-        : part.type === "workflowInput"
-          ? `{{input:${part.inputId}}}`
-          : `{{output:${part.stepId}:${part.output}}}`,
-    )
-    .join("\n");
+  // analyzeV1Template has already rejected dynamic parts. v1 rendered
+  // adjacent text parts without a separator, so retain bytes exactly.
+  return parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
