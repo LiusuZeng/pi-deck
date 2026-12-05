@@ -632,7 +632,15 @@ function workflowToLegacyTemplate(
   // Canonical role workflows may exceed the compatibility runtime. Do not
   // misrepresent them as compatibility templates.
   if (
-    workflow.nodes.some((node) => node.role !== "worker" || node.managedBy) ||
+    workflow.nodes.some(
+      (node) =>
+        node.role !== "worker" ||
+        node.managedBy ||
+        node.inputBindings ||
+        node.config.input !== undefined ||
+        node.config.expectedOutput !== undefined ||
+        !legacyExecutionSettings(node.execution),
+    ) ||
     workflow.relationships.some((edge) => edge.when || !("nodeId" in edge.to))
   )
     return undefined;
@@ -659,6 +667,7 @@ function workflowToLegacyTemplate(
           includeParentTranscript: false,
         },
         startPolicy: "auto",
+        ...legacyExecutionSettings(node.execution),
       };
     }),
     transitions: workflow.relationships.map((edge) => ({
@@ -671,6 +680,48 @@ function workflowToLegacyTemplate(
     updatedAtMs: now,
   });
   return result.success ? result.data : undefined;
+}
+
+/** Return only execution settings that retain the v1 compatibility semantics. */
+function legacyExecutionSettings(
+  execution:
+    | {
+        model?: string | undefined;
+        thinking?: string | undefined;
+        maxAttempts?: number | undefined;
+      }
+    | undefined,
+):
+  | {
+      modelOverride?: { provider?: string; modelId: string };
+      thinkingOverride?: string;
+    }
+  | undefined {
+  if (execution?.maxAttempts !== undefined) return undefined;
+  const modelOverride = legacyModelOverride(execution?.model);
+  if (modelOverride === undefined && execution?.model !== undefined)
+    return undefined;
+  if (execution?.thinking === "inherit") return undefined;
+  return {
+    ...(modelOverride === undefined ? {} : { modelOverride }),
+    ...(execution?.thinking === undefined
+      ? {}
+      : { thinkingOverride: execution.thinking }),
+  };
+}
+
+/** Inverse of the v1 model encoding accepted by `analyzeV1Template`. */
+function legacyModelOverride(
+  value: string | undefined,
+): { provider?: string; modelId: string } | undefined {
+  if (value === undefined || value === "inherit") return undefined;
+  const separator = value.indexOf("/");
+  if (separator === -1) return { modelId: value };
+  if (separator === 0 || separator === value.length - 1) return undefined;
+  return {
+    provider: value.slice(0, separator),
+    modelId: value.slice(separator + 1),
+  };
 }
 function clone<T>(value: T): T {
   return structuredClone(value);

@@ -16,6 +16,7 @@ import {
 import { workflowExecutionModelSetting } from "./workflowScheduler.js";
 import {
   workflowTemplateSchema,
+  type WorkflowTemplate,
   type WorkflowTemplateDefinition,
 } from "../../shared/workflowSchemas.js";
 
@@ -51,6 +52,14 @@ async function fresh(
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-deck-workflow-"));
   dirs.push(dir);
   return new WorkflowStore(dir, undefined, () => 123, fileSystem);
+}
+function templateDefinition({
+  id: _id,
+  createdAtMs: _createdAtMs,
+  updatedAtMs: _updatedAtMs,
+  ...definition
+}: WorkflowTemplate): WorkflowTemplateDefinition {
+  return definition;
 }
 
 type MigrationFault =
@@ -248,7 +257,8 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
       inputs: {},
     });
     const v1 = { version: 1, templates: [legacy], runs: [run] };
-    await fs.writeFile(source.storeFile, JSON.stringify(v1));
+    const raw = `\n${JSON.stringify(v1, null, 2)}\n`;
+    await fs.writeFile(source.storeFile, raw);
     const migrated = new WorkflowStore(
       path.dirname(source.storeFile),
       undefined,
@@ -270,11 +280,23 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
       expect(relationship.id).toMatch(/^[0-9a-f-]{36}$/i);
     expect(await migrated.getRun(run.id)).toEqual(run);
     expect(await migrated.listRuns("workspace")).toEqual([run]);
-    const files = await fs.readdir(path.dirname(source.storeFile));
-    expect(files).toContain("workflows.json.v1-backup-123");
-    const disk = JSON.parse(await fs.readFile(source.storeFile, "utf8"));
+    const directory = path.dirname(source.storeFile);
+    const backup = "workflows.json.v1-backup-123";
+    expect(await fs.readdir(directory)).toContain(backup);
+    expect(await fs.readFile(path.join(directory, backup), "utf8")).toBe(raw);
+    const migratedBytes = await fs.readFile(source.storeFile, "utf8");
+    const disk = JSON.parse(migratedBytes);
     expect(disk.legacyRuns).toEqual([run]);
     expect(disk.occurrences).toEqual([]);
+
+    const restarted = new WorkflowStore(directory, undefined, () => 123);
+    expect(await restarted.getWorkflow(legacy.id)).toEqual(workflow);
+    expect(await fs.readFile(source.storeFile, "utf8")).toBe(migratedBytes);
+    expect(
+      (await fs.readdir(directory)).filter((name) =>
+        name.startsWith("workflows.json.v1-backup-"),
+      ),
+    ).toEqual([backup]);
   });
 
   it("round-trips exactly representable v1 text and execution settings", async () => {
@@ -327,6 +349,139 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
         run: legacyRun,
       }),
     );
+  });
+
+  it("preserves representable execution overrides through legacy get/list updates and restart", async () => {
+    const store = await fresh();
+    const templates = [
+      workflowTemplateSchema.parse({
+        ...legacyDefinition,
+        id: "00000000-0000-4000-8000-000000000018",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        steps: [
+          {
+            ...legacyDefinition.steps[0]!,
+            modelOverride: {
+              provider: "provider",
+              modelId: "model/with/slash",
+            },
+            thinkingOverride: "high",
+          },
+        ],
+      }),
+      workflowTemplateSchema.parse({
+        ...legacyDefinition,
+        id: "00000000-0000-4000-8000-000000000019",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        steps: [
+          {
+            ...legacyDefinition.steps[0]!,
+            modelOverride: { modelId: "model-only" },
+          },
+        ],
+      }),
+      workflowTemplateSchema.parse({
+        ...legacyDefinition,
+        id: "00000000-0000-4000-8000-000000000020",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        steps: [
+          {
+            ...legacyDefinition.steps[0]!,
+            modelOverride: { provider: "provider", modelId: "inherit" },
+          },
+        ],
+      }),
+    ];
+    await fs.writeFile(
+      store.storeFile,
+      JSON.stringify({ version: 1, templates, runs: [] }),
+    );
+
+    const migrated = new WorkflowStore(path.dirname(store.storeFile));
+    const fromGet = await migrated.getTemplate(templates[0]!.id);
+    const listed = await migrated.listTemplates();
+    const fromList = listed.find(
+      (template) => template.id === templates[1]!.id,
+    );
+    const reservedQualified = listed.find(
+      (template) => template.id === templates[2]!.id,
+    );
+    expect(fromGet.steps[0]).toMatchObject({
+      modelOverride: { provider: "provider", modelId: "model/with/slash" },
+      thinkingOverride: "high",
+    });
+    expect(fromList?.steps[0]).toMatchObject({
+      modelOverride: { modelId: "model-only" },
+    });
+    expect(reservedQualified?.steps[0]).toMatchObject({
+      modelOverride: { provider: "provider", modelId: "inherit" },
+    });
+
+    await migrated.updateTemplate(fromGet.id, templateDefinition(fromGet));
+    await migrated.updateTemplate(fromList!.id, templateDefinition(fromList!));
+    await migrated.updateTemplate(
+      reservedQualified!.id,
+      templateDefinition(reservedQualified!),
+    );
+
+    const restarted = new WorkflowStore(path.dirname(store.storeFile));
+    expect(
+      (await restarted.getTemplate(templates[0]!.id)).steps[0],
+    ).toMatchObject({
+      modelOverride: { provider: "provider", modelId: "model/with/slash" },
+      thinkingOverride: "high",
+    });
+    expect(
+      (await restarted.listTemplates()).find(
+        (template) => template.id === templates[1]!.id,
+      )?.steps[0],
+    ).toMatchObject({ modelOverride: { modelId: "model-only" } });
+    expect(
+      (await restarted.listTemplates()).find(
+        (template) => template.id === templates[2]!.id,
+      )?.steps[0],
+    ).toMatchObject({
+      modelOverride: { provider: "provider", modelId: "inherit" },
+    });
+  });
+
+  it("does not expose unrepresentable canonical execution settings through legacy APIs", async () => {
+    const store = await fresh();
+    const unsafe = [
+      {
+        id: "00000000-0000-4000-8000-000000000021",
+        nodeId: "00000000-0000-4000-8000-000000000022",
+        execution: { maxAttempts: 2 },
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000023",
+        nodeId: "00000000-0000-4000-8000-000000000024",
+        execution: { model: "inherit" },
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000025",
+        nodeId: "00000000-0000-4000-8000-000000000026",
+        execution: { thinking: "inherit" },
+      },
+    ].map(({ id, nodeId, execution }) => {
+      const workflow = agentWorkflowDefinition();
+      return {
+        ...workflow,
+        id,
+        entryNodeId: nodeId,
+        nodes: [{ ...workflow.nodes[0]!, id: nodeId, execution }],
+      };
+    });
+    for (const workflow of unsafe) await store.createWorkflow(workflow);
+
+    expect(await store.listTemplates()).toEqual([]);
+    for (const workflow of unsafe)
+      await expect(store.getTemplate(workflow.id)).rejects.toThrow(
+        `Unknown workflow template: ${workflow.id}`,
+      );
   });
 
   it("round-trips model-only and provider-qualified reserved inherit settings", async () => {
@@ -735,18 +890,24 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     }
   });
 
-  it("rejects incompatible legacy creates and updates without changing saved definitions", async () => {
+  it("rejects incompatible legacy creates and updates without changing disk or restart state", async () => {
     const store = await fresh();
     const template = await store.createTemplate(legacyDefinition);
+    const original = await fs.readFile(store.storeFile, "utf8");
+
     await expect(
       store.createTemplate({
         ...legacyDefinition,
         defaultModel: { modelId: "model" },
       }),
     ).rejects.toThrow(/default model/);
-    expect((await store.listTemplates()).map((item) => item.id)).toEqual([
-      template.id,
-    ]);
+    expect(await fs.readFile(store.storeFile, "utf8")).toBe(original);
+    expect(
+      (
+        await new WorkflowStore(path.dirname(store.storeFile)).listTemplates()
+      ).map((item) => item.id),
+    ).toEqual([template.id]);
+
     await expect(
       store.updateTemplate(template.id, {
         ...legacyDefinition,
@@ -758,7 +919,10 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
         ],
       }),
     ).rejects.toThrow(/provider-only model override/);
-    expect(await store.getTemplate(template.id)).toMatchObject({
+    expect(await fs.readFile(store.storeFile, "utf8")).toBe(original);
+    await expect(
+      new WorkflowStore(path.dirname(store.storeFile)).getTemplate(template.id),
+    ).resolves.toMatchObject({
       steps: [{ promptParts: [{ type: "text", text: "Do the work" }] }],
     });
   });
@@ -1091,14 +1255,29 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     expect(await fs.readFile(store.storeFile, "utf8")).toBe(futureStore);
   });
 
-  it("backs up corrupt metadata before initializing an empty agentWorkflow store", async () => {
-    const store = await fresh();
+  it("retains ordinary v3 persistence and corrupt-file fallback with an injected filesystem", async () => {
+    const store = await fresh(fs);
+    await store.createWorkflow(agentWorkflowDefinition());
+    const directory = path.dirname(store.storeFile);
+    await expect(
+      new WorkflowStore(directory, undefined, () => 123, fs).getWorkflow(
+        nativeWorkflowId,
+      ),
+    ).resolves.toEqual(agentWorkflowDefinition());
+
     await fs.writeFile(store.storeFile, "not-json");
-    expect(await store.listWorkflows()).toEqual([]);
+    const recovered = new WorkflowStore(directory, undefined, () => 123, fs);
+    expect(await recovered.listWorkflows()).toEqual([]);
     expect(
-      (await fs.readdir(path.dirname(store.storeFile))).some((name) =>
+      (await fs.readdir(directory)).some((name) =>
         name.startsWith("workflows.json.corrupt-"),
       ),
     ).toBe(true);
+    expect(
+      JSON.parse(await fs.readFile(store.storeFile, "utf8")),
+    ).toMatchObject({
+      version: 3,
+      workflows: [],
+    });
   });
 });
