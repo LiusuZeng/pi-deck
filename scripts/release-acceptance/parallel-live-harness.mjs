@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runWithFlow } from "./parallel-runtime.mjs";
 import { launchProofInputHashes } from "./electron-launch.mjs";
+import { configureArchiveEntryPoint } from "./archive-entrypoint-setup.mjs";
 import { distributionHashes, validateProviderFreeProof } from "./contracts.mjs";
 import { admitProfile, profileHashes } from "./profile-admission.mjs";
 import {
@@ -18,15 +19,20 @@ import {
 } from "./headless-ui.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const cli = parseHarnessArgs(process.argv.slice(2));
-const repo = cli.repo;
-const { expect: baseExpect } = createRequire(path.join(repo, "package.json"))(
-  "@playwright/test",
-);
-const expect = baseExpect.configure({ timeout: 15_000 });
+const directInvocation =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const cli = directInvocation
+  ? parseHarnessArgs(process.argv.slice(2))
+  : undefined;
+const repo = cli?.repo;
+const { expect: baseExpect } = directInvocation
+  ? createRequire(path.join(repo, "package.json"))("@playwright/test")
+  : {};
+const expect = baseExpect?.configure({ timeout: 15_000 });
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const fileHash = (file) => hash(fs.readFileSync(file));
-const setupProofPath = cli.setupProof;
+const setupProofPath = cli?.setupProof;
 let setupProof;
 const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const runId = randomUUID();
@@ -52,7 +58,7 @@ const readRows = (file) =>
     : [];
 const matrix = {
   schema: 1,
-  candidate: cli.expectedHead,
+  candidate: cli?.expectedHead ?? null,
   runId,
   cases: {},
   screenshots: {},
@@ -179,7 +185,17 @@ function parseHarnessArgs(values) {
   };
 }
 
-const result = await runWithFlow({
+let flowConfigurationOnly = false;
+let flowArchiveSetup = configureArchiveEntryPoint;
+export function makeFlow({
+  configurationOnly = false,
+  archiveSetup = configureArchiveEntryPoint,
+} = {}) {
+  flowConfigurationOnly = configurationOnly;
+  flowArchiveSetup = archiveSetup;
+  return flow;
+}
+const flow = {
   configure({
     context,
     launchEnv,
@@ -187,6 +203,24 @@ const result = await runWithFlow({
     privateRoot: owned,
     userData,
   }) {
+    if (flowConfigurationOnly) {
+      workingProfile = path.join(owned, "agent");
+      fs.mkdirSync(workingProfile, { mode: 0o700 });
+      const admitted = admitProfile(context.agentDir, workingProfile);
+      const fixture = flowArchiveSetup({
+        launchEnv,
+        evidence: output,
+        privateRoot: owned,
+        control: {
+          runId: "parallel-provider-free",
+          armed: false,
+          workspaceId: null,
+          runtimeIds: [],
+        },
+      });
+      launchEnv.PI_CODING_AGENT_DIR = workingProfile;
+      return { fixture, admitted };
+    }
     assert.equal(
       context.baseline.head,
       cli.expectedHead,
@@ -224,27 +258,25 @@ const result = await runWithFlow({
       `#!/bin/sh\nexec ${shellQuote(context.pi)} --extension ${shellQuote(probe)} "$@"\n`,
       { mode: 0o700 },
     );
-    archiveControlFile = path.join(privateRoot, "archive-control.json");
-    archiveAuditFile = path.join(evidence, "archive-response-audit.jsonl");
-    fs.writeFileSync(
-      archiveControlFile,
-      JSON.stringify({
+    const archiveFixture = flowArchiveSetup({
+      launchEnv,
+      evidence,
+      privateRoot,
+      control: {
         runId,
         armed: false,
         workspaceId: null,
         runtimeIds: [],
-        releaseFile: path.join(privateRoot, "archive.release"),
-      }),
-      { mode: 0o600 },
-    );
+      },
+    });
+    archiveControlFile = archiveFixture.controlFile;
+    archiveAuditFile = archiveFixture.auditFile;
     Object.assign(launchEnv, {
       PI_CODING_AGENT_DIR: workingProfile,
       PI_DECK_SM016_PI_TARGET: wrapper,
       PD_ACCEPT_ROOT: evidence,
       PD_ACCEPT_CONTROL: controlFile,
       PD_ACCEPT_AUDIT: auditFile,
-      PD_ACCEPT_ARCHIVE_CONTROL: archiveControlFile,
-      PD_ACCEPT_ARCHIVE_AUDIT: archiveAuditFile,
     });
     fs.writeFileSync(
       path.join(userData, "settings.json"),
@@ -266,6 +298,7 @@ const result = await runWithFlow({
         "headless-ui.mjs",
         "native-parallel-probe.ts",
         "archive-response-gate.cjs",
+        "archive-entrypoint-setup.mjs",
         "sm016-rpc-observer.mjs",
         "sm016-process-identity.mjs",
         "sm016-process-snapshot.c",
@@ -1086,10 +1119,13 @@ const result = await runWithFlow({
     saveMatrix();
     runtime.summary.acceptance = matrix;
   },
-});
-process.stdout.write(
-  JSON.stringify({
-    outcome: result?.outcome,
-    acceptance: result?.acceptance?.featureChecksCompleted ?? false,
-  }) + "\n",
-);
+};
+if (directInvocation) {
+  const result = await runWithFlow(makeFlow());
+  process.stdout.write(
+    JSON.stringify({
+      outcome: result?.outcome,
+      acceptance: result?.acceptance?.featureChecksCompleted ?? false,
+    }) + "\n",
+  );
+}

@@ -159,7 +159,7 @@ test("the runtime postflight callback receives context and checks caller hashes"
     path.join(here, "parallel-live-harness.mjs"),
     "utf8",
   );
-  const start = source.indexOf("  async postflight(");
+  const start = source.indexOf("async postflight(");
   const end = source.indexOf("\n  async run(runtime)", start);
   assert(
     start >= 0 && end > start,

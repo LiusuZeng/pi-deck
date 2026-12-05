@@ -19,8 +19,13 @@ npm run test:release-tooling
 
 The first command runs offline contract tests and observer/process self-tests.
 The second also starts a **bare Electron fixture**, never Pi Deck or Pi, without
-provider/auth/profile access. It exercises actual preload delivery, hidden and
-unfocused windows, trusted Chromium-delivered Enter/Space/wheel input, viewport
+provider/auth/profile access. It invokes the actual `makeFlow().configure`
+entry points for both Parallel and SM-016 using a synthetic credential-free
+admission profile, then exercises their shared installed archive boundary in
+bare Electron. The old omitted-setup negative control must fail the required
+installation assertion; it is not a helper-only check. Both positive controls
+preserve the fixture's original close/archive replies and the SM fixture records
+no hold or audit. It exercises actual preload delivery, hidden and unfocused windows, trusted Chromium-delivered Enter/Space/wheel input, viewport
 screenshots, original IPC response preservation, a controlled owned-main crash,
 hidden relaunch, and a separate clean final close. Trusted Chromium input is not
 proof of physical keyboard/mouse delivery. The live fixture checks that native
@@ -109,6 +114,40 @@ The full flow retains:
 The caller needs a model catalog/configuration supporting the tested reasoning
 levels and an alternate reasoning model for persistent-worker-default assertions.
 Unavailable capabilities fail acceptance; they are not silently skipped.
+
+## Authenticated SM-016 — explicit opt-in
+
+SM-016 is a separate release-only acceptance flow. It uses the same clean
+candidate, explicit provider opt-in, private profile admission, build validation,
+and fresh provider-free proof as Parallel acceptance, but it does not substitute
+for Parallel acceptance or visual sign-off.
+
+```sh
+node scripts/release-acceptance/cli.mjs sm016 \
+  --allow-provider \
+  --pi "$PI" \
+  --agent-dir "$AGENT_DIR" \
+  --expected-head "$REVIEWED_SHA" \
+  --expected-pi-version 0.85.0 \
+  --expected-pi-sha256 "$PI_ENTRY_SHA256" \
+  --evidence "$PRIVATE_OUTPUT"
+```
+
+The flow requires an active real Bash tool, then submits distinct **Steer** and
+**Follow-up** instructions. It retains screenshots for active/queued/consumed
+states and requires visible queue state, paired observer RPC success and queue
+insert/remove evidence, real-runtime durable JSONL evidence, and both visible
+assistant acknowledgements. Its 240-second flow and 15-second durable-status
+limits are failure bounds, not retries. The supplied profile is copied to a
+run-owned directory; only `auth.json`, `settings.json`, and optional
+`models.json` are admitted. `admitProfile` requires the run-owned target
+directory to exist; SM-016 creates that private directory before admission. The
+configured archive fixture remains strictly unarmed and byte-identical at
+postflight.
+
+Authenticated SM-016 can incur provider charges and is excluded from CI. A
+provider-free Electron proof validates its launcher/fixture contract only; it
+never validates real provider consumption, credentials, or human visual review.
 
 ## Lifecycle and evidence boundaries
 

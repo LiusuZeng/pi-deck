@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
   acceptanceElectronArgs,
+  launchProofInputHashes,
   privateFailureDetails,
 } from "./electron-launch.mjs";
 import { restartOwnedElectron } from "./restart-owned-electron.mjs";
@@ -41,6 +42,7 @@ import {
   resolveDeveloperTools,
   assertNoTestEnvironment,
   distributionHashes,
+  validateProviderFreeProof,
 } from "./contracts.mjs";
 import { profileHashes } from "./profile-admission.mjs";
 import { prepareEvidenceDirectory } from "./evidence-directory.mjs";
@@ -100,12 +102,16 @@ export async function withProviderFreeElectron({
     });
   try {
     app = await launch();
-    await app.firstWindow();
+    await bounded(app.firstWindow(), LAUNCH_TIMEOUT_MS, "SM016_WINDOW_TIMEOUT");
     await assertHeadlessElectron(app);
     result = await inspect(app, async () => {
       const interruption = await interruptOwnedElectron();
       app = await launch();
-      await app.firstWindow();
+      await bounded(
+        app.firstWindow(),
+        LAUNCH_TIMEOUT_MS,
+        "SM016_WINDOW_TIMEOUT",
+      );
       await assertHeadlessElectron(app);
       return { app, interruption };
     });
@@ -117,6 +123,10 @@ export async function withProviderFreeElectron({
   } catch (error) {
     failure ??= error;
   }
+  // Provider-free callers may run several isolated, owned bare-Electron
+  // configurations serially. No production flow can coexist with them.
+  app = undefined;
+  context = undefined;
   if (failure) throw failure;
   return result;
 }
@@ -257,6 +267,7 @@ async function run() {
     baseline,
     expectedHead: args.expectedHead,
     expectedPiVersion: args.expectedPiVersion,
+    setupProofPath: args.setupProofPath,
     canonicalNativeSessions,
     processHelper,
     detachedSession,
@@ -286,6 +297,7 @@ async function run() {
   context.launchEnv = launchEnv;
   context.headlessAudit = launchEnv.PD_ACCEPT_HEADLESS_AUDIT;
   context.observerRegistry = observerRegistry;
+  validateSetupProof(context);
   await acceptanceFlow?.configure?.({
     context,
     launchEnv,
@@ -486,6 +498,7 @@ function parseArgs(values) {
     expectedHead: output["--expected-head"].toLowerCase(),
     expectedPiVersion: output["--expected-pi-version"],
     expectedPiSha256: output["--expected-pi-sha256"],
+    setupProofPath: output["--setup-proof"],
   };
 }
 
@@ -951,10 +964,28 @@ function assertPinnedCheckout(repo, expectedHead, packageJson) {
   if (typeof pkg.version !== "string" || !pkg.version)
     throw new Error("SM016_PACKAGE_VERSION_MISSING");
 }
+export function validateSetupProof(value) {
+  let proof;
+  try {
+    proof = JSON.parse(readFileSync(value.setupProofPath, "utf8"));
+  } catch {
+    throw new Error("SM016_SETUP_PROOF_INVALID");
+  }
+  validateProviderFreeProof(proof, {
+    expectedHead: value.baseline.head,
+    expectedDistributionHashes: distributionHashes(
+      path.join(value.repo, "dist"),
+    ),
+    expectedInputHashes: launchProofInputHashes(value.repo),
+    now: Date.now(),
+  });
+  return proof;
+}
 function completeProfileAdmission(value) {
   value.baseline.profileHashes = profileHashes(value.agentDir);
   admissionComplete = true;
 }
+
 async function assertPostflight(value) {
   assertPinnedCheckout(value.repo, value.expectedHead, value.packageJson);
   if (
@@ -968,6 +999,7 @@ async function assertPostflight(value) {
     )
   )
     throw new Error("SM016_INPUT_MUTATED");
+  validateSetupProof(value);
   if (
     (await versionThroughObserver(value.launchEnv)) !== value.expectedPiVersion
   )
