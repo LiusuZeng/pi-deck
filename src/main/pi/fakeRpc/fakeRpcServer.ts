@@ -50,6 +50,8 @@ interface FakeOptions {
   promptResponseDelayMs: number;
   /** Hold one accepted prompt response until a test-controlled release file. */
   promptResponseBarrierDir?: string;
+  /** Keep accepted ordinary turns active until the test releases completion. */
+  promptCompletionReleaseFile?: string;
   ignoredCommands: Set<string>;
   failedCommands: Set<string>;
   promptScenario: PromptScenario;
@@ -305,6 +307,10 @@ function parseOptions(argv: string[]): FakeOptions {
     } else if (arg === "--prompt-response-barrier-dir") {
       const barrierDir = argv[index + 1];
       if (barrierDir) options.promptResponseBarrierDir = barrierDir;
+      index += 1;
+    } else if (arg === "--prompt-completion-release-file") {
+      const releaseFile = argv[index + 1];
+      if (releaseFile) options.promptCompletionReleaseFile = releaseFile;
       index += 1;
     } else if (arg === "--ignore-command") {
       options.ignoredCommands.add(argv[index + 1] ?? "");
@@ -1976,6 +1982,20 @@ class FakeRpcServer {
     text: string,
     initialDelayMs = 0,
   ): void {
+    const releaseFile = this.options.promptCompletionReleaseFile;
+    if (releaseFile && !fs.existsSync(releaseFile)) {
+      const releasePoll = setInterval(() => {
+        if (!fs.existsSync(releaseFile)) return;
+        clearInterval(releasePoll);
+        this.currentTimers = this.currentTimers.filter(
+          (timer) => timer !== releasePoll,
+        );
+        this.completePrompt(assistantId, text, initialDelayMs);
+      }, 5);
+      // abort/close already clear all currentTimers, including this barrier.
+      this.currentTimers.push(releasePoll);
+      return;
+    }
     const decision = this.workflowDecision(text);
     const chunks =
       decision !== undefined

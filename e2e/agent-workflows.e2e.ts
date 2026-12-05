@@ -1544,7 +1544,12 @@ test("fake backend bounds fan-out concurrency and persists its complete graph", 
   let app: ElectronApplication | undefined;
   try {
     ({ app } = await launch(
-      graphEnvironment(root, undefined, ["--stream-delay-ms", "80"]),
+      graphEnvironment(root, undefined, [
+        "--stream-delay-ms",
+        "0",
+        "--prompt-completion-release-file",
+        path.join(root, "release-completion"),
+      ]),
     ));
     const page = await app.firstWindow();
     const result = await page.evaluate(async (ids) => {
@@ -1639,6 +1644,9 @@ test("fake backend bounds fan-out concurrency and persists its complete graph", 
         { timeout: 20_000 },
       )
       .toMatchObject({ status: "running", active: 2, queued: 2 });
+    // Observe the complete first wave before any fake worker can finish.
+    // A stream delay cannot guarantee this across worker startup speeds.
+    fs.writeFileSync(path.join(root, "release-completion"), "release\n");
     await expect
       .poll(
         () =>
