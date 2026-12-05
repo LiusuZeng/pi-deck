@@ -14,7 +14,7 @@ The owner requested parallel implementation, independent review, testing and mer
 | Safe legacy migration | #257 | `f6b30fa48afce7af0731c6c0fe0ca664335cb7bb` |
 | Builder Save and confirmations | #259, #260, #264 | `e9844e1f82ef3247ff751bd8b55479fc64b8e2ec` |
 | Session actions | #258, #261 | `f19a5bead6a171c0b3f9c83992b460ef3d282ee4` |
-| Run-input lifecycle | #262, #263 | `8b42717f54c95937920c200674a366beceae87c5` |
+| Run-input lifecycle | #262, #263 | `c4ee8297ba3342af86859668600030eb75ee6953` |
 | Output receipts | #265 | `ce5bf4c3a880635d6e38c3c1b48c0a0ae09ea2c3` |
 
 Each lane used its own Git worktree/branch. The primary integrated shared App/main/preload/schema changes in a separate worktree. The user's original checkout and pre-existing untracked files were preserved. GPT-5.5 workers were initially attempted for bounded lanes but unavailable for the account; those tasks were relaunched with GPT-5.6 Terra. More complex lifecycle corrections used a higher-capability worker.
