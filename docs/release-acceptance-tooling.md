@@ -156,6 +156,17 @@ Authenticated SM-016 can incur provider charges and is excluded from CI. A
 provider-free Electron proof validates its launcher/fixture contract only; it
 never validates real provider consumption, credentials, or human visual review.
 
+## Canonical report retention
+
+`npm run verify:release` retains its fake-Electron report in
+`playwright-report/fake/` and its authenticated report in
+`playwright-report/real/`, with corresponding `test-results/fake/` and
+`test-results/real/` directories. The second stage does not overwrite the first;
+no archive watcher is required. Copy both stages' evidence to the private release
+record before a later invocation of the same stage can replace its output. A
+browser-free regression exercises both actual HTML reporter runs and checks that
+all first-stage report/result bytes survive the second run unchanged.
+
 ## Lifecycle and evidence boundaries
 
 - No `PI_DECK_E2E_HIDE_WINDOWS` or configured fake-dialog responses. That product
