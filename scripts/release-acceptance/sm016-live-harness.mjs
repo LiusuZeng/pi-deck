@@ -9,7 +9,7 @@ import {
   configureArchiveFixture,
   validateUnarmedArchiveFixture,
 } from "./sm016-archive-fixture.mjs";
-import { runWithFlow, validateSetupProof } from "./parallel-runtime.mjs";
+import { runWithFlow } from "./parallel-runtime.mjs";
 import * as identity from "./sm016-process-identity.mjs";
 import * as profileAdmission from "./profile-admission.mjs";
 
@@ -19,10 +19,7 @@ const POLL_MS = 250;
 const here = path.dirname(fileURLToPath(import.meta.url));
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 
-export function makeFlow({
-  archiveSetup = configureArchiveFixture,
-  configurationOnly = false,
-} = {}) {
+export function makeFlow({ archiveSetup = configureArchiveFixture } = {}) {
   const parentMarker = `SM016_PARENT_${randomUUID()}`;
   const steerMarker = `SM016_STEER_${randomUUID()}`;
   const followUpMarker = `SM016_FOLLOW_UP_${randomUUID()}`;
@@ -39,7 +36,8 @@ export function makeFlow({
   let proof;
   return {
     configure({ context, launchEnv, evidence, privateRoot }) {
-      if (!configurationOnly) validateSetupProof(context);
+      if (!context.setupProof || !context.setupProofPath)
+        throw new Error("SM016_SETUP_PROOF_CONTEXT_REQUIRED");
       proof = { path: context.setupProofPath };
       launchEnv.PI_DECK_SM016_ALLOWED_TEXTS = JSON.stringify([
         parentText,

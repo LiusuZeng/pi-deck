@@ -4,7 +4,13 @@
  * entry points. It never loads Pi Deck, Pi, a provider, or a caller profile.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -59,36 +65,84 @@ export async function runArchiveEntryPointProof({
     },
   );
   mkdirSync(privateRoot, { recursive: true, mode: 0o700 });
-  const { env } = environment.createProviderFreeEnvironment({
+  const { env, directories } = environment.createProviderFreeEnvironment({
     evidence,
     privateRoot,
     controlFile: path.join(privateRoot, "unused-control.json"),
     auditFile: path.join(evidence, "unused-audit.jsonl"),
     headlessAuditFile: path.join(evidence, "headless-policy-audit.jsonl"),
   });
-  const archiveSetup = omitSetup ? () => undefined : undefined;
-  const configuredFlow = harness.makeFlow({
-    configurationOnly: true,
-    ...(archiveSetup ? { archiveSetup } : {}),
+  const setupProofPath = path.join(root, "synthetic-prevalidated-proof.json");
+  writeFileSync(setupProofPath, '{"synthetic":true}\n', { mode: 0o600 });
+  const unusedArchiveSetup = ({ evidence: output, privateRoot: owned }) => ({
+    controlFile: path.join(owned, "unused-archive-control.json"),
+    auditFile: path.join(output, "unused-archive-audit.jsonl"),
+    releaseFile: path.join(owned, "unused-archive.release"),
   });
+  const configuredFlow = harness.makeFlow(
+    omitSetup ? { archiveSetup: unusedArchiveSetup } : {},
+  );
+  // The provider-free environment deliberately begins with fixture archive
+  // bindings, so clear them before *every* real configure invocation. The
+  // default setup boundary must be solely responsible for installing them.
+  delete env.PD_ACCEPT_ARCHIVE_CONTROL;
+  delete env.PD_ACCEPT_ARCHIVE_AUDIT;
+  assert.equal(env.PD_ACCEPT_ARCHIVE_CONTROL, undefined);
+  assert.equal(env.PD_ACCEPT_ARCHIVE_AUDIT, undefined);
   const configured = configuredFlow.configure({
     context: {
+      repo,
+      pi: path.join(root, "synthetic-pi-not-executed"),
       agentDir: sourceProfile,
-      setupProofPath: path.join(root, "unused-proof.json"),
+      expectedHead: "synthetic-prevalidated-head",
+      baseline: { head: "synthetic-prevalidated-head" },
+      setupProofPath,
+      setupProof: {
+        finishedAt: new Date(0).toISOString(),
+        repository: { distHashes: {} },
+      },
     },
     launchEnv: env,
     evidence,
     privateRoot,
+    userData: directories.userData,
   });
   assert.equal(env.PI_CODING_AGENT_DIR, path.join(privateRoot, "agent"));
+  const archiveControl = path.join(privateRoot, "archive-control.json");
+  const archiveAudit = path.join(evidence, "archive-response-audit.jsonl");
   if (omitSetup) {
-    delete env.PD_ACCEPT_ARCHIVE_CONTROL;
-    delete env.PD_ACCEPT_ARCHIVE_AUDIT;
+    assert.equal(env.PD_ACCEPT_ARCHIVE_CONTROL, undefined);
+    assert.equal(env.PD_ACCEPT_ARCHIVE_AUDIT, undefined);
+    assert.equal(existsSync(archiveControl), false);
+    assert.equal(existsSync(archiveAudit), false);
+  } else {
+    assert.equal(env.PD_ACCEPT_ARCHIVE_CONTROL, archiveControl);
+    assert.equal(env.PD_ACCEPT_ARCHIVE_AUDIT, archiveAudit);
+    assert.equal(existsSync(archiveControl), true);
+    assert.equal(existsSync(archiveAudit), true);
   }
   assert.deepEqual(
     readFileSync(path.join(privateRoot, "agent", "settings.json")),
     readFileSync(path.join(sourceProfile, "settings.json")),
   );
+  if (flow === "parallel") {
+    const wrapper = path.join(privateRoot, "real-pi-with-probe");
+    assert.equal(env.PI_DECK_SM016_PI_TARGET, wrapper);
+    assert.equal(existsSync(wrapper), true);
+    assert.match(readFileSync(wrapper, "utf8"), /native-parallel-probe\.ts/);
+    assert.equal(
+      env.PD_ACCEPT_CONTROL,
+      path.join(privateRoot, "probe-control.json"),
+    );
+    assert.equal(
+      env.PD_ACCEPT_AUDIT,
+      path.join(evidence, "native-probe-audit.jsonl"),
+    );
+    assert.match(
+      readFileSync(path.join(directories.userData, "settings.json"), "utf8"),
+      /"maxRunningSessions":16/,
+    );
+  }
   const mainEntry = path.join(tooling, "electron-setup-fixture.cjs");
   const observation = await runtime.withProviderFreeElectron({
     repo,

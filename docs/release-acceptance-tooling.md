@@ -19,11 +19,18 @@ npm run test:release-tooling
 
 The first command runs offline contract tests and observer/process self-tests.
 The second also starts a **bare Electron fixture**, never Pi Deck or Pi, without
-provider/auth/profile access. It invokes the actual `makeFlow().configure`
-entry points for both Parallel and SM-016 using a synthetic credential-free
-admission profile, then exercises their shared installed archive boundary in
-bare Electron. The old omitted-setup negative control must fail the required
-installation assertion; it is not a helper-only check. Both positive controls
+provider/auth/profile access. It invokes the full default production
+`makeFlow().configure` entry point for both Parallel and SM-016 using a
+synthetic prevalidated proof context and credential-free admission profile. In
+particular, Parallel creates its admitted profile, native-probe wrapper,
+settings, and launch bindings before bare Electron exercises the installed
+archive boundary. The runtime validates the real proof before production
+configuration and again at postflight; no CLI/runtime flag or environment
+bypasses it. For both controls the fixture archive bindings are cleared before
+configuration; the positive control relies on the default setup boundary to
+restore them, while the omitted-setup control injects only an unused-path
+archive setup function and must fail the required installation assertion. It is
+not a helper-only check. Both positive controls
 preserve the fixture's original close/archive replies and the SM fixture records
 no hold or audit. It exercises actual preload delivery, hidden and unfocused windows, trusted Chromium-delivered Enter/Space/wheel input, viewport
 screenshots, original IPC response preservation, a controlled owned-main crash,

@@ -297,7 +297,10 @@ async function run() {
   context.launchEnv = launchEnv;
   context.headlessAudit = launchEnv.PD_ACCEPT_HEADLESS_AUDIT;
   context.observerRegistry = observerRegistry;
-  validateSetupProof(context);
+  // Configure only after the runtime has validated and bound this exact proof.
+  // Flows consume this receipt rather than creating a second, bypassable
+  // validation path for provider-free fixtures.
+  context.setupProof = validateSetupProof(context);
   await acceptanceFlow?.configure?.({
     context,
     launchEnv,

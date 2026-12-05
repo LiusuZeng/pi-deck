@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { runWithFlow } from "./parallel-runtime.mjs";
 import { launchProofInputHashes } from "./electron-launch.mjs";
 import { configureArchiveEntryPoint } from "./archive-entrypoint-setup.mjs";
-import { distributionHashes, validateProviderFreeProof } from "./contracts.mjs";
+import { distributionHashes } from "./contracts.mjs";
 import { admitProfile, profileHashes } from "./profile-admission.mjs";
 import {
   observeNativeInput,
@@ -32,7 +32,6 @@ const { expect: baseExpect } = directInvocation
 const expect = baseExpect?.configure({ timeout: 15_000 });
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const fileHash = (file) => hash(fs.readFileSync(file));
-const setupProofPath = cli?.setupProof;
 let setupProof;
 const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const runId = randomUUID();
@@ -185,15 +184,10 @@ function parseHarnessArgs(values) {
   };
 }
 
-let flowConfigurationOnly = false;
-let flowArchiveSetup = configureArchiveEntryPoint;
-export function makeFlow({
-  configurationOnly = false,
-  archiveSetup = configureArchiveEntryPoint,
-} = {}) {
-  flowConfigurationOnly = configurationOnly;
-  flowArchiveSetup = archiveSetup;
-  return flow;
+export function makeFlow({ archiveSetup = configureArchiveEntryPoint } = {}) {
+  // The injection is deliberately limited to the archive setup boundary; the
+  // provider-free proof always executes this production configure body.
+  return Object.assign(Object.create(flow), { archiveSetup });
 }
 const flow = {
   configure({
@@ -203,43 +197,16 @@ const flow = {
     privateRoot: owned,
     userData,
   }) {
-    if (flowConfigurationOnly) {
-      workingProfile = path.join(owned, "agent");
-      fs.mkdirSync(workingProfile, { mode: 0o700 });
-      const admitted = admitProfile(context.agentDir, workingProfile);
-      const fixture = flowArchiveSetup({
-        launchEnv,
-        evidence: output,
-        privateRoot: owned,
-        control: {
-          runId: "parallel-provider-free",
-          armed: false,
-          workspaceId: null,
-          runtimeIds: [],
-        },
-      });
-      launchEnv.PI_CODING_AGENT_DIR = workingProfile;
-      return { fixture, admitted };
-    }
     assert.equal(
       context.baseline.head,
-      cli.expectedHead,
+      context.expectedHead,
       "acceptance requires the caller-pinned clean HEAD",
     );
-    assert.equal(context.expectedHead, context.baseline.head);
+    if (!context.setupProof || !context.setupProofPath)
+      throw new Error("PARALLEL_SETUP_PROOF_CONTEXT_REQUIRED");
+    setupProof = context.setupProof;
     matrix.candidate = context.baseline.head;
-    setupProof = validateProviderFreeProof(
-      JSON.parse(fs.readFileSync(setupProofPath, "utf8")),
-      {
-        expectedHead: context.baseline.head,
-        expectedDistributionHashes: distributionHashes(
-          path.join(context.repo, "dist"),
-        ),
-        expectedInputHashes: launchProofInputHashes(context.repo),
-        now: Date.now(),
-      },
-    );
-    matrix.setup_proof_sha256 = fileHash(setupProofPath);
+    matrix.setup_proof_sha256 = fileHash(context.setupProofPath);
     matrix.setup_proof_finished_at = setupProof.finishedAt;
     matrix.dist_hashes = setupProof.repository.distHashes;
     evidence = output;
@@ -258,7 +225,7 @@ const flow = {
       `#!/bin/sh\nexec ${shellQuote(context.pi)} --extension ${shellQuote(probe)} "$@"\n`,
       { mode: 0o700 },
     );
-    const archiveFixture = flowArchiveSetup({
+    const archiveFixture = this.archiveSetup({
       launchEnv,
       evidence,
       privateRoot,
@@ -305,22 +272,25 @@ const flow = {
       ].map((name) => [path.join(here, name), fileHash(path.join(here, name))]),
     );
     frozen[wrapper] = fileHash(wrapper);
-    frozen[setupProofPath] = fileHash(setupProofPath);
+    frozen[context.setupProofPath] = fileHash(context.setupProofPath);
     matrix.input_hashes = frozen;
     matrix.profile_is_run_owned_copy = true;
     matrix.source_profile_hashes = admittedProfile.sourceHashes;
     matrix.run_profile_hashes = admittedProfile.runHashes;
     saveMatrix();
+    return { archiveFixture, admitted: admittedProfile, setupProof };
   },
   async postflight(context) {
+    const flowRepo = context.repo ?? repo;
+    const flowSetupProofPath = context.setupProofPath ?? setupProofPath;
     for (const gate of gates) clearInterval(gate.timer);
     assert.deepEqual(
-      distributionHashes(path.join(repo, "dist")),
+      distributionHashes(path.join(flowRepo, "dist")),
       setupProof.repository.distHashes,
     );
     assert.deepEqual(
-      JSON.parse(fs.readFileSync(setupProofPath, "utf8")).inputHashes,
-      launchProofInputHashes(repo),
+      JSON.parse(fs.readFileSync(flowSetupProofPath, "utf8")).inputHashes,
+      launchProofInputHashes(flowRepo),
     );
     assert.deepEqual(
       profileHashes(context.agentDir),
