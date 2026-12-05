@@ -2620,6 +2620,20 @@ test("real context bridge presents generic start failures as unknown with Inspec
         ),
       )
       .toEqual(runsBeforeInspection);
+    await reopenedDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(reopenedDialog).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Start run", exact: true }),
+    ).toBeFocused();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (workspaceId) =>
+            window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+          workspaceId,
+        ),
+      )
+      .toEqual(runsBeforeInspection);
   } finally {
     await app?.close().catch(() => undefined);
     fs.rmSync(root, { recursive: true, force: true });

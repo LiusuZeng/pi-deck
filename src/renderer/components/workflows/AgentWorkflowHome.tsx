@@ -28,6 +28,12 @@ type NoInputStartFailure = {
     { status: "unknown" | "notAccepted" }
   >;
 };
+type InputDialogOpener = {
+  dialogId: number;
+  workflowId: string;
+  workspaceId: string | undefined;
+  revision: number;
+};
 
 export interface AgentWorkflowHomeProps {
   workflows: WorkflowDefinition[];
@@ -109,6 +115,11 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
   const inputDialogWorkspace = useRef<string | undefined>(undefined);
   const inputDialogRevision = useRef<number | undefined>(undefined);
   const inputDialogVisitedRuns = useRef(false);
+  const inputDialogOpener = useRef<InputDialogOpener | undefined>(undefined);
+  const inputDialogReturnFocus = useRef<InputDialogOpener | undefined>(
+    undefined,
+  );
+  const startButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const latestWorkspace = useRef(props.workspaceId);
   const latestWorkflows = useRef(props.workflows);
   latestWorkspace.current = props.workspaceId;
@@ -160,6 +171,11 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
 
   const closeInputDialog = (dialogId: number) => {
     if (activeInputDialog.current !== dialogId) return;
+    const opener = inputDialogOpener.current;
+    if (opener?.dialogId === dialogId) {
+      inputDialogReturnFocus.current = opener;
+      inputDialogOpener.current = undefined;
+    }
     activeInputDialog.current = undefined;
     inputDialogWorkspace.current = undefined;
     inputDialogRevision.current = undefined;
@@ -263,7 +279,15 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
     } else {
       const dialogId = activeInputDialog.current;
       if (dialogId !== undefined) closeInputDialog(dialogId);
-      activeInputDialog.current = ++inputDialogSequence.current;
+      inputDialogReturnFocus.current = undefined;
+      const nextDialogId = ++inputDialogSequence.current;
+      activeInputDialog.current = nextDialogId;
+      inputDialogOpener.current = {
+        dialogId: nextDialogId,
+        workflowId: workflow.id,
+        workspaceId: props.workspaceId,
+        revision: workflow.revision,
+      };
       inputDialogWorkspace.current = props.workspaceId;
       inputDialogRevision.current = workflow.revision;
       setStartError(undefined);
@@ -324,15 +348,40 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
 
   useLayoutEffect(() => {
     if (!inputWorkflow || inputDialogSuspended) return;
-    const opener = document.activeElement as HTMLElement | null;
     const initialFocus = inputDialogRef.current?.querySelector<HTMLElement>(
       "[data-dialog-initial-focus], input:not([disabled]), button:not([disabled])",
     );
     initialFocus?.focus();
-    return () => {
-      if (opener?.isConnected) opener.focus();
-    };
   }, [inputDialogSuspended, inputWorkflow?.id]);
+
+  useLayoutEffect(() => {
+    const opener = inputDialogReturnFocus.current;
+    if (!opener) return;
+    inputDialogReturnFocus.current = undefined;
+    const workflow = latestWorkflows.current.find(
+      (candidate) => candidate.id === opener.workflowId,
+    );
+    const startButton =
+      opener.workspaceId === latestWorkspace.current &&
+      workflow?.revision === opener.revision
+        ? startButtonRefs.current.get(opener.workflowId)
+        : undefined;
+    if (startButton?.isConnected) {
+      startButton.focus();
+      return;
+    }
+    const app = document.getElementById("root");
+    if (app instanceof HTMLElement && app.isConnected) app.focus();
+    if (document.activeElement !== app) document.body?.focus();
+  });
+
+  const setStartButtonRef = (
+    workflowId: string,
+    button: HTMLButtonElement | null,
+  ) => {
+    if (button) startButtonRefs.current.set(workflowId, button);
+    else startButtonRefs.current.delete(workflowId);
+  };
 
   const showInputDialog = inputWorkflow && !inputDialogSuspended;
   const inputDialog = showInputDialog ? (
@@ -613,6 +662,7 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
                     aria-describedby={
                       !startCapability.enabled ? unavailableId : undefined
                     }
+                    ref={(button) => setStartButtonRef(onlyWorkflow.id, button)}
                     onClick={() => requestStart(onlyWorkflow)}
                   >
                     {isStarting ? "Starting…" : "Start run"}
@@ -906,6 +956,7 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
                       aria-describedby={
                         !startCapability.enabled ? unavailableId : undefined
                       }
+                      ref={(button) => setStartButtonRef(workflow.id, button)}
                       onClick={() => requestStart(workflow)}
                     >
                       {isStarting ? "Starting…" : "Start run"}

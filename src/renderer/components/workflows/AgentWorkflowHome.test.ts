@@ -360,6 +360,8 @@ describe("AgentWorkflowHome", () => {
         ?.click(),
     );
     expect(container?.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(button("Start run"));
+    expect(start).toHaveBeenCalledTimes(2);
     act(() => button("Start run").click());
     const freshDialog = container!.querySelector('[role="dialog"]')!;
     expect(
@@ -411,6 +413,7 @@ describe("AgentWorkflowHome", () => {
     );
     expect(container?.querySelector('[role="dialog"]')).toBeNull();
     expect(container?.textContent).not.toContain("Inspect runs");
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("keeps a zero-input unknown outcome locked until runs are inspected", async () => {
