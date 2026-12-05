@@ -402,6 +402,7 @@ function installForTest(options) {
   }
 
   ipcMain.handle = patchedHandle;
+  globalThis.__PI_DECK_ARCHIVE_RESPONSE_GATE_INSTALLED__ = true;
   return {
     control: initialControl,
     uninstall() {

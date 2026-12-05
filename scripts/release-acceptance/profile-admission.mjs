@@ -92,9 +92,10 @@ export function admitProfile(sourceRoot, targetRoot) {
     fs.chmodSync(target, 0o600);
   }
   const sourceHashes = hashes(files);
+  const runHashes = hashes(readAdmittedProfile(targetRoot));
   return {
     sourceHashes,
-    runHashes: sourceHashes,
+    runHashes,
     settingsBytes: files.get("settings.json"),
   };
 }
