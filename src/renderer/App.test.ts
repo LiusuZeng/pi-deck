@@ -3157,14 +3157,29 @@ describe("renderer destructive session confirmation", () => {
         3,
       ),
     ).toBe(false);
+    const runtimeChanged = {
+      ...session,
+      runtimeBacked: true,
+      status: "working",
+    };
     expect(
       __rendererTestHooks.sessionDeletionConfirmationMatches(
         token,
-        { ...session, runtimeBacked: true, status: "working" },
+        runtimeChanged,
         drafts,
         3,
       ),
     ).toBe(false);
+    // Runtime closure is an acknowledged consequence of this transaction, not
+    // a newer draft: exact composer identity remains safe to clean on success.
+    expect(
+      __rendererTestHooks.sessionDeletionCleanupMatches(
+        token,
+        runtimeChanged,
+        drafts,
+        3,
+      ),
+    ).toBe(true);
     expect(
       __rendererTestHooks.sessionDeletionConfirmationMatches(
         token,
@@ -3174,6 +3189,25 @@ describe("renderer destructive session confirmation", () => {
           [session.id]: { ...drafts[session.id], text: "new text" },
         },
         4,
+      ),
+    ).toBe(false);
+    // Attachment ids/tokens are structured identities, not delimiter-joined
+    // text: replacement and order changes require fresh acknowledgement.
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        session,
+        {
+          ...drafts,
+          [session.id]: {
+            ...drafts[session.id],
+            attachments: [
+              { id: "image", selectedPathToken: "token-b" },
+              { id: "other", selectedPathToken: "token-a" },
+            ],
+          },
+        },
+        3,
       ),
     ).toBe(false);
   });
@@ -3210,6 +3244,33 @@ describe("renderer destructive session confirmation", () => {
         revisions,
       ),
     ).toBe(false);
+  });
+
+  it("includes idle attached saved files in the disclosed bulk candidate set", () => {
+    const idleAttached = {
+      ...savedSession("attached", "/sessions/attached.jsonl"),
+      runtimeBacked: true,
+      resumeBacked: false,
+      status: "idle",
+    };
+    const busyAttached = { ...idleAttached, id: "busy", status: "working" };
+    const candidates = __rendererTestHooks.savedSessionsForProject(
+      [idleAttached, busyAttached],
+      "workspace-a",
+    );
+    expect(candidates).toEqual([idleAttached, busyAttached]);
+    const token = __rendererTestHooks.bulkDeletionConfirmation(
+      "workspace-a",
+      candidates,
+      {},
+      new Map(),
+    );
+    expect(__rendererTestHooks.deletionConsequences(token.sessions[0])).toEqual(
+      ["the attached Pi runtime will be stopped"],
+    );
+    expect(__rendererTestHooks.deletionConsequences(token.sessions[1])).toEqual(
+      ["active Pi work will be stopped"],
+    );
   });
 });
 
@@ -4505,14 +4566,16 @@ describe("renderer session actions", () => {
       attachedCurrentProject,
     ] as any;
 
+    // Idle attached rows are now deliberate bulk-delete candidates so their
+    // runtime shutdown is disclosed, but folder identity still has no role.
     expect(
       __rendererTestHooks.savedSessionsForProject(sessions, "workspace-a"),
-    ).toEqual([currentSaved]);
+    ).toEqual([currentSaved, attachedCurrentProject]);
     expect(
       __rendererTestHooks
         .removeSavedSessionsForProject(sessions, "workspace-a")
         .map((session: any) => session.id),
-    ).toEqual(["other-project-saved", "attached-current"]);
+    ).toEqual(["other-project-saved"]);
   });
 
   it("preserves hidden runtimes and typed drafts while refreshing another workspace", () => {

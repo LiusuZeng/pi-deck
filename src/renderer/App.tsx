@@ -1179,6 +1179,11 @@ interface ComposerDraftState {
 
 type ComposerDraftsBySession = Record<string, ComposerDraftState | undefined>;
 
+interface AttachmentSelectionIdentity {
+  id: string;
+  selectedPathToken: string;
+}
+
 interface SessionDeletionConfirmation {
   sessionId: string;
   sessionFile: string;
@@ -1186,7 +1191,9 @@ interface SessionDeletionConfirmation {
   projectId?: string;
   composerRevision: number;
   draftText: string;
-  attachmentSelectionIds: readonly string[];
+  attachmentSelections: readonly AttachmentSelectionIdentity[];
+  /** The one-use renderer owner that supplied the disclosed attachments. */
+  attachmentOwnerId?: string;
   runtimeBacked: boolean;
   runtimeBusy: boolean;
 }
@@ -1990,6 +1997,18 @@ export function App(): ReactElement {
     const revision = ++nextComposerRevisionRef.current;
     composerRevisionBySessionRef.current.set(sessionId, revision);
     return revision;
+  }
+
+  /** Read the same authoritative refs used by destructive IPC and cleanup. */
+  function deletionConfirmationForSession(
+    session: SessionViewModel,
+  ): SessionDeletionConfirmation {
+    return sessionDeletionConfirmation(
+      session,
+      composerDraftsRef.current,
+      composerRevision(session.id),
+      attachmentOwnersBySession.current.get(session.id),
+    );
   }
 
   function clearAcceptedComposerDraft(
@@ -4031,35 +4050,109 @@ export function App(): ReactElement {
   }
 
   /**
-   * Complete a deletion only for rows main has confirmed absent. The untouched
-   * candidate rows retain both their composer state and main-process owners.
+   * Complete only the exact rows and composer generations that main confirmed
+   * absent. A result is authoritative about a file, not about a newer row or
+   * draft which happened to reuse its runtime id while IPC was in flight.
    */
   function finalizeSavedSessionDeletion(
-    candidates: readonly SessionViewModel[],
-    removed: readonly SessionViewModel[],
+    candidates: readonly SessionDeletionConfirmation[],
+    deletedSessionFiles: readonly string[],
   ): void {
-    const removedIds = new Set(removed.map((session) => session.id));
-    if (removedIds.size === 0) {
-      for (const session of candidates) {
-        unblockAttachmentOwner(session.id);
-      }
-      return;
-    }
-
-    discardComposerAttachmentOwners([...removedIds]);
-    for (const session of candidates) {
-      if (!removedIds.has(session.id)) {
-        unblockAttachmentOwner(session.id);
-      }
-    }
-
-    // Preserve updates that arrived while the deletion IPC was in flight and
-    // only remove rows known to have been torn down.
-    const remainingSessions = removeSessionsByIds(
-      sessionsRef.current,
-      removedIds,
+    const deletedFiles = new Set(deletedSessionFiles);
+    const removed = candidates.filter((candidate) =>
+      deletedFiles.has(candidate.sessionFile),
     );
-    setSessions((items) => removeSessionsByIds(items, removedIds));
+    const removedIds = new Set(removed.map((candidate) => candidate.sessionId));
+
+    for (const candidate of candidates) {
+      // The blocker protects only this transaction; keep a newer owner usable
+      // even if the old file was deleted.
+      unblockAttachmentOwner(candidate.sessionId);
+    }
+    if (removed.length === 0) return;
+
+    const cleanup = removed.filter((candidate) => {
+      const current = sessionsRef.current.find(
+        (session) =>
+          session.id === candidate.sessionId &&
+          session.sessionFile === candidate.sessionFile,
+      );
+      return (
+        current !== undefined &&
+        sessionDeletionCleanupMatches(
+          candidate,
+          current,
+          composerDraftsRef.current,
+          composerRevision(candidate.sessionId),
+          attachmentOwnersBySession.current.get(candidate.sessionId),
+        )
+      );
+    });
+    const cleanupIds = new Set(cleanup.map((candidate) => candidate.sessionId));
+    const cleanupSessions = sessionsRef.current.filter(
+      (session) =>
+        cleanupIds.has(session.id) &&
+        cleanup.some(
+          (candidate) =>
+            candidate.sessionId === session.id &&
+            candidate.sessionFile === session.sessionFile,
+        ),
+    );
+    if (cleanupSessions.length > 0) {
+      reportComposerDraftPersistenceResult(
+        composerDraftPersistenceRef.current!.discardSessions(cleanupSessions),
+      );
+    }
+    const ownerIds = cleanup.flatMap((candidate) => {
+      const ownerId = attachmentOwnersBySession.current.get(
+        candidate.sessionId,
+      );
+      if (ownerId !== candidate.attachmentOwnerId) return [];
+      attachmentReselectionSessionIdsRef.current.delete(candidate.sessionId);
+      attachmentOwnersBySession.current.delete(candidate.sessionId);
+      return ownerId === undefined ? [] : [ownerId];
+    });
+    if (cleanupIds.size > 0) {
+      setComposerDrafts((items) => {
+        let next = items;
+        for (const candidate of cleanup) {
+          // Do not clear text or attachments entered after the acknowledged
+          // snapshot. That newer generation is intentionally retained.
+          if (
+            composerRevision(candidate.sessionId) === candidate.composerRevision
+          ) {
+            next = clearComposerDraftsForSessions(next, [candidate.sessionId]);
+          }
+        }
+        return next;
+      });
+    }
+    for (const ownerId of ownerIds) {
+      void releaseAttachmentOwner(window.piDeck.attachments, ownerId).catch(
+        () => undefined,
+      );
+    }
+
+    // Remove only a row which still names the file main removed. Never clean
+    // by id alone: an incoming canonical row can legitimately reuse that id.
+    const remainingSessions = sessionsRef.current.filter(
+      (session) =>
+        !removed.some(
+          (candidate) =>
+            candidate.sessionId === session.id &&
+            candidate.sessionFile === session.sessionFile,
+        ),
+    );
+    setSessions((items) =>
+      items.filter(
+        (session) =>
+          !removed.some(
+            (candidate) =>
+              candidate.sessionId === session.id &&
+              candidate.sessionFile === session.sessionFile,
+          ),
+      ),
+    );
     if (removedIds.has(selectedSessionIdRef.current)) {
       const nextSession =
         remainingSessions.find((session) => session.runtimeBacked) ??
@@ -6959,10 +7052,36 @@ export function App(): ReactElement {
       );
       return false;
     }
+    const ownerId = attachmentOwnersBySession.current.get(session.id);
+    const sessionFile = session.sessionFile;
+    const workspaceId = session.workspaceId;
     intentionallyClosingRuntimeIds.current.add(session.id);
     try {
       await window.piDeck.chat.closeSession({ runtimeId: session.id });
-      discardComposerAttachmentOwner(session.id);
+      // Closing crosses an async IPC boundary. Do not clear an owner/draft
+      // created after the close began, and do not proceed with membership work
+      // for a row whose canonical identity changed underneath the dialog.
+      const current = sessionsRef.current.find(
+        (item) => item.id === session.id && item.sessionFile === sessionFile,
+      );
+      if (
+        current === undefined ||
+        current.workspaceId !== workspaceId ||
+        isSessionBusy(current) ||
+        hasComposerDraft(composerDraftsRef.current, session.id) ||
+        attachmentOwnersBySession.current.get(session.id) !== ownerId
+      ) {
+        setComposerError(
+          "Session details changed while its runtime was closing. Review the session before changing its workspace membership.",
+        );
+        return false;
+      }
+      if (ownerId !== undefined) {
+        attachmentOwnersBySession.current.delete(session.id);
+        void releaseAttachmentOwner(window.piDeck.attachments, ownerId).catch(
+          () => undefined,
+        );
+      }
       setSessions((items) => closeRuntimeInSessionState(items, session.id));
       return true;
     } catch (error) {
@@ -7493,21 +7612,27 @@ export function App(): ReactElement {
   }
 
   async function handleDeleteAllSessions(confirmed = false): Promise<void> {
-    const workspaceId = currentWorkspace.id;
-    const savedSessions = savedSessionsForProject(sessions, workspaceId);
+    const workspaceId = currentWorkspaceRef.current.id;
+    const savedSessions = savedSessionsForProject(
+      sessionsRef.current,
+      workspaceId,
+    );
     if (savedSessions.length === 0) {
-      setUiMessage("No inactive saved sessions to delete.");
+      setUiMessage("No saved sessions to delete.");
       return;
     }
+    const freshConfirmation = (): BulkDeletionConfirmation =>
+      bulkDeletionConfirmation(
+        workspaceId,
+        savedSessionsForProject(sessionsRef.current, workspaceId),
+        composerDraftsRef.current,
+        composerRevisionBySessionRef.current,
+        attachmentOwnersBySession.current,
+      );
     if (!confirmed) {
       setWorkspaceDialog({
         kind: "deleteAll",
-        confirmation: bulkDeletionConfirmation(
-          workspaceId,
-          savedSessions,
-          composerDraftsRef.current,
-          composerRevisionBySessionRef.current,
-        ),
+        confirmation: freshConfirmation(),
       });
       return;
     }
@@ -7515,62 +7640,69 @@ export function App(): ReactElement {
       workspaceDialog?.kind === "deleteAll"
         ? workspaceDialog.confirmation
         : undefined;
+    // Capture one fresh ref snapshot. This exact token drives acknowledgement,
+    // IPC arguments, attachment blocking, and result cleanup; no render-time
+    // rows or awaits may slip between those boundaries.
+    const candidates = savedSessionsForProject(
+      sessionsRef.current,
+      workspaceId,
+    );
     if (
       confirmation === undefined ||
       !bulkDeletionConfirmationMatches(
         confirmation,
         workspaceId,
-        savedSessionsForProject(sessionsRef.current, workspaceId),
+        candidates,
         composerDraftsRef.current,
         composerRevisionBySessionRef.current,
+        attachmentOwnersBySession.current,
       )
     ) {
       setWorkspaceDialog({
         kind: "deleteAll",
-        confirmation: bulkDeletionConfirmation(
-          workspaceId,
-          savedSessionsForProject(sessionsRef.current, workspaceId),
-          composerDraftsRef.current,
-          composerRevisionBySessionRef.current,
-        ),
+        confirmation: freshConfirmation(),
       });
       setUiMessage(
         "Deletion details changed. Review the updated confirmation before deleting.",
       );
       return;
     }
+    const candidateConfirmations = candidates.map(
+      deletionConfirmationForSession,
+    );
+    const projectId = projectIdForWorkspace(currentWorkspaceRef.current);
 
     await runBusyDialogTransaction(
       workspaceDialogBusyRef,
       setWorkspaceDialogBusy,
       async () => {
-        for (const session of savedSessions) {
-          blockAttachmentOwner(session.id);
+        for (const candidate of candidateConfirmations) {
+          blockAttachmentOwner(candidate.sessionId);
+          // Main closes idle attached bulk candidates before deleting their
+          // file. Treat that worker exit as transaction-owned so it cannot
+          // expire a still-needed draft/owner on a later per-file failure.
+          if (candidate.runtimeBacked && !candidate.runtimeBusy) {
+            intentionallyClosingRuntimeIds.current.add(candidate.sessionId);
+          }
         }
         try {
           const result = await window.piDeck.chat.deleteAllSessions({
             workspaceId,
-            projectId: projectIdForWorkspace(currentWorkspace),
+            projectId,
           });
-          // Counts are not enough when Pi skips individual files. Main returns
-          // the exact canonical files it removed, so drafts on skipped rows stay
-          // intact instead of being blanket-discarded.
+          // The returned canonical file set, rather than an approximate count,
+          // is the only authority for row/draft/owner cleanup.
           finalizeSavedSessionDeletion(
-            savedSessions,
-            savedSessionsForDeletedFiles(
-              savedSessions,
-              result.deletedSessionFiles,
-            ),
+            candidateConfirmations,
+            result.deletedSessionFiles,
           );
           setWorkspaceDialog(undefined);
           setUiMessage(
-            `Deleted ${result.deletedCount} saved session${result.deletedCount === 1 ? "" : "s"}.${result.skippedCount > 0 ? ` Skipped ${result.skippedCount} attached or unavailable session${result.skippedCount === 1 ? "" : "s"}.` : ""}`,
+            `Deleted ${result.deletedCount} saved session${result.deletedCount === 1 ? "" : "s"}.${result.skippedCount > 0 ? ` Skipped ${result.skippedCount} busy or unavailable session${result.skippedCount === 1 ? "" : "s"}.` : ""}`,
           );
         } catch (error) {
-          // Main returns successful prefixes as an exact result. A rejected
-          // bulk request has no confirmed removals, so preserve every draft.
-          for (const session of savedSessions) {
-            unblockAttachmentOwner(session.id);
+          for (const candidate of candidateConfirmations) {
+            unblockAttachmentOwner(candidate.sessionId);
           }
           setUiMessage(
             `Failed to delete saved sessions: ${error instanceof Error ? error.message : String(error)}. Drafts were retained; refresh before retrying.`,
@@ -7625,7 +7757,7 @@ export function App(): ReactElement {
     sessionId: string,
     confirmed = false,
   ): Promise<void> {
-    const session = sessions.find((item) => item.id === sessionId);
+    const session = sessionsRef.current.find((item) => item.id === sessionId);
     if (
       session === undefined ||
       typeof session.sessionFile !== "string" ||
@@ -7638,11 +7770,7 @@ export function App(): ReactElement {
       setWorkspaceDialog({
         kind: "delete",
         sessionId,
-        confirmation: sessionDeletionConfirmation(
-          session,
-          composerDraftsRef.current,
-          composerRevision(session.id),
-        ),
+        confirmation: deletionConfirmationForSession(session),
       });
       return;
     }
@@ -7651,52 +7779,62 @@ export function App(): ReactElement {
       workspaceDialog.sessionId === sessionId
         ? workspaceDialog.confirmation
         : undefined;
+    // Use only the current ref snapshot after acknowledgement. It is then the
+    // sole source for IPC, runtime teardown bookkeeping, and exact cleanup.
+    const candidate = sessionsRef.current.find((item) => item.id === sessionId);
     if (
+      candidate === undefined ||
       confirmation === undefined ||
       !sessionDeletionConfirmationMatches(
         confirmation,
-        session,
+        candidate,
         composerDraftsRef.current,
-        composerRevision(session.id),
+        composerRevision(candidate.id),
+        attachmentOwnersBySession.current.get(candidate.id),
       )
     ) {
-      setWorkspaceDialog({
-        kind: "delete",
-        sessionId,
-        confirmation: sessionDeletionConfirmation(
-          session,
-          composerDraftsRef.current,
-          composerRevision(session.id),
-        ),
-      });
+      if (
+        candidate !== undefined &&
+        typeof candidate.sessionFile === "string"
+      ) {
+        setWorkspaceDialog({
+          kind: "delete",
+          sessionId,
+          confirmation: deletionConfirmationForSession(candidate),
+        });
+      } else {
+        setWorkspaceDialog(undefined);
+      }
       setUiMessage(
         "Deletion details changed. Review the updated confirmation before deleting.",
       );
       return;
     }
-    const sessionFile = confirmation.sessionFile;
+    const candidateConfirmation = deletionConfirmationForSession(candidate);
 
     await runBusyDialogTransaction(
       workspaceDialogBusyRef,
       setWorkspaceDialogBusy,
       async () => {
-        blockAttachmentOwner(session.id);
-        if (session.runtimeBacked) {
+        blockAttachmentOwner(candidateConfirmation.sessionId);
+        if (candidateConfirmation.runtimeBacked) {
           // Main must close an attached Pi worker before moving its live
           // session file. Suppress that expected exit during the transaction.
-          intentionallyClosingRuntimeIds.current.add(session.id);
+          intentionallyClosingRuntimeIds.current.add(
+            candidateConfirmation.sessionId,
+          );
         }
         try {
           const result = await window.piDeck.chat.deleteSession({
-            workspaceId: session.workspaceId,
-            ...(session.projectId !== undefined
-              ? { projectId: session.projectId }
+            workspaceId: candidateConfirmation.workspaceId,
+            ...(candidateConfirmation.projectId !== undefined
+              ? { projectId: candidateConfirmation.projectId }
               : {}),
-            sessionFile,
+            sessionFile: candidateConfirmation.sessionFile,
           });
           finalizeSavedSessionDeletion(
-            [session],
-            savedSessionsForDeletedFiles([session], [result.sessionFile]),
+            [candidateConfirmation],
+            [result.sessionFile],
           );
           setWorkspaceDialog(undefined);
           setUiMessage("Deleted Pi session.");
@@ -7704,12 +7842,14 @@ export function App(): ReactElement {
           const message =
             error instanceof Error ? error.message : String(error);
           let runtimeDetached = false;
-          if (session.runtimeBacked) {
+          if (candidateConfirmation.runtimeBacked) {
             try {
               await window.piDeck.chat.getRuntimeStatus({
-                runtimeId: session.id,
+                runtimeId: candidateConfirmation.sessionId,
               });
-              intentionallyClosingRuntimeIds.current.delete(session.id);
+              intentionallyClosingRuntimeIds.current.delete(
+                candidateConfirmation.sessionId,
+              );
             } catch (statusError) {
               runtimeDetached = isDetachedRuntimeError(
                 statusError instanceof Error
@@ -7717,7 +7857,9 @@ export function App(): ReactElement {
                   : String(statusError),
               );
               if (!runtimeDetached) {
-                intentionallyClosingRuntimeIds.current.delete(session.id);
+                intentionallyClosingRuntimeIds.current.delete(
+                  candidateConfirmation.sessionId,
+                );
               }
             }
           }
@@ -7727,10 +7869,13 @@ export function App(): ReactElement {
             // Keep the same row/id so a later resume can atomically transfer its
             // typed draft and still-live attachment tokens to the new runtime.
             setSessions((items) =>
-              closeRuntimeInSessionState(items, session.id),
+              closeRuntimeInSessionState(
+                items,
+                candidateConfirmation.sessionId,
+              ),
             );
           }
-          unblockAttachmentOwner(session.id);
+          unblockAttachmentOwner(candidateConfirmation.sessionId);
           setUiMessage(
             runtimeDetached
               ? `Failed to delete session after closing its runtime: ${message}. The saved file and draft were retained; click the session to resume.`
@@ -9533,10 +9678,25 @@ function hasComposerDraft(
   );
 }
 
+function sameAttachmentSelections(
+  left: readonly AttachmentSelectionIdentity[],
+  right: readonly AttachmentSelectionIdentity[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (attachment, index) =>
+        attachment.id === right[index]?.id &&
+        attachment.selectedPathToken === right[index]?.selectedPathToken,
+    )
+  );
+}
+
 function sessionDeletionConfirmation(
   session: SessionViewModel,
   drafts: ComposerDraftsBySession,
   composerRevision: number,
+  attachmentOwnerId?: string,
 ): SessionDeletionConfirmation {
   const draft = composerDraftForSession(drafts, session.id);
   return {
@@ -9548,9 +9708,11 @@ function sessionDeletionConfirmation(
       : { projectId: session.projectId }),
     composerRevision,
     draftText: draft.text,
-    attachmentSelectionIds: draft.attachments.map(
-      (attachment) => `${attachment.id}:${attachment.selectedPathToken}`,
-    ),
+    attachmentSelections: draft.attachments.map((attachment) => ({
+      id: attachment.id,
+      selectedPathToken: attachment.selectedPathToken,
+    })),
+    ...(attachmentOwnerId === undefined ? {} : { attachmentOwnerId }),
     runtimeBacked: session.runtimeBacked,
     runtimeBusy: isSessionBusy(session),
   };
@@ -9561,12 +9723,14 @@ function sessionDeletionConfirmationMatches(
   session: SessionViewModel,
   drafts: ComposerDraftsBySession,
   composerRevision: number,
+  attachmentOwnerId?: string,
 ): boolean {
   if (typeof session.sessionFile !== "string") return false;
   const current = sessionDeletionConfirmation(
     session,
     drafts,
     composerRevision,
+    attachmentOwnerId,
   );
   return (
     confirmation.sessionId === current.sessionId &&
@@ -9575,10 +9739,47 @@ function sessionDeletionConfirmationMatches(
     confirmation.projectId === current.projectId &&
     confirmation.composerRevision === current.composerRevision &&
     confirmation.draftText === current.draftText &&
+    confirmation.attachmentOwnerId === current.attachmentOwnerId &&
     confirmation.runtimeBacked === current.runtimeBacked &&
     confirmation.runtimeBusy === current.runtimeBusy &&
-    confirmation.attachmentSelectionIds.join("\u0000") ===
-      current.attachmentSelectionIds.join("\u0000")
+    sameAttachmentSelections(
+      confirmation.attachmentSelections,
+      current.attachmentSelections,
+    )
+  );
+}
+
+/**
+ * A delete transaction itself can detach a runtime before its result returns.
+ * Runtime state is therefore part of acknowledgement, but not result cleanup;
+ * identity and composer/owner generations remain exact in both phases.
+ */
+function sessionDeletionCleanupMatches(
+  confirmation: SessionDeletionConfirmation,
+  session: SessionViewModel,
+  drafts: ComposerDraftsBySession,
+  composerRevision: number,
+  attachmentOwnerId?: string,
+): boolean {
+  if (typeof session.sessionFile !== "string") return false;
+  const current = sessionDeletionConfirmation(
+    session,
+    drafts,
+    composerRevision,
+    attachmentOwnerId,
+  );
+  return (
+    confirmation.sessionId === current.sessionId &&
+    confirmation.sessionFile === current.sessionFile &&
+    confirmation.workspaceId === current.workspaceId &&
+    confirmation.projectId === current.projectId &&
+    confirmation.composerRevision === current.composerRevision &&
+    confirmation.draftText === current.draftText &&
+    confirmation.attachmentOwnerId === current.attachmentOwnerId &&
+    sameAttachmentSelections(
+      confirmation.attachmentSelections,
+      current.attachmentSelections,
+    )
   );
 }
 
@@ -9587,6 +9788,7 @@ function bulkDeletionConfirmation(
   sessions: readonly SessionViewModel[],
   drafts: ComposerDraftsBySession,
   revisions: ReadonlyMap<string, number>,
+  attachmentOwners?: ReadonlyMap<string, string>,
 ): BulkDeletionConfirmation {
   return {
     workspaceId,
@@ -9595,6 +9797,7 @@ function bulkDeletionConfirmation(
         session,
         drafts,
         revisions.get(session.id) ?? 0,
+        attachmentOwners?.get(session.id),
       ),
     ),
   };
@@ -9606,6 +9809,7 @@ function bulkDeletionConfirmationMatches(
   sessions: readonly SessionViewModel[],
   drafts: ComposerDraftsBySession,
   revisions: ReadonlyMap<string, number>,
+  attachmentOwners?: ReadonlyMap<string, string>,
 ): boolean {
   if (
     confirmation.workspaceId !== workspaceId ||
@@ -9619,8 +9823,21 @@ function bulkDeletionConfirmationMatches(
       sessions[index]!,
       drafts,
       revisions.get(sessions[index]!.id) ?? 0,
+      attachmentOwners?.get(sessions[index]!.id),
     ),
   );
+}
+
+function deletionConfirmLabel(
+  confirmation: SessionDeletionConfirmation,
+): string {
+  if (
+    confirmation.draftText.trim().length > 0 ||
+    confirmation.attachmentSelections.length > 0
+  ) {
+    return "Discard draft and delete";
+  }
+  return confirmation.runtimeBacked ? "Stop and delete" : "Delete session";
 }
 
 function deletionConsequences(
@@ -9629,7 +9846,7 @@ function deletionConsequences(
   const consequences: string[] = [];
   if (confirmation.draftText.trim().length > 0)
     consequences.push("unsent draft text");
-  if (confirmation.attachmentSelectionIds.length > 0)
+  if (confirmation.attachmentSelections.length > 0)
     consequences.push("selected attachments");
   if (confirmation.runtimeBacked) {
     consequences.push(
@@ -9806,9 +10023,14 @@ function savedSessionsForProject(
   sessions: SessionViewModel[],
   projectId: string,
 ): SessionViewModel[] {
+  // An attached idle runtime still has a durable saved file. It is a bulk
+  // candidate: main will close it before deletion, while genuinely busy work
+  // remains skipped. Excluding it here made the confirmation understate that
+  // shutdown and let the renderer clean up a different candidate set.
   return sessions.filter(
     (session) =>
-      session.resumeBacked === true &&
+      (session.resumeBacked === true || session.runtimeBacked === true) &&
+      typeof session.sessionFile === "string" &&
       sessionBelongsToProject(session, projectId),
   );
 }
@@ -9831,7 +10053,7 @@ function removeSavedSessionsForProject(
 ): SessionViewModel[] {
   return sessions.filter(
     (session) =>
-      session.resumeBacked !== true ||
+      (session.resumeBacked !== true && session.runtimeBacked !== true) ||
       !sessionBelongsToProject(session, projectId),
   );
 }
@@ -12806,6 +13028,11 @@ function WorkspaceManagementDialog(props: {
         props.workspaces.some(
           (workspace) => workspace.id === session.workspaceId,
         );
+  const destinationAvailable = props.workspaces.some(
+    (workspace) =>
+      workspace.id === destinationWorkspaceId &&
+      workspace.id !== session?.workspaceId,
+  );
   const archiveBlockedReason = archiveWorkspaceBlockReason(
     props.sessions,
     props.composerDrafts,
@@ -12814,6 +13041,16 @@ function WorkspaceManagementDialog(props: {
     props.pendingTaskSubmissions,
     props.multitask,
   );
+  const bulkDeletion =
+    props.dialog.kind === "deleteAll" ? props.dialog.confirmation.sessions : [];
+  const bulkIdleAttachedCount = bulkDeletion.filter(
+    (item) => item.runtimeBacked && !item.runtimeBusy,
+  ).length;
+  const bulkBusyCount = bulkDeletion.filter((item) => item.runtimeBusy).length;
+  const bulkDraftCount = bulkDeletion.filter(
+    (item) =>
+      item.draftText.trim().length > 0 || item.attachmentSelections.length > 0,
+  ).length;
   const testId =
     props.dialog.kind === "create"
       ? "workspace-create-dialog"
@@ -13095,7 +13332,10 @@ function WorkspaceManagementDialog(props: {
               <select
                 aria-label="Destination workspace"
                 disabled={
-                  props.busy || !membershipMutable || !moveTargetAvailable
+                  props.busy ||
+                  !membershipMutable ||
+                  !moveTargetAvailable ||
+                  (destinationWorkspaceId.length > 0 && !destinationAvailable)
                 }
                 value={destinationWorkspaceId}
                 onChange={(event) =>
@@ -13121,7 +13361,7 @@ function WorkspaceManagementDialog(props: {
                   props.busy ||
                   !membershipMutable ||
                   !moveTargetAvailable ||
-                  destinationWorkspaceId.length === 0
+                  !destinationAvailable
                 }
                 variant="solid"
                 onClick={() =>
@@ -13170,13 +13410,9 @@ function WorkspaceManagementDialog(props: {
         {props.dialog.kind === "delete" ? (
           <DialogConfirmation
             busy={props.busy}
-            confirmLabel={
-              deletionConsequences(props.dialog.confirmation).length > 0
-                ? "Discard draft and delete"
-                : "Delete session"
-            }
+            confirmLabel={deletionConfirmLabel(props.dialog.confirmation)}
             danger
-            note={`Delete “${session?.title ?? "this session"}” and its Pi session file (moved to Trash when possible), unlike Remove from workspace.${deletionConsequences(props.dialog.confirmation).length > 0 ? ` This also discards ${deletionConsequences(props.dialog.confirmation).join(", ")}; Trash cannot restore unsent text or undo tool side effects.` : ""}`}
+            note={`Delete “${session?.title ?? "this session"}” and its Pi session file (moved to Trash when possible), unlike Remove from workspace.${deletionConsequences(props.dialog.confirmation).length > 0 ? ` This also ${deletionConsequences(props.dialog.confirmation).join(", ")}; Trash cannot restore unsent text or undo tool side effects.` : ""}`}
             onClose={props.onClose}
             onConfirm={() => session && props.onDelete(session.id)}
           />
@@ -13186,7 +13422,7 @@ function WorkspaceManagementDialog(props: {
             busy={props.busy}
             confirmLabel="Delete saved sessions"
             danger
-            note={`Delete inactive Pi session files in this workspace (moved to Trash when possible). ${props.dialog.confirmation.sessions.filter((item) => deletionConsequences(item).length > 0).length > 0 ? "Eligible unsent drafts and attachments will be discarded; attached or unavailable sessions may be skipped." : "Attached or unavailable sessions may be skipped."}`}
+            note={`Delete the ${bulkDeletion.length} saved Pi session${bulkDeletion.length === 1 ? "" : "s"} acknowledged in this workspace (moved to Trash when possible).${bulkDraftCount > 0 ? ` Unsent draft text or selected attachments for ${bulkDraftCount} session${bulkDraftCount === 1 ? "" : "s"} will be discarded.` : ""}${bulkIdleAttachedCount > 0 ? ` ${bulkIdleAttachedCount} idle attached Pi runtime${bulkIdleAttachedCount === 1 ? " will be stopped" : "s will be stopped"} before deletion.` : ""}${bulkBusyCount > 0 ? ` ${bulkBusyCount} busy session${bulkBusyCount === 1 ? " is" : "s are"} expected to be skipped.` : ""} Other unavailable or newly busy sessions may be skipped; only main's returned canonical file set clears drafts and attachments.`}
             onClose={props.onClose}
             onConfirm={props.onDeleteAll}
           />
@@ -16698,8 +16934,10 @@ export const __rendererTestHooks = {
   savedSessionsForDeletedFiles,
   sessionDeletionConfirmation,
   sessionDeletionConfirmationMatches,
+  sessionDeletionCleanupMatches,
   bulkDeletionConfirmation,
   bulkDeletionConfirmationMatches,
+  deletionConfirmLabel,
   deletionConsequences,
   removeSavedSessionsForProject,
   replaceWorkspaceSavedRows,

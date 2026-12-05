@@ -1085,13 +1085,21 @@ async function pasteTinyImageAttachment(
   );
 }
 
-async function confirmDeleteSessionDialog(page: Page): Promise<void> {
+async function confirmDeleteSessionDialog(
+  page: Page,
+  confirmLabel:
+    | "Delete session"
+    | "Stop and delete"
+    | "Discard draft and delete",
+  disclosedConsequence?: string,
+): Promise<void> {
   const dialog = page.getByTestId("session-delete-dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("unlike Remove from workspace");
-  await dialog
-    .getByRole("button", { name: /Delete session|Discard draft and delete/ })
-    .click();
+  if (disclosedConsequence !== undefined) {
+    await expect(dialog).toContainText(disclosedConsequence);
+  }
+  await dialog.getByRole("button", { name: confirmLabel, exact: true }).click();
 }
 
 async function selectPromptDestinationInUi(
@@ -1971,26 +1979,40 @@ test("workspace management UI keeps Pi JSONL membership reversible and deletion 
     await expect(sessionRow).toBeVisible();
 
     await createWorkspaceInUi(page, "UI destination");
-    await selectWorkspaceInUi(page, "UI source renamed");
-    const sessionActions = page.getByRole("button", {
+    // Keep destination active while opening the saved row under its owner.
+    // This is the owner-vs-active regression: filtering from active Work
+    // would offer the source and omit the actual destination.
+    await expect(
+      page.getByRole("button", { name: "Workspace: UI destination" }),
+    ).toHaveAttribute("aria-current", "page");
+    const sourceWorkspaceRow = page.locator(".workspace-tree-item").filter({
+      has: page.getByRole("button", {
+        name: "Workspace: UI source renamed",
+        exact: true,
+      }),
+    });
+    const sessionActions = sourceWorkspaceRow.getByRole("button", {
       name: "Session actions for ui-membership",
+      exact: true,
     });
     await sessionActions.click();
     await page.getByRole("menuitem", { name: "Move to workspace…" }).click();
     const moveDialog = page.getByTestId("session-move-dialog");
     await expect(moveDialog).toBeVisible();
-    await moveDialog
-      .getByLabel("Destination workspace")
-      .selectOption({ label: "UI destination" });
+    const destinations = moveDialog.getByLabel("Destination workspace");
+    await expect(
+      destinations.getByRole("option", { name: "UI destination" }),
+    ).toHaveCount(1);
+    await expect(
+      destinations.getByRole("option", { name: "UI source renamed" }),
+    ).toHaveCount(0);
+    await destinations.selectOption({ label: "UI destination" });
     await moveDialog.getByRole("button", { name: "Move session" }).click();
-    // The sidebar now keeps destination workspaces browseable in place. Scope
-    // the source assertion to the active workspace tree instead of assuming
-    // a moved row disappears from the entire sidebar.
     await expect(
       page
         .locator(".workspace-tree-item.active")
         .getByRole("button", { name: "Session: ui-membership" }),
-    ).toHaveCount(0);
+    ).toHaveCount(1);
     expect(fs.existsSync(canonicalSessionFile)).toBe(true);
 
     // The source is empty after move. Archiving changes only workspace
@@ -2096,7 +2118,7 @@ test("workspace management UI keeps Pi JSONL membership reversible and deletion 
       .getByRole("button", { name: "Session actions for ui-membership" })
       .click();
     await page.getByRole("menuitem", { name: "Delete session…" }).click();
-    await confirmDeleteSessionDialog(page);
+    await confirmDeleteSessionDialog(page, "Delete session");
     await expect(sessionRow).toHaveCount(0);
     expect(fs.existsSync(canonicalSessionFile)).toBe(false);
   } finally {
@@ -2304,14 +2326,19 @@ test("new workspaces send with managed context and model defaults without a fold
     });
     expect(resumedCwd).toBe(fs.realpathSync(managedCwd));
 
+    // Exercise the visible bulk path with an idle attached runtime. It must
+    // disclose the shutdown, then main closes it before deleting the file.
     await page
-      .locator(".session-list .session-item.active")
-      .locator("..")
-      .getByRole("button", { name: /^Session actions for / })
+      .getByRole("button", { name: "Delete saved sessions", exact: true })
       .click();
-    await page.getByRole("menuitem", { name: "Delete session…" }).click();
-    await confirmDeleteSessionDialog(page);
-    await expect(page.getByText("Deleted Pi session.")).toBeVisible();
+    const deleteAllDialog = page.getByTestId("session-delete-all-dialog");
+    await expect(deleteAllDialog).toContainText(
+      "1 idle attached Pi runtime will be stopped before deletion",
+    );
+    await deleteAllDialog
+      .getByRole("button", { name: "Delete saved sessions", exact: true })
+      .click();
+    await expect(page.getByText("Deleted 1 saved session.")).toBeVisible();
     expect(fs.existsSync(sessionFile)).toBe(false);
   } finally {
     await app.close().catch(() => undefined);
@@ -6625,12 +6652,33 @@ test("failed saved-session deletion preserves the composer draft and attachment 
       .getByRole("button", { name: /^Session actions for / });
     await sessionActions.click();
     await page.getByRole("menuitem", { name: "Delete session…" }).click();
-    await confirmDeleteSessionDialog(page);
+    // Mutate the real composer behind the open modal. The first click must
+    // refresh acknowledgement rather than submit the canonical delete IPC.
+    const staleDialog = page.getByTestId("session-delete-dialog");
+    await expect(staleDialog).toContainText("selected attachments");
+    await composer.fill("new draft entered after the deletion warning");
+    await staleDialog
+      .getByRole("button", { name: "Discard draft and delete", exact: true })
+      .click();
+    await expect(page.locator(".ui-status-message")).toHaveText(
+      "Deletion details changed. Review the updated confirmation before deleting.",
+    );
+    await expect(staleDialog).toBeVisible();
+    await expect(composer).toHaveValue(
+      "new draft entered after the deletion warning",
+    );
+    await confirmDeleteSessionDialog(
+      page,
+      "Discard draft and delete",
+      "selected attachments",
+    );
 
     await expect(page.locator(".ui-status-message")).toHaveText(
       /Failed to delete session:/,
     );
-    await expect(composer).toHaveValue("preserve this unsent draft");
+    await expect(composer).toHaveValue(
+      "new draft entered after the deletion warning",
+    );
     await expect(
       page
         .locator(".composer .attachment-chip")
@@ -6742,7 +6790,11 @@ test("post-close delete failure keeps the saved file and composer generation res
       .getByRole("button", { name: /^Session actions for / });
     await sessionActions.click();
     await page.getByRole("menuitem", { name: "Delete session…" }).click();
-    await confirmDeleteSessionDialog(page);
+    await confirmDeleteSessionDialog(
+      page,
+      "Discard draft and delete",
+      "active Pi work will be stopped",
+    );
 
     await expect(page.locator(".ui-status-message")).toHaveText(
       /Failed to delete session after closing its runtime/,
@@ -6801,7 +6853,12 @@ test("bulk deletion reports exact removals and releases only deleted saved-sessi
   const canonicalAttachedFile = fs.realpathSync(attachedFile);
   const canonicalDeletedFile = fs.realpathSync(deletedFile);
   const { app, page } = await launchPiDeck(
-    fakeRealModeEnv({ root, projectCwd, agentDir }),
+    fakeRealModeEnv({
+      root,
+      projectCwd,
+      agentDir,
+      fakePiArgs: ["--stream-delay-ms", "20000"],
+    }),
   );
   try {
     await expectHealthyPreload(page);
@@ -6833,7 +6890,15 @@ test("bulk deletion reports exact removals and releases only deleted saved-sessi
         await api.attachments.importImages(
           imageRequest(deletedOwnerId, deletedFile),
         );
-        await api.chat.resumeSession({ projectId, sessionFile: attachedFile });
+        const attached = await api.chat.resumeSession({
+          projectId,
+          sessionFile: attachedFile,
+        });
+        await api.chat.prompt({
+          runtimeId: attached.runtimeId,
+          text: "keep this attached session busy for bulk skip",
+          attachments: [],
+        });
         const result = await api.chat.deleteAllSessions({ projectId });
         let deletedOwnerError: string | undefined;
         try {
@@ -7017,10 +7082,6 @@ test("saved session deletion control is reachable and activated with the keyboar
   try {
     await expectHealthyPreload(page);
     await selectWorkspaceInUi(page, path.basename(projectCwd));
-    await expect(
-      page.getByRole("button", { name: "Delete saved sessions", exact: true }),
-    ).toBeVisible();
-    await expect(page.locator(".sidebar .ui-menu-popover")).toHaveCount(0);
     const sessionRow = page.getByRole("button", {
       name: "Session: keyboard-delete",
     });
@@ -7028,6 +7089,20 @@ test("saved session deletion control is reachable and activated with the keyboar
       name: "Session actions for keyboard-delete",
     });
     await expect(sessionRow).toBeVisible();
+    const deleteAll = page.getByRole("button", {
+      name: "Delete saved sessions",
+      exact: true,
+    });
+    await expect(deleteAll).toBeVisible();
+    await deleteAll.click();
+    const deleteAllDialog = page.getByTestId("session-delete-all-dialog");
+    await expect(deleteAllDialog).toContainText("1 saved Pi session");
+    await expect(deleteAllDialog).toContainText(
+      "only main's returned canonical file set clears drafts and attachments",
+    );
+    await page.keyboard.press("Escape");
+    await expect(deleteAllDialog).toHaveCount(0);
+    await expect(page.locator(".sidebar .ui-menu-popover")).toHaveCount(0);
 
     await sessionRow.focus();
     await page.keyboard.press("Tab");
@@ -7037,7 +7112,7 @@ test("saved session deletion control is reachable and activated with the keyboar
       page.getByRole("menuitem", { name: "Delete session…" }),
     ).toBeVisible();
     await page.getByRole("menuitem", { name: "Delete session…" }).click();
-    await confirmDeleteSessionDialog(page);
+    await confirmDeleteSessionDialog(page, "Delete session");
 
     await expect(page.getByText("Deleted Pi session.")).toBeVisible();
     await expect(sessionRow).toHaveCount(0);
