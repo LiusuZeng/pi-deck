@@ -45,6 +45,15 @@ function deferred() {
   return { promise, resolve };
 }
 
+async function invocationScratchEntries(library: string, attemptId: string) {
+  return fs
+    .readdir(path.join(library, ".staging", attemptId, "invocations"))
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+}
+
 describe("OutputLibraryStore Slice-0 publication protocol", () => {
   it("commits a complete multi-file package and replays the same receipt", async () => {
     const { store, sources, library } = await fixture();
@@ -122,6 +131,9 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
       outputId: attempt.target.outputId,
       displayNumber: 1,
     });
+    expect(await invocationScratchEntries(library, attempt.attemptId)).toEqual(
+      [],
+    );
   });
 
   it("acknowledges an old committed receipt before a later new-output revision advances", async () => {
@@ -646,6 +658,56 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
     ).toBe(first.revisionId);
   });
 
+  it("cleans only a failed same-attempt invocation while another publisher is staged", async () => {
+    const { sources, library } = await fixture();
+    const setup = new OutputLibraryStore(library, () => 100);
+    const attempt = await setup.createAttempt({
+      workspaceId: randomUUID(),
+      source: source(),
+    });
+    const staged = deferred();
+    const release = deferred();
+    const healthy = new OutputLibraryStore(library, () => 100, {
+      afterStagingBeforeLock: async () => {
+        staged.resolve();
+        await release.promise;
+      },
+    });
+    const rejected = new OutputLibraryStore(library, () => 101, {
+      afterStagingBeforeLock: () => {
+        throw new Error("rejected after staging");
+      },
+    });
+    const input = {
+      attemptId: attempt.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    };
+    const healthyPublish = healthy.publish(input);
+    await staged.promise;
+    await expect(rejected.publish(input)).rejects.toThrow(
+      "rejected after staging",
+    );
+    expect(
+      await invocationScratchEntries(library, attempt.attemptId),
+    ).toHaveLength(1);
+
+    release.resolve();
+    await expect(healthyPublish).resolves.toMatchObject({
+      outputId: attempt.target.outputId,
+      displayNumber: 1,
+    });
+    expect(await invocationScratchEntries(library, attempt.attemptId)).toEqual(
+      [],
+    );
+  });
+
   it("uses isolated invocation scratch and converges same-attempt publishers", async () => {
     const { store, sources, library } = await fixture();
     const attempt = await store.createAttempt({
@@ -688,6 +750,9 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
     release.resolve();
     const [a, b] = await Promise.all([first, second]);
     expect(a).toEqual(b);
+    expect(await invocationScratchEntries(library, attempt.attemptId)).toEqual(
+      [],
+    );
   });
 
   it("acknowledges a pointer that reported failure after its rename", async () => {
@@ -772,6 +837,391 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
     });
   });
 
+  it("blocks head advancement when the real head-receipt write fails", async () => {
+    for (const boundary of ["rename", "sync"] as const) {
+      const { store, sources, library } = await fixture();
+      const workspaceId = randomUUID();
+      const initial = await store.createAttempt({
+        workspaceId,
+        source: source(),
+      });
+      const first = await store.publish({
+        attemptId: initial.attemptId,
+        title: "Report",
+        primaryFile: "report.md",
+        files: [
+          {
+            sourcePath: path.join(sources, "report.md"),
+            relativePath: "report.md",
+          },
+        ],
+      });
+      const headAttemptPath = path.join(
+        library,
+        ".staging",
+        initial.attemptId,
+        "attempt.json",
+      );
+      const unacknowledged = JSON.parse(
+        await fs.readFile(headAttemptPath, "utf8"),
+      ) as Record<string, unknown>;
+      delete unacknowledged.receipt;
+      unacknowledged.state = "preparing";
+      await fs.writeFile(
+        headAttemptPath,
+        `${JSON.stringify(unacknowledged)}\n`,
+      );
+      const pending = await store.createAttempt({
+        workspaceId,
+        source: source(),
+        target: {
+          outputId: first.outputId,
+          expectedRevisionId: first.revisionId,
+        },
+      });
+      const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+      let injected = false;
+      if (boundary === "rename") {
+        vi.spyOn(fs, "rename").mockImplementation(
+          async (source, destination) => {
+            if (!injected && destination === headAttemptPath) {
+              injected = true;
+              throw new Error("head receipt rename failed");
+            }
+            await actualFs.rename(source, destination);
+          },
+        );
+      } else {
+        vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+          const handle = await Reflect.apply(actualFs.open, actualFs, args);
+          if (
+            !injected &&
+            typeof args[0] === "string" &&
+            args[0].startsWith(`${headAttemptPath}.`) &&
+            args[0].endsWith(".tmp")
+          ) {
+            injected = true;
+            const sync = handle.sync.bind(handle);
+            handle.sync = async () => {
+              await sync();
+              throw new Error("head receipt fsync failed");
+            };
+          }
+          return handle;
+        });
+      }
+      try {
+        await expect(
+          store.publish({
+            attemptId: pending.attemptId,
+            title: "Report",
+            primaryFile: "report.md",
+            files: [
+              {
+                sourcePath: path.join(sources, "report.md"),
+                relativePath: "report.md",
+              },
+            ],
+          }),
+        ).rejects.toThrow("Head acknowledgement unresolved");
+      } finally {
+        vi.restoreAllMocks();
+      }
+
+      expect(injected).toBe(true);
+      expect(
+        (await store.describeCurrent(first.outputId, workspaceId)).revision
+          .revisionId,
+      ).toBe(first.revisionId);
+      await expect(
+        store.readCurrentPrimaryText(first.outputId, workspaceId, 1024),
+      ).resolves.toMatchObject({ content: "durable report\n" });
+      expect(
+        (await store.listRevisions(first.outputId, workspaceId)).map(
+          ({ revision }) => revision.revisionId,
+        ),
+      ).toEqual([first.revisionId]);
+      expect(
+        await invocationScratchEntries(library, pending.attemptId),
+      ).toEqual([]);
+    }
+  });
+
+  it("conservatively recovers an installed candidate when its real revision rename throws", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const pending = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+    const revisionsDirectory = path.join(
+      library,
+      "outputs",
+      first.outputId,
+      "revisions",
+    );
+    let injected = false;
+    vi.spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+      await actualFs.rename(source, destination);
+      if (
+        !injected &&
+        typeof destination === "string" &&
+        path.dirname(destination) === revisionsDirectory
+      ) {
+        injected = true;
+        throw new Error("revision rename result uncertain");
+      }
+    });
+    try {
+      await expect(
+        store.publish({
+          attemptId: pending.attemptId,
+          title: "Report",
+          primaryFile: "report.md",
+          files: [
+            {
+              sourcePath: path.join(sources, "report.md"),
+              relativePath: "report.md",
+            },
+          ],
+        }),
+      ).rejects.toThrow("revision rename result uncertain");
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(injected).toBe(true);
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(first.revisionId);
+    const candidate = (await store.listRevisions(first.outputId, workspaceId))
+      .map(({ revision }) => revision)
+      .find((revision) => revision.publicationAttemptId === pending.attemptId);
+    expect(candidate).toBeDefined();
+    await expect(store.recoverAttempt(pending.attemptId)).resolves.toEqual({
+      outputId: first.outputId,
+      revisionId: candidate?.revisionId,
+      displayNumber: 2,
+    });
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(candidate?.revisionId);
+  });
+
+  it("recovers a new output whose real package rename throws after committing", async () => {
+    const { store, sources, library } = await fixture();
+    const attempt = await store.createAttempt({
+      workspaceId: randomUUID(),
+      source: source(),
+    });
+    const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+    const outputDirectory = path.join(
+      library,
+      "outputs",
+      attempt.target.outputId,
+    );
+    let injected = false;
+    vi.spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+      await actualFs.rename(source, destination);
+      if (!injected && destination === outputDirectory) {
+        injected = true;
+        throw new Error("package rename result uncertain");
+      }
+    });
+    try {
+      await expect(
+        store.publish({
+          attemptId: attempt.attemptId,
+          title: "Report",
+          primaryFile: "report.md",
+          files: [
+            {
+              sourcePath: path.join(sources, "report.md"),
+              relativePath: "report.md",
+            },
+          ],
+        }),
+      ).rejects.toThrow("package rename result uncertain");
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(injected).toBe(true);
+    await expect(
+      store.recoverAttempt(attempt.attemptId),
+    ).resolves.toMatchObject({
+      outputId: attempt.target.outputId,
+      displayNumber: 1,
+    });
+    expect(await invocationScratchEntries(library, attempt.attemptId)).toEqual(
+      [],
+    );
+  });
+
+  it("acknowledges a pointer whose real rename throws after committing", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const pending = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+    const pointer = path.join(
+      library,
+      "outputs",
+      first.outputId,
+      "output.json",
+    );
+    let injected = false;
+    vi.spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+      await actualFs.rename(source, destination);
+      if (!injected && destination === pointer) {
+        injected = true;
+        throw new Error("pointer rename result uncertain");
+      }
+    });
+    try {
+      await expect(
+        store.publish({
+          attemptId: pending.attemptId,
+          title: "Report",
+          primaryFile: "report.md",
+          files: [
+            {
+              sourcePath: path.join(sources, "report.md"),
+              relativePath: "report.md",
+            },
+          ],
+        }),
+      ).rejects.toThrow("pointer rename result uncertain");
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(injected).toBe(true);
+    const receipt = await store.recoverAttempt(pending.attemptId);
+    expect(receipt).toMatchObject({
+      outputId: first.outputId,
+      displayNumber: 2,
+    });
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(receipt?.revisionId);
+  });
+
+  it("acknowledges a pointer whose real directory fsync throws after committing", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const pending = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+    const pointerDirectory = path.join(library, "outputs", first.outputId);
+    let injected = false;
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await Reflect.apply(actualFs.open, actualFs, args);
+      if (!injected && args[0] === pointerDirectory) {
+        injected = true;
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          throw new Error("pointer directory fsync result uncertain");
+        };
+      }
+      return handle;
+    });
+    try {
+      await expect(
+        store.publish({
+          attemptId: pending.attemptId,
+          title: "Report",
+          primaryFile: "report.md",
+          files: [
+            {
+              sourcePath: path.join(sources, "report.md"),
+              relativePath: "report.md",
+            },
+          ],
+        }),
+      ).rejects.toThrow("pointer directory fsync result uncertain");
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(injected).toBe(true);
+    const receipt = await store.recoverAttempt(pending.attemptId);
+    expect(receipt).toMatchObject({
+      outputId: first.outputId,
+      displayNumber: 2,
+    });
+    expect(
+      (await store.describeCurrent(first.outputId, workspaceId)).revision
+        .revisionId,
+    ).toBe(receipt?.revisionId);
+  });
+
   it("fences concurrent revisions from independent store instances", async () => {
     const { store, sources, library } = await fixture();
     const first = await store.createAttempt({
@@ -845,6 +1295,9 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
         ),
       ).state,
     ).toBe("conflict");
+    expect(
+      await invocationScratchEntries(library, rejectedAttempt.attemptId),
+    ).toEqual([]);
   });
 
   it("reacquires a lock that disappears before its age check", async () => {
@@ -967,7 +1420,7 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
     ).toMatchObject({ outputId: receipt.outputId, events: [] });
   });
 
-  it("retains staging and refuses publication files over documented bounds", async () => {
+  it("cleans rejected staging for publication files over documented bounds", async () => {
     const { store, sources, library } = await fixture();
     const attempt = await store.createAttempt({
       workspaceId: randomUUID(),
@@ -985,11 +1438,9 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
         files: [{ sourcePath: oversized, relativePath: "large.bin" }],
       }),
     ).rejects.toThrow("100 MiB");
-    expect(
-      await fs.readdir(
-        path.join(library, ".staging", attempt.attemptId, "invocations"),
-      ),
-    ).not.toHaveLength(0);
+    expect(await invocationScratchEntries(library, attempt.attemptId)).toEqual(
+      [],
+    );
   });
 
   it("rebuilds from package files and detects external mutation", async () => {

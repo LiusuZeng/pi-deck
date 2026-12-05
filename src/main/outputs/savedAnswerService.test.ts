@@ -3,6 +3,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  OutputLibraryStore,
+  type OutputLibraryStoreHooks,
+} from "./outputLibraryStore.js";
 import { SavedAnswerService } from "./savedAnswerService.js";
 
 const roots: string[] = [];
@@ -20,6 +24,13 @@ async function fixture() {
   );
   roots.push(home);
   return { home, service: new SavedAnswerService(home) };
+}
+
+function serviceWithStoreHooks(home: string, hooks: OutputLibraryStoreHooks) {
+  const service = new SavedAnswerService(home);
+  (service as unknown as { store: OutputLibraryStore }).store =
+    new OutputLibraryStore(path.join(home, "saved-answers"), () => 100, hooks);
+  return service;
 }
 
 function saveInput(
@@ -196,15 +207,85 @@ describe("SavedAnswerService", () => {
     ]);
   });
 
-  it("replays one request id without creating a duplicate output", async () => {
+  it("replays a normal receipt as its acknowledged revision after head advancement", async () => {
     const { service } = await fixture();
     const input = saveInput();
     const first = await service.save(input);
-    const second = await service.save(input);
+    const latest = await service.save(
+      saveInput({
+        workspaceId: input.workspaceId,
+        content: "A later saved answer revision.",
+        target: {
+          outputId: first.outputId,
+          expectedRevisionId: first.revisionId,
+        },
+      }),
+    );
 
-    expect(second).toEqual(first);
+    const replay = await service.save(input);
+
+    expect(replay).toMatchObject({
+      outputId: first.outputId,
+      revisionId: first.revisionId,
+      displayNumber: first.displayNumber,
+    });
+    await expect(
+      service.read(input.workspaceId, first.outputId),
+    ).resolves.toMatchObject({
+      currentRevisionId: latest.revisionId,
+      selectedRevisionId: latest.revisionId,
+    });
     await expect(service.list(input.workspaceId)).resolves.toMatchObject({
-      items: [{ outputId: first.outputId }],
+      items: [expect.objectContaining({ revisionId: latest.revisionId })],
+    });
+  });
+
+  it("replays a recovered receipt as its acknowledged revision after head advancement", async () => {
+    const { home, service } = await fixture();
+    const input = saveInput();
+    const crashing = serviceWithStoreHooks(home, {
+      afterCommitBeforeReceipt: () => {
+        throw new Error("receipt boundary");
+      },
+    });
+
+    await expect(crashing.save(input)).rejects.toThrow("receipt boundary");
+    const [outputId] = await fs.readdir(
+      path.join(home, "saved-answers", "outputs"),
+    );
+    expect(outputId).toBeDefined();
+    const originalHead = JSON.parse(
+      await fs.readFile(
+        path.join(home, "saved-answers", "outputs", outputId!, "output.json"),
+        "utf8",
+      ),
+    ) as { currentRevisionId: string };
+    const latest = await service.save(
+      saveInput({
+        workspaceId: input.workspaceId,
+        content: "A later saved answer revision.",
+        target: {
+          outputId: outputId!,
+          expectedRevisionId: originalHead.currentRevisionId,
+        },
+      }),
+    );
+
+    const replay = await service.save(input);
+
+    expect(replay).toMatchObject({
+      outputId,
+      revisionId: originalHead.currentRevisionId,
+      displayNumber: 1,
+    });
+    await expect(
+      service.read(input.workspaceId, replay.outputId),
+    ).resolves.toMatchObject({
+      currentRevisionId: latest.revisionId,
+      selectedRevisionId: latest.revisionId,
+    });
+    await expect(service.list(input.workspaceId)).resolves.toMatchObject({
+      items: [expect.objectContaining({ revisionId: latest.revisionId })],
     });
   });
 

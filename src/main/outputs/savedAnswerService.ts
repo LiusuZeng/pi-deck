@@ -110,7 +110,11 @@ export class SavedAnswerService {
     if (recovered !== undefined) {
       await fs.rm(sourcePath, { force: true });
       return this.summaryWithMetadata(
-        await this.store.describeCurrent(recovered.outputId, input.workspaceId),
+        await this.store.describeRevision(
+          recovered.outputId,
+          input.workspaceId,
+          recovered.revisionId,
+        ),
       );
     }
 
@@ -124,7 +128,11 @@ export class SavedAnswerService {
         origin: "manual-save",
       });
       return this.summaryWithMetadata(
-        await this.store.describeCurrent(receipt.outputId, input.workspaceId),
+        await this.store.describeRevision(
+          receipt.outputId,
+          input.workspaceId,
+          receipt.revisionId,
+        ),
       );
     } finally {
       await this.requireManualInputDirectory();

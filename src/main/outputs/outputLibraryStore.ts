@@ -172,96 +172,120 @@ export class OutputLibraryStore {
         randomUUID(),
       );
       const stagedFiles = path.join(scratch, "files");
-      await this.ensurePrivateDirectory(path.dirname(scratch));
-      await fs.mkdir(stagedFiles, {
-        recursive: true,
-        mode: PRIVATE_DIRECTORY_MODE,
-      });
-      await this.assertTrustedPath(stagedFiles);
-      const inventory = await this.copyAndInventory(input.files, stagedFiles);
-      await this.hooks.afterStagingBeforeLock?.();
-      // Staging is deliberately outside the publication lock. The lock covers
-      // the expected-head read through pointer advancement across all store
-      // instances that share this library root.
-      return this.withPublicationLock(attempt.target.outputId, async () => {
-        await this.requireRoot();
-        // Never decide from a pre-lock attempt snapshot: another instance may
-        // have acknowledged this attempt while this invocation staged files.
-        const lockedAttempt = await this.readAttempt(input.attemptId);
-        if (lockedAttempt.state === "saved" && lockedAttempt.receipt)
-          return this.validateSavedReceiptUnlocked(lockedAttempt);
-        if (lockedAttempt.state !== "preparing") {
-          throw new Error(`Output attempt is ${lockedAttempt.state}.`);
-        }
-        const recovered = await this.recoverAttemptUnlocked(lockedAttempt);
-        if (recovered !== undefined) return recovered;
+      try {
+        await this.ensurePrivateDirectory(path.dirname(scratch));
+        await fs.mkdir(stagedFiles, {
+          recursive: true,
+          mode: PRIVATE_DIRECTORY_MODE,
+        });
+        await this.assertTrustedPath(stagedFiles);
+        const inventory = await this.copyAndInventory(input.files, stagedFiles);
+        await this.hooks.afterStagingBeforeLock?.();
+        // Staging is deliberately outside the publication lock. The lock covers
+        // the expected-head read through pointer advancement across all store
+        // instances that share this library root.
+        return await this.withPublicationLock(
+          attempt.target.outputId,
+          async () => {
+            await this.requireRoot();
+            // Never decide from a pre-lock attempt snapshot: another instance may
+            // have acknowledged this attempt while this invocation staged files.
+            const lockedAttempt = await this.readAttempt(input.attemptId);
+            if (lockedAttempt.state === "saved" && lockedAttempt.receipt)
+              return this.validateSavedReceiptUnlocked(lockedAttempt);
+            if (lockedAttempt.state !== "preparing") {
+              throw new Error(`Output attempt is ${lockedAttempt.state}.`);
+            }
+            const recovered = await this.recoverAttemptUnlocked(lockedAttempt);
+            if (recovered !== undefined) return recovered;
 
-        const revisionTarget =
-          lockedAttempt.target.kind === "revision"
-            ? lockedAttempt.target
-            : undefined;
-        const existing = revisionTarget
-          ? await this.readOutput(revisionTarget.outputId)
-          : undefined;
-        if (
-          existing &&
-          revisionTarget !== undefined &&
-          (existing.workspaceId !== lockedAttempt.workspaceId ||
-            existing.currentRevisionId !== revisionTarget.expectedRevisionId)
-        ) {
-          await this.writeAttempt({ ...lockedAttempt, state: "conflict" });
-          throw new Error(
-            "A newer revision exists; staged candidate was retained.",
-          );
-        }
-        // Every advance away from a current head first gives that head a
-        // durable acknowledgement. A malformed or unreadable head fails
-        // closed without changing its bytes or pointer.
-        if (existing) await this.finalizeCurrentHeadReceiptUnlocked(existing);
+            const revisionTarget =
+              lockedAttempt.target.kind === "revision"
+                ? lockedAttempt.target
+                : undefined;
+            const existing = revisionTarget
+              ? await this.readOutput(revisionTarget.outputId)
+              : undefined;
+            if (
+              existing &&
+              revisionTarget !== undefined &&
+              (existing.workspaceId !== lockedAttempt.workspaceId ||
+                existing.currentRevisionId !==
+                  revisionTarget.expectedRevisionId)
+            ) {
+              await this.writeAttempt({ ...lockedAttempt, state: "conflict" });
+              throw new Error(
+                "A newer revision exists; staged candidate was retained.",
+              );
+            }
+            // Every advance away from a current head first gives that head a
+            // durable acknowledgement. A malformed or unreadable head fails
+            // closed without changing its bytes or pointer.
+            if (existing)
+              await this.finalizeCurrentHeadReceiptUnlocked(existing);
 
-        const revisionId = randomUUID();
-        const displayNumber = existing ? existing.currentDisplayNumber + 1 : 1;
-        const revision: RevisionRecord = {
-          schemaVersion: 1,
-          outputId: lockedAttempt.target.outputId,
-          revisionId,
-          displayNumber,
-          createdAtMs: this.now(),
-          primaryFile: input.primaryFile,
-          files: inventory,
-          origin: input.origin ?? "agent",
-          publicationAttemptId: lockedAttempt.attemptId,
-        };
-        revisionSchema.parse(revision);
-        const receipt: PublicationReceipt = {
-          outputId: revision.outputId,
-          revisionId,
-          displayNumber,
-        };
-        try {
-          if (!existing)
-            await this.commitNew(lockedAttempt, input.title, revision, scratch);
-          else
-            await this.commitRevision(
-              lockedAttempt,
-              existing,
-              revision,
-              scratch,
-            );
-        } catch (error) {
-          // An atomic pointer rename can report failure after it made the new
-          // head visible. Re-read under this lock; file existence alone is not
-          // evidence of a commit.
-          await this.finalizeCandidateIfCurrentUnlocked(
-            lockedAttempt,
-            revision,
-          );
-          throw error;
-        }
-        await this.hooks.afterCommitBeforeReceipt?.();
-        await this.writeAttempt({ ...lockedAttempt, state: "saved", receipt });
-        return receipt;
-      });
+            const revisionId = randomUUID();
+            const displayNumber = existing
+              ? existing.currentDisplayNumber + 1
+              : 1;
+            const revision: RevisionRecord = {
+              schemaVersion: 1,
+              outputId: lockedAttempt.target.outputId,
+              revisionId,
+              displayNumber,
+              createdAtMs: this.now(),
+              primaryFile: input.primaryFile,
+              files: inventory,
+              origin: input.origin ?? "agent",
+              publicationAttemptId: lockedAttempt.attemptId,
+            };
+            revisionSchema.parse(revision);
+            const receipt: PublicationReceipt = {
+              outputId: revision.outputId,
+              revisionId,
+              displayNumber,
+            };
+            try {
+              if (!existing)
+                await this.commitNew(
+                  lockedAttempt,
+                  input.title,
+                  revision,
+                  scratch,
+                );
+              else
+                await this.commitRevision(
+                  lockedAttempt,
+                  existing,
+                  revision,
+                  scratch,
+                );
+            } catch (error) {
+              // An atomic pointer rename can report failure after it made the new
+              // head visible. Re-read under this lock; file existence alone is not
+              // evidence of a commit.
+              await this.finalizeCandidateIfCurrentUnlocked(
+                lockedAttempt,
+                revision,
+              );
+              throw error;
+            }
+            await this.hooks.afterCommitBeforeReceipt?.();
+            await this.writeAttempt({
+              ...lockedAttempt,
+              state: "saved",
+              receipt,
+            });
+            return receipt;
+          },
+        );
+      } finally {
+        // Invocation scratch is never recovery evidence. The durable attempt
+        // record plus an installed immutable candidate are the bounded repair
+        // state, so removing only this UUID-owned directory cannot erase a
+        // concurrent publisher's source or an unresolved candidate.
+        await fs.rm(scratch, { recursive: true, force: true });
+      }
     });
   }
 
@@ -311,6 +335,26 @@ export class OutputLibraryStore {
         output.outputId,
         output.currentRevisionId,
       );
+      if (!(await this.verifyRevisionUnlocked(revision))) {
+        throw new Error("Saved answer files are missing or damaged.");
+      }
+      return { output, revision };
+    });
+  }
+
+  /** Reads an intact selected revision without changing current-head semantics. */
+  public async describeRevision(
+    outputId: string,
+    workspaceId: string,
+    revisionId: string,
+  ): Promise<CurrentOutputDescriptor> {
+    return this.serial(async () => {
+      await this.requireRoot();
+      const output = await this.readOutput(outputId);
+      if (output.workspaceId !== workspaceId) {
+        throw new Error("Saved answer does not belong to this workspace.");
+      }
+      const revision = await this.readRevision(output.outputId, revisionId);
       if (!(await this.verifyRevisionUnlocked(revision))) {
         throw new Error("Saved answer files are missing or damaged.");
       }
