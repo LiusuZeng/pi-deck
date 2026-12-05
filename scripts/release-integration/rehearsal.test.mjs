@@ -73,13 +73,18 @@ test("fork recovery selects the whole journal file and crash, bulk, and normal-f
   assertCurrentContracts(plan.tests);
 });
 
-test("actual Vitest and Playwright machine-readable discovery returns exactly every selected identity", () => {
+test("actual Vitest and Playwright machine-readable discovery returns exactly every risk's selected identities", () => {
   const plan = selectedPlan({
     changed: ["src/main/forkCleanupJournal.ts"],
-    explicitRisks: [],
+    explicitRisks: ["auth-repair", "fake-rpc-timing", "work-discovery"],
   });
   const identities = validateDiscovery(plan.tests, offline);
-  assert.equal(identities.length, 16);
+  assert.equal(identities.length, 21);
+  assert.ok(
+    identities.includes(
+      "src/renderer/App.activityDiscovery.test.tsx :: App Work discovery ownership > keeps initial discovery pending, ignores an obsolete completion, and settles the newer workspace scan",
+    ),
+  );
   assert.ok(
     identities.includes(
       "e2e/pi-deck.e2e.ts :: fork crash phases retain source-only/target reservations through restart",

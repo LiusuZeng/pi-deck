@@ -43,6 +43,9 @@ const RISKS = Object.freeze({
         kind: "vitest",
         file: "src/renderer/App.activityDiscovery.test.tsx",
         titles: [
+          "App Work discovery ownership > keeps initial discovery pending, ignores an obsolete completion, and settles the newer workspace scan",
+        ],
+        sourceTitles: [
           "keeps initial discovery pending, ignores an obsolete completion, and settles the newer workspace scan",
         ],
       },
@@ -274,7 +277,8 @@ export function commandFor(test, mode = "run", report) {
       mode === "list" ? "list" : "run",
       test.file,
       "-t",
-      `^${titlePattern(test.titles)}$`,
+      // Vitest discovery separates suite names with " > "; -t uses spaces.
+      `^${titlePattern(test.titles.map((title) => title.replaceAll(" > ", " ")))}$`,
     ];
     if (mode === "list") args.push("--json");
     else args.push("--reporter=json", `--outputFile=${report}`);
@@ -357,7 +361,10 @@ export function assertExecutionReport(test, text) {
       )
         fail("Vitest execution suite identity/status mismatch");
       for (const result of suite.assertionResults) {
-        const identity = `${test.file} :: ${result.fullName}`;
+        const titleParts = [...result.ancestorTitles, result.title];
+        if (result.fullName !== titleParts.join(" "))
+          fail("inconsistent Vitest execution identity");
+        const identity = `${test.file} :: ${titleParts.join(" > ")}`;
         if (!expected.includes(identity)) {
           // Vitest reports unselected cases as pending when using -t.
           if (!["pending", "todo"].includes(result.status))
