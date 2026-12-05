@@ -25,6 +25,8 @@ export interface CreateOutputAttemptInput {
   workspaceId: string;
   source: OutputSource;
   target?: { outputId: string; expectedRevisionId: string };
+  /** Immutable manual-save text identity for same-request replay validation. */
+  contentSha256?: string;
   /** Stable operation identity used to make a user retry idempotent. */
   attemptId?: string;
 }
@@ -73,6 +75,8 @@ export interface OutputLibraryStoreHooks {
   beforeHeadReceiptFinalization?: () => Promise<void> | void;
   /** Test seam after copying invocation-private files but before lock acquisition. */
   afterStagingBeforeLock?: () => Promise<void> | void;
+  /** Test seam when an attempt-scoped cross-instance lock is contended. */
+  onAttemptLockContended?: (attemptId: string) => Promise<void> | void;
   afterCommitBeforeReceipt?: () => Promise<void> | void;
 }
 
@@ -98,12 +102,12 @@ export class OutputLibraryStore {
   public async createAttempt(
     input: CreateOutputAttemptInput,
   ): Promise<AttemptRecord> {
-    return this.serial(async () => {
-      await this.requireRoot();
-      const attemptId = input.attemptId ?? randomUUID();
-      // Parse the caller-provided operation id before using it in a pathname.
-      attemptSchema.shape.attemptId.parse(attemptId);
-      return this.withPublicationLock(`attempt-${attemptId}`, async () => {
+    const attemptId = input.attemptId ?? randomUUID();
+    // Acquire the request lock before joining this instance's queue. A caller
+    // holding that lock may make serialized store calls in its callback.
+    return this.withAttemptLock(attemptId, () =>
+      this.serial(async () => {
+        await this.requireRoot();
         const existing = await this.readAttempt(attemptId).catch(
           (error: NodeJS.ErrnoException) => {
             if (error.code === "ENOENT") return undefined;
@@ -121,6 +125,7 @@ export class OutputLibraryStore {
             existing.workspaceId !== input.workspaceId ||
             existing.source.kind !== input.source.kind ||
             existing.source.runtimeId !== input.source.runtimeId ||
+            existing.contentSha256 !== input.contentSha256 ||
             !targetMatches
           ) {
             throw new Error("Output attempt identity is already in use.");
@@ -137,6 +142,9 @@ export class OutputLibraryStore {
             : { kind: "new", outputId: randomUUID() },
           state: "preparing",
           createdAtMs: this.now(),
+          ...(input.contentSha256 === undefined
+            ? {}
+            : { contentSha256: input.contentSha256 }),
         };
         attemptSchema.parse(attempt);
         await fs.mkdir(this.attemptDir(attempt.attemptId), {
@@ -148,8 +156,23 @@ export class OutputLibraryStore {
           attempt,
         );
         return attempt;
-      });
-    });
+      }),
+    );
+  }
+
+  /**
+   * Serializes caller-owned request preparation across store instances without
+   * widening the output publication lock. Callbacks may use store operations.
+   */
+  public async withAttemptLock<T>(
+    attemptId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    attemptSchema.shape.attemptId.parse(attemptId);
+    await this.requireRoot();
+    return this.withPublicationLock(`attempt-${attemptId}`, operation, () =>
+      this.hooks.onAttemptLockContended?.(attemptId),
+    );
   }
 
   public async publish(
@@ -1232,6 +1255,7 @@ export class OutputLibraryStore {
   private async withPublicationLock<T>(
     outputId: string,
     operation: () => Promise<T>,
+    onContended?: () => Promise<void> | void,
   ): Promise<T> {
     const lock = path.join(this.locksDir(), `${outputId}.lock`);
     const token = randomUUID();
@@ -1247,6 +1271,7 @@ export class OutputLibraryStore {
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        await onContended?.();
         // Locks are process-wide and survive a crash only until their owner is
         // known dead. This avoids a permanent publication outage after restart.
         const owner = await fs

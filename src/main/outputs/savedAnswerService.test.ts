@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   OutputLibraryStore,
   type OutputLibraryStoreHooks,
@@ -24,6 +24,14 @@ async function fixture() {
   );
   roots.push(home);
   return { home, service: new SavedAnswerService(home) };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
 }
 
 function serviceWithStoreHooks(home: string, hooks: OutputLibraryStoreHooks) {
@@ -205,6 +213,185 @@ describe("SavedAnswerService", () => {
       "First reviewer note",
       "Second reviewer note",
     ]);
+  });
+
+  it("serializes a same-request save across service instances", async () => {
+    const { home } = await fixture();
+    const input = saveInput();
+    const staged = deferred();
+    const release = deferred();
+    const first = serviceWithStoreHooks(home, {
+      afterStagingBeforeLock: async () => {
+        staged.resolve();
+        await release.promise;
+      },
+    });
+    const secondBlockedOnAttempt = deferred();
+    const second = serviceWithStoreHooks(home, {
+      onAttemptLockContended: (attemptId) => {
+        if (attemptId === input.requestId) secondBlockedOnAttempt.resolve();
+      },
+    });
+
+    const firstSave = first.save(input);
+    await staged.promise;
+    const secondSave = second.save(input);
+    await secondBlockedOnAttempt.promise;
+    try {
+      await expect(
+        fs.readdir(path.join(home, "saved-answers", "outputs")),
+      ).resolves.toEqual([]);
+      release.resolve();
+
+      const [firstReceipt, secondReceipt] = await Promise.all([
+        firstSave,
+        secondSave,
+      ]);
+      expect(secondReceipt).toEqual(firstReceipt);
+      await expect(
+        fs.readdir(path.join(home, "saved-answers", "outputs")),
+      ).resolves.toEqual([firstReceipt.outputId]);
+      await expect(
+        second.read(input.workspaceId, firstReceipt.outputId),
+      ).resolves.toMatchObject({
+        revisionCount: 1,
+        selectedRevisionId: firstReceipt.revisionId,
+      });
+      await expect(
+        fs.readdir(path.join(home, "saved-answers", ".manual-inputs")),
+      ).resolves.toEqual([]);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it("does not deadlock same-service same-request saves", async () => {
+    const { home } = await fixture();
+    const input = saveInput();
+    const staged = deferred();
+    const release = deferred();
+    const service = serviceWithStoreHooks(home, {
+      afterStagingBeforeLock: async () => {
+        staged.resolve();
+        await release.promise;
+      },
+    });
+
+    const first = service.save(input);
+    await staged.promise;
+    const second = service.save(input);
+    try {
+      await Promise.resolve();
+      release.resolve();
+      await expect(Promise.all([first, second])).resolves.toEqual([
+        expect.objectContaining({ displayNumber: 1 }),
+        expect.objectContaining({ displayNumber: 1 }),
+      ]);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it("rejects a same request id with different manual text", async () => {
+    const { service } = await fixture();
+    const input = saveInput();
+    await service.save(input);
+
+    await expect(
+      service.save({ ...input, content: "Different text." }),
+    ).rejects.toThrow("Output attempt identity is already in use.");
+  });
+
+  it("retains durable bytes when manual source cleanup fails and retries its receipt", async () => {
+    const { home, service } = await fixture();
+    const input = saveInput();
+    const sourcePath = path.join(
+      home,
+      "saved-answers",
+      ".manual-inputs",
+      `${input.requestId}.md`,
+    );
+    const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+    let cleanupFailed = false;
+    vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+      if (!cleanupFailed && target === sourcePath) {
+        cleanupFailed = true;
+        throw new Error("manual source cleanup failed");
+      }
+      await actualFs.rm(target, options);
+    });
+    try {
+      await expect(service.save(input)).rejects.toThrow(
+        "manual source cleanup failed",
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(cleanupFailed).toBe(true);
+    await expect(fs.readFile(sourcePath, "utf8")).resolves.toBe(input.content);
+
+    const [outputId] = await fs.readdir(
+      path.join(home, "saved-answers", "outputs"),
+    );
+    expect(outputId).toBeDefined();
+    const original = JSON.parse(
+      await fs.readFile(
+        path.join(home, "saved-answers", "outputs", outputId!, "output.json"),
+        "utf8",
+      ),
+    ) as { currentRevisionId: string };
+    await expect(
+      fs.readFile(
+        path.join(
+          home,
+          "saved-answers",
+          "outputs",
+          outputId!,
+          "revisions",
+          original.currentRevisionId,
+          "files",
+          "answer.md",
+        ),
+        "utf8",
+      ),
+    ).resolves.toBe(input.content);
+
+    const later = await service.save(
+      saveInput({
+        workspaceId: input.workspaceId,
+        content: "A later saved answer revision.",
+        target: {
+          outputId: outputId!,
+          expectedRevisionId: original.currentRevisionId,
+        },
+      }),
+    );
+    const replay = await service.save(input);
+
+    expect(replay).toMatchObject({
+      outputId,
+      revisionId: original.currentRevisionId,
+      displayNumber: 1,
+    });
+    expect(later.revisionId).not.toBe(replay.revisionId);
+    await expect(fs.access(sourcePath)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(
+      fs.readFile(
+        path.join(
+          home,
+          "saved-answers",
+          "outputs",
+          outputId!,
+          "revisions",
+          replay.revisionId,
+          "files",
+          "answer.md",
+        ),
+        "utf8",
+      ),
+    ).resolves.toBe(input.content);
   });
 
   it("replays a normal receipt as its acknowledged revision after head advancement", async () => {

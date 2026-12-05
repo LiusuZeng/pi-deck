@@ -1511,6 +1511,107 @@ describe("OutputLibraryStore Slice-0 publication protocol", () => {
     expect((await store.rebuild()).errors).toHaveLength(1);
   });
 
+  it("rejects a damaged historical revision without rejecting an intact head", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const initial = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const first = await store.publish({
+      attemptId: initial.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    const revision = await store.createAttempt({
+      workspaceId,
+      source: source(),
+      target: {
+        outputId: first.outputId,
+        expectedRevisionId: first.revisionId,
+      },
+    });
+    const second = await store.publish({
+      attemptId: revision.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "data.csv"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+    await fs.writeFile(
+      path.join(
+        library,
+        "outputs",
+        first.outputId,
+        "revisions",
+        first.revisionId,
+        "files",
+        "report.md",
+      ),
+      "damaged historical bytes\n",
+    );
+
+    await expect(
+      store.describeRevision(first.outputId, workspaceId, first.revisionId),
+    ).rejects.toThrow("Saved answer files are missing or damaged.");
+    await expect(
+      store.describeCurrent(first.outputId, workspaceId),
+    ).resolves.toMatchObject({
+      revision: { revisionId: second.revisionId },
+    });
+  });
+
+  it("rejects cross-workspace revision descriptions before revealing integrity", async () => {
+    const { store, sources, library } = await fixture();
+    const workspaceId = randomUUID();
+    const attempt = await store.createAttempt({
+      workspaceId,
+      source: source(),
+    });
+    const receipt = await store.publish({
+      attemptId: attempt.attemptId,
+      title: "Report",
+      primaryFile: "report.md",
+      files: [
+        {
+          sourcePath: path.join(sources, "report.md"),
+          relativePath: "report.md",
+        },
+      ],
+    });
+
+    await fs.writeFile(
+      path.join(
+        library,
+        "outputs",
+        receipt.outputId,
+        "revisions",
+        receipt.revisionId,
+        "files",
+        "report.md",
+      ),
+      "damaged but unauthorized\n",
+    );
+
+    await expect(
+      store.describeRevision(
+        receipt.outputId,
+        randomUUID(),
+        receipt.revisionId,
+      ),
+    ).rejects.toThrow("Saved answer does not belong to this workspace.");
+  });
+
   it("rejects traversal, duplicate names, and symlink sources before publication", async () => {
     const { store, sources } = await fixture();
     const attempt = await store.createAttempt({
