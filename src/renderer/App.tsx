@@ -7618,7 +7618,7 @@ export function App(): ReactElement {
       workspaceId,
     );
     if (savedSessions.length === 0) {
-      setUiMessage("No saved sessions to delete.");
+      setUiMessage("No offline saved sessions to delete.");
       return;
     }
     const freshConfirmation = (): BulkDeletionConfirmation =>
@@ -7678,12 +7678,6 @@ export function App(): ReactElement {
       async () => {
         for (const candidate of candidateConfirmations) {
           blockAttachmentOwner(candidate.sessionId);
-          // Main closes idle attached bulk candidates before deleting their
-          // file. Treat that worker exit as transaction-owned so it cannot
-          // expire a still-needed draft/owner on a later per-file failure.
-          if (candidate.runtimeBacked && !candidate.runtimeBusy) {
-            intentionallyClosingRuntimeIds.current.add(candidate.sessionId);
-          }
         }
         try {
           const result = await window.piDeck.chat.deleteAllSessions({
@@ -10023,14 +10017,21 @@ function savedSessionsForProject(
   sessions: SessionViewModel[],
   projectId: string,
 ): SessionViewModel[] {
-  // An attached idle runtime still has a durable saved file. It is a bulk
-  // candidate: main will close it before deletion, while genuinely busy work
-  // remains skipped. Excluding it here made the confirmation understate that
-  // shutdown and let the renderer clean up a different candidate set.
+  // Bulk deletion is deliberately limited to offline saved rows. Main skips
+  // every attached/resuming/busy/workflow-owned file; single deletion remains
+  // the explicit path that may close an attached runtime.
   return sessions.filter(
     (session) =>
-      (session.resumeBacked === true || session.runtimeBacked === true) &&
+      session.resumeBacked === true &&
+      !session.runtimeBacked &&
+      session.isResuming !== true &&
+      !isSessionBusy(session) &&
       typeof session.sessionFile === "string" &&
+      !sessions.some(
+        (candidate) =>
+          candidate.runtimeBacked &&
+          candidate.sessionFile === session.sessionFile,
+      ) &&
       sessionBelongsToProject(session, projectId),
   );
 }
@@ -13043,10 +13044,6 @@ function WorkspaceManagementDialog(props: {
   );
   const bulkDeletion =
     props.dialog.kind === "deleteAll" ? props.dialog.confirmation.sessions : [];
-  const bulkIdleAttachedCount = bulkDeletion.filter(
-    (item) => item.runtimeBacked && !item.runtimeBusy,
-  ).length;
-  const bulkBusyCount = bulkDeletion.filter((item) => item.runtimeBusy).length;
   const bulkDraftCount = bulkDeletion.filter(
     (item) =>
       item.draftText.trim().length > 0 || item.attachmentSelections.length > 0,
@@ -13422,7 +13419,7 @@ function WorkspaceManagementDialog(props: {
             busy={props.busy}
             confirmLabel="Delete saved sessions"
             danger
-            note={`Delete the ${bulkDeletion.length} saved Pi session${bulkDeletion.length === 1 ? "" : "s"} acknowledged in this workspace (moved to Trash when possible).${bulkDraftCount > 0 ? ` Unsent draft text or selected attachments for ${bulkDraftCount} session${bulkDraftCount === 1 ? "" : "s"} will be discarded.` : ""}${bulkIdleAttachedCount > 0 ? ` ${bulkIdleAttachedCount} idle attached Pi runtime${bulkIdleAttachedCount === 1 ? " will be stopped" : "s will be stopped"} before deletion.` : ""}${bulkBusyCount > 0 ? ` ${bulkBusyCount} busy session${bulkBusyCount === 1 ? " is" : "s are"} expected to be skipped.` : ""} Other unavailable or newly busy sessions may be skipped; only main's returned canonical file set clears drafts and attachments.`}
+            note={`Delete the ${bulkDeletion.length} offline saved Pi session${bulkDeletion.length === 1 ? "" : "s"} acknowledged in this workspace (moved to Trash when possible).${bulkDraftCount > 0 ? ` Unsent draft text or selected attachments for ${bulkDraftCount} offline session${bulkDraftCount === 1 ? "" : "s"} will be discarded.` : ""} Attached, resuming, busy, and workflow-owned sessions are skipped. Other unavailable or newly busy sessions may be skipped; only main's returned canonical file set clears drafts and attachments.`}
             onClose={props.onClose}
             onConfirm={props.onDeleteAll}
           />

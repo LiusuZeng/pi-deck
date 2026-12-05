@@ -3246,7 +3246,21 @@ describe("renderer destructive session confirmation", () => {
     ).toBe(false);
   });
 
-  it("includes idle attached saved files in the disclosed bulk candidate set", () => {
+  it("excludes attached, resuming, and busy files from bulk candidates", () => {
+    const offline = savedSession("offline", "/sessions/offline.jsonl");
+    const resumingOffline = {
+      ...offline,
+      id: "resuming",
+      sessionFile: "/sessions/resuming.jsonl",
+      isResuming: true,
+      status: "reconnecting" as const,
+    };
+    const busyOffline = {
+      ...offline,
+      id: "busy-offline",
+      sessionFile: "/sessions/busy.jsonl",
+      status: "working" as const,
+    };
     const idleAttached = {
       ...savedSession("attached", "/sessions/attached.jsonl"),
       runtimeBacked: true,
@@ -3254,23 +3268,27 @@ describe("renderer destructive session confirmation", () => {
       status: "idle",
     };
     const busyAttached = { ...idleAttached, id: "busy", status: "working" };
-    const candidates = __rendererTestHooks.savedSessionsForProject(
-      [idleAttached, busyAttached],
-      "workspace-a",
-    );
-    expect(candidates).toEqual([idleAttached, busyAttached]);
-    const token = __rendererTestHooks.bulkDeletionConfirmation(
-      "workspace-a",
-      candidates,
-      {},
-      new Map(),
-    );
-    expect(__rendererTestHooks.deletionConsequences(token.sessions[0])).toEqual(
-      ["the attached Pi runtime will be stopped"],
-    );
-    expect(__rendererTestHooks.deletionConsequences(token.sessions[1])).toEqual(
-      ["active Pi work will be stopped"],
-    );
+    // Refresh can briefly retain a detached saved row beside its attached
+    // runtime. File identity, not the stale row's state, remains authoritative.
+    const staleIdleSavedRow = {
+      ...offline,
+      id: "stale-idle-saved-row",
+      sessionFile: idleAttached.sessionFile,
+    };
+
+    expect(
+      __rendererTestHooks.savedSessionsForProject(
+        [
+          offline,
+          resumingOffline,
+          busyOffline,
+          staleIdleSavedRow,
+          idleAttached,
+          busyAttached,
+        ],
+        "workspace-a",
+      ),
+    ).toEqual([offline]);
   });
 });
 
@@ -4566,11 +4584,11 @@ describe("renderer session actions", () => {
       attachedCurrentProject,
     ] as any;
 
-    // Idle attached rows are now deliberate bulk-delete candidates so their
-    // runtime shutdown is disclosed, but folder identity still has no role.
+    // Only offline saved rows are bulk-delete candidates; folder identity
+    // still has no role in deciding their workspace ownership.
     expect(
       __rendererTestHooks.savedSessionsForProject(sessions, "workspace-a"),
-    ).toEqual([currentSaved, attachedCurrentProject]);
+    ).toEqual([currentSaved]);
     expect(
       __rendererTestHooks
         .removeSavedSessionsForProject(sessions, "workspace-a")

@@ -2326,20 +2326,16 @@ test("new workspaces send with managed context and model defaults without a fold
     });
     expect(resumedCwd).toBe(fs.realpathSync(managedCwd));
 
-    // Exercise the visible bulk path with an idle attached runtime. It must
-    // disclose the shutdown, then main closes it before deleting the file.
+    // Bulk deletion deliberately does not offer an attached runtime as a
+    // candidate, even while it is idle. Single deletion remains the explicit
+    // path that discloses and closes attached work.
     await page
       .getByRole("button", { name: "Delete saved sessions", exact: true })
       .click();
-    const deleteAllDialog = page.getByTestId("session-delete-all-dialog");
-    await expect(deleteAllDialog).toContainText(
-      "1 idle attached Pi runtime will be stopped before deletion",
-    );
-    await deleteAllDialog
-      .getByRole("button", { name: "Delete saved sessions", exact: true })
-      .click();
-    await expect(page.getByText("Deleted 1 saved session.")).toBeVisible();
-    expect(fs.existsSync(sessionFile)).toBe(false);
+    await expect(
+      page.getByText("No offline saved sessions to delete."),
+    ).toBeVisible();
+    expect(fs.existsSync(sessionFile)).toBe(true);
   } finally {
     await app.close().catch(() => undefined);
     fs.rmSync(root, { recursive: true, force: true });
@@ -6823,19 +6819,21 @@ test("post-close delete failure keeps the saved file and composer generation res
   }
 });
 
-test("bulk deletion reports exact removals and releases only deleted saved-session owners", async () => {
+test("bulk deletion retains idle and busy attached drafts while clearing only returned offline files", async () => {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "pi-deck-e2e-bulk-delete-owners-"),
   );
   const projectCwd = path.join(root, "project");
   const agentDir = path.join(root, "agent");
   const sessionDir = path.join(agentDir, "sessions", "--e2e-bulk-delete--");
-  const attachedFile = path.join(sessionDir, "attached.jsonl");
+  const idleAttachedFile = path.join(sessionDir, "idle-attached.jsonl");
+  const busyAttachedFile = path.join(sessionDir, "busy-attached.jsonl");
   const deletedFile = path.join(sessionDir, "delete-me.jsonl");
   fs.mkdirSync(projectCwd, { recursive: true });
   fs.mkdirSync(sessionDir, { recursive: true });
   for (const [file, id] of [
-    [attachedFile, "attached"],
+    [idleAttachedFile, "idle-attached"],
+    [busyAttachedFile, "busy-attached"],
     [deletedFile, "delete-me"],
   ]) {
     fs.writeFileSync(
@@ -6850,7 +6848,8 @@ test("bulk deletion reports exact removals and releases only deleted saved-sessi
     );
   }
 
-  const canonicalAttachedFile = fs.realpathSync(attachedFile);
+  const canonicalIdleAttachedFile = fs.realpathSync(idleAttachedFile);
+  const canonicalBusyAttachedFile = fs.realpathSync(busyAttachedFile);
   const canonicalDeletedFile = fs.realpathSync(deletedFile);
   const { app, page } = await launchPiDeck(
     fakeRealModeEnv({
@@ -6863,7 +6862,12 @@ test("bulk deletion reports exact removals and releases only deleted saved-sessi
   try {
     await expectHealthyPreload(page);
     const outcome = await page.evaluate(
-      async ({ attachedFile, deletedFile, dataBase64 }) => {
+      async ({
+        idleAttachedFile,
+        busyAttachedFile,
+        deletedFile,
+        dataBase64,
+      }) => {
         const api = window.piDeck;
         const project = await api.projects.getActive();
         const projectId = project.activeProject?.id;
@@ -6882,40 +6886,52 @@ test("bulk deletion reports exact removals and releases only deleted saved-sessi
             },
           ],
         });
-        const attachedOwnerId = "attached-owner-generation";
+        const idleOwnerId = "idle-owner-generation";
+        const busyOwnerId = "busy-owner-generation";
         const deletedOwnerId = "deleted-owner-generation";
         await api.attachments.importImages(
-          imageRequest(attachedOwnerId, attachedFile),
+          imageRequest(idleOwnerId, idleAttachedFile),
+        );
+        await api.attachments.importImages(
+          imageRequest(busyOwnerId, busyAttachedFile),
         );
         await api.attachments.importImages(
           imageRequest(deletedOwnerId, deletedFile),
         );
-        const attached = await api.chat.resumeSession({
+        await api.chat.resumeSession({
           projectId,
-          sessionFile: attachedFile,
+          sessionFile: idleAttachedFile,
+        });
+        const busyAttached = await api.chat.resumeSession({
+          projectId,
+          sessionFile: busyAttachedFile,
         });
         await api.chat.prompt({
-          runtimeId: attached.runtimeId,
+          runtimeId: busyAttached.runtimeId,
           text: "keep this attached session busy for bulk skip",
           attachments: [],
         });
         const result = await api.chat.deleteAllSessions({ projectId });
-        let deletedOwnerError: string | undefined;
-        try {
-          await api.attachments.importImages(
-            imageRequest(deletedOwnerId, deletedFile),
-          );
-        } catch (error) {
-          deletedOwnerError =
-            error instanceof Error ? error.message : String(error);
-        }
-        const retainedOwner = await api.attachments.importImages(
-          imageRequest(attachedOwnerId, attachedFile),
-        );
-        return { result, deletedOwnerError, retainedOwner };
+        const ownerError = async (ownerId: string, sessionId: string) => {
+          try {
+            await api.attachments.importImages(
+              imageRequest(ownerId, sessionId),
+            );
+            return undefined;
+          } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+          }
+        };
+        return {
+          result,
+          deletedOwnerError: await ownerError(deletedOwnerId, deletedFile),
+          idleOwnerError: await ownerError(idleOwnerId, idleAttachedFile),
+          busyOwnerError: await ownerError(busyOwnerId, busyAttachedFile),
+        };
       },
       {
-        attachedFile: canonicalAttachedFile,
+        idleAttachedFile: canonicalIdleAttachedFile,
+        busyAttachedFile: canonicalBusyAttachedFile,
         deletedFile: canonicalDeletedFile,
         dataBase64: tinyPngBase64(),
       },
@@ -6924,12 +6940,14 @@ test("bulk deletion reports exact removals and releases only deleted saved-sessi
     expect(outcome.result).toMatchObject({
       deleted: true,
       deletedCount: 1,
-      skippedCount: 1,
+      skippedCount: 2,
       deletedSessionFiles: [canonicalDeletedFile],
     });
     expect(outcome.deletedOwnerError).toMatch(/owner is no longer active/i);
-    expect(outcome.retainedOwner).toMatchObject({ selected: true });
-    expect(fs.existsSync(canonicalAttachedFile)).toBe(true);
+    expect(outcome.idleOwnerError).toBeUndefined();
+    expect(outcome.busyOwnerError).toBeUndefined();
+    expect(fs.existsSync(canonicalIdleAttachedFile)).toBe(true);
+    expect(fs.existsSync(canonicalBusyAttachedFile)).toBe(true);
     expect(fs.existsSync(canonicalDeletedFile)).toBe(false);
   } finally {
     await app.close();
@@ -7096,7 +7114,7 @@ test("saved session deletion control is reachable and activated with the keyboar
     await expect(deleteAll).toBeVisible();
     await deleteAll.click();
     const deleteAllDialog = page.getByTestId("session-delete-all-dialog");
-    await expect(deleteAllDialog).toContainText("1 saved Pi session");
+    await expect(deleteAllDialog).toContainText("1 offline saved Pi session");
     await expect(deleteAllDialog).toContainText(
       "only main's returned canonical file set clears drafts and attachments",
     );

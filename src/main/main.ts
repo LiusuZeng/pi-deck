@@ -4503,66 +4503,6 @@ function chatSessionIsBusy(canonicalSessionFile: string): boolean {
   });
 }
 
-/**
- * Bulk deletion may close an idle attached runtime just like single deletion.
- * A lock alone means only that a runtime is attached, not that it is doing
- * work. Unknown/adapting states remain conservatively skipped.
- */
-async function chatSessionIsBusyForBulkDeletion(
-  canonicalSessionFile: string,
-  options: { allowCurrentReservation?: boolean } = {},
-): Promise<boolean> {
-  if (
-    chatSessionResumePromises.has(canonicalSessionFile) ||
-    (!options.allowCurrentReservation &&
-      chatSessionMutationReservations.has(canonicalSessionFile)) ||
-    workflowRuntimeOwnership.isSessionFileOwned(canonicalSessionFile)
-  ) {
-    return true;
-  }
-  const runtimeId = chatSessionFileLocks.get(canonicalSessionFile);
-  if (runtimeId === undefined) return false;
-  if (workflowRuntimeOwnership.isOwned(runtimeId)) return true;
-  try {
-    const hasPrivateTasks =
-      taskSessionOrchestrator
-        ?.state(runtimeId)
-        .tasks.some(
-          (task) =>
-            task.lifecycle !== "completed" &&
-            task.lifecycle !== "failed" &&
-            task.lifecycle !== "interrupted",
-        ) === true || legacyNonterminalTaskCount(runtimeId) > 0;
-    if (hasPrivateTasks) return true;
-  } catch {
-    // Task bookkeeping between lifecycle transitions is not proof of idleness.
-    return true;
-  }
-  const adapter = chatAdapter;
-  if (adapter === undefined || !adapter.hasRuntime(runtimeId)) return true;
-  try {
-    const status = await adapter.getRuntimeStatus(runtimeId);
-    const record = status as Record<string, unknown>;
-    const isStreaming =
-      typeof record.isStreaming === "boolean" ? record.isStreaming : undefined;
-    if (
-      chatRuntimeHasActiveWork({
-        ...(status.isAgentActive === undefined
-          ? {}
-          : { isAgentActive: status.isAgentActive }),
-        ...(isStreaming === undefined ? {} : { isStreaming }),
-      })
-    ) {
-      return true;
-    }
-    // Pi has historically omitted one of these fields. Treat a status with no
-    // explicit idle signal as busy rather than closing potentially live work.
-    return status.isAgentActive !== false && isStreaming !== false;
-  } catch {
-    return true;
-  }
-}
-
 function assertRuntimeNotWorkflowOwned(
   runtimeId: string,
   action: string,
@@ -7666,7 +7606,6 @@ async function deleteChatSession(
   sessionFile: string,
   project?: ProjectRef,
   workspaceId?: string,
-  requireIdleAttached = false,
 ): Promise<ChatDeleteSessionResult> {
   const mode = resolveChatBackendMode();
   if (mode !== "real") {
@@ -7706,19 +7645,6 @@ async function deleteChatSession(
       const lockedRuntimeId = chatSessionFileLocks.get(canonicalSessionFile);
       if (lockedRuntimeId !== undefined) {
         assertRuntimeNotWorkflowOwned(lockedRuntimeId, "deleting this session");
-        // Recheck within the mutation reservation only for bulk deletion. A
-        // direct single-delete confirmation intentionally discloses and may
-        // stop active work; bulk skips it instead.
-        if (
-          requireIdleAttached &&
-          (await chatSessionIsBusyForBulkDeletion(canonicalSessionFile, {
-            allowCurrentReservation: true,
-          }))
-        ) {
-          throw new Error(
-            "Finish the attached or resuming session before deleting it.",
-          );
-        }
         // Closing must precede removal so Pi cannot keep writing the session
         // while it is moved. Keep the composer's generation alive until file
         // removal commits.
@@ -7806,19 +7732,32 @@ async function deleteAllChatSessions(
       }
       const canonicalSessionFile = validation.sessionFile;
       await assertForkCleanupTargetAvailable(canonicalSessionFile, "deleted");
-      if (await chatSessionIsBusyForBulkDeletion(canonicalSessionFile)) {
+      if (chatSessionIsBusy(canonicalSessionFile)) {
         skippedCount += 1;
         continue;
       }
-      const result = await deleteChatSession(
-        store,
-        diagnosticsService,
+      await withChatSessionMutation(
         canonicalSessionFile,
-        project,
-        undefined,
-        true,
+        "Finish the attached or resuming session before deleting it.",
+        async () => {
+          const deletionWorkspaceId = (
+            await workspaceStore?.getSessionOwner(canonicalSessionFile)
+          )?.workspaceId;
+          if (deletionWorkspaceId !== undefined) {
+            await recordSessionUsageForDeletion(
+              deletionWorkspaceId,
+              canonicalSessionFile,
+            );
+          }
+          await removePersistedPiSessionFile(
+            launch.projectId,
+            canonicalSessionFile,
+            diagnosticsService,
+            deletionWorkspaceId,
+          );
+        },
       );
-      deletedSessionFiles.push(result.sessionFile);
+      deletedSessionFiles.push(canonicalSessionFile);
       deletedCount += 1;
     } catch (error) {
       // A single unexpected validation/I/O failure must not hide the prefix
@@ -7855,7 +7794,7 @@ async function deleteAllWorkspaceChatSessions(
   const deletedSessionFiles: string[] = [];
   let skippedCount = blockedCandidates.count;
   for (const session of listed.sessions) {
-    if (await chatSessionIsBusyForBulkDeletion(session.sessionFile)) {
+    if (chatSessionIsBusy(session.sessionFile)) {
       skippedCount += 1;
       continue;
     }
@@ -7870,7 +7809,6 @@ async function deleteAllWorkspaceChatSessions(
         session.sessionFile,
         project,
         workspaceId,
-        true,
       );
       deletedSessionFiles.push(result.sessionFile);
     } catch (error) {
