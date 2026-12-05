@@ -1,0 +1,45 @@
+# Review backlog #255–#265: implementation and integration
+
+## Release baseline
+
+The owner requested parallel implementation, independent review, testing and merge, with an explicit hold until the in-progress release published.
+
+[v0.6.6](https://github.com/LiusuZeng/pi-deck/releases/tag/v0.6.6) published at `edd9f80584f452d98a3c9f5e399bfeb39be763a6`. The tag and main were fetched and checked after publication; all six implementation branches and the integration branch were rebased onto that resulting main. The original development base already matched the published SHA, so the rebases were clean/no-op. No release metadata, version, tag or release branch was modified.
+
+## Isolated implementation lanes
+
+| Lane | Issues | Final lane commit |
+|---|---|---|
+| Runtime settlement/shutdown | #255, #256 | `89430d0275444dbac5f9b6e69eba2f13d112c3d4` |
+| Safe legacy migration | #257 | `f6b30fa48afce7af0731c6c0fe0ca664335cb7bb` |
+| Builder Save and confirmations | #259, #260, #264 | `e9844e1f82ef3247ff751bd8b55479fc64b8e2ec` |
+| Session actions | #258, #261 | `f19a5bead6a171c0b3f9c83992b460ef3d282ee4` |
+| Run-input lifecycle | #262, #263 | `8b42717f54c95937920c200674a366beceae87c5` |
+| Output receipts | #265 | `ce5bf4c3a880635d6e38c3c1b48c0a0ae09ea2c3` |
+
+Each lane used its own Git worktree/branch. The primary integrated shared App/main/preload/schema changes in a separate worktree. The user's original checkout and pre-existing untracked files were preserved. GPT-5.5 workers were initially attempted for bounded lanes but unavailable for the account; those tasks were relaunched with GPT-5.6 Terra. More complex lifecycle corrections used a higher-capability worker.
+
+## Review corrections worth retaining
+
+Independent reviews required corrections rather than accepting focused test passes as sufficient:
+
+- Strict child-exit proof, retained capacity/claims, nonblocking durable Stop, legacy persistence uncertainty and a production adapter identity fence.
+- Live shutdown-status notifications and actionable cleanup-only Retry shutdown, including renderer failure/refresh coverage.
+- Exact v1 compatibility analysis, durable raw backups, filesystem-fault tests, unchanged v2 identities and lossless legacy API projection for supported execution settings.
+- Same-editor Save ownership across remount, accepted-baseline synchronization without overwriting newer text or advancing its local revision, and a real delayed-IPC/store regression.
+- Native modal visibility/focus, overlapping inert ownership, connected focus fallback and keyboard-opened portal behavior.
+- Fresh destructive-action snapshots and exact canonical result cleanup. Primary review rejected an incorrect proposal to expand bulk deletion to idle attached runtimes: **existing backend bulk guards remain unchanged**. Counts/disclosure are qualified because main may skip candidates.
+- Clone-safe start outcomes with a narrowly scoped pre-persistence rejection code; zero-input uncertainty is not retry-safe. Inspect Runs suspends the uncertain input form and preserves its values/outcome for matching-context return, without resubmitting.
+- Exact historical receipt responses, isolated staging/source lifecycle, real filesystem fault injection, cross-instance locking and backward-compatible hashless-attempt recovery.
+
+No automatic uncertain execution replay, arbitrary workflow timeout, silent lossy migration, historical-file-as-commit inference, or bulk-delete permission expansion was accepted.
+
+## Validation contract and limits
+
+Worker lanes ran focused Vitest/typecheck/format checks and provider-free Electron journeys where relevant. The primary ran combined formatting, typecheck and unit suites after integration. Final exact counts, reviewed SHA and authoritative CI URLs belong to [PR #271](https://github.com/LiusuZeng/pi-deck/pull/271), rather than an assertion that any earlier parent SHA validates later code.
+
+The required merge gate is protected **Verify desktop app** on the final PR commit, executing `npm run verify:ci` with repository-pinned Pi 0.85.0. Failed Playwright traces/screenshots must be inspected; retries do not explain a failure. Final integrated review and current-head CI are separate from lane reviews.
+
+A new real IPC Save regression passed on the fixed branch. Its attempted run on an isolated release-baseline worktree failed during Electron launch, before assertions; that attempt is **not** red-before evidence. Prior audit characterization and new desired-behavior tests must not be conflated.
+
+Authenticated-provider acceptance was not run for this backlog and is not claimed. These fixes and deterministic checks are not blanket release approval.

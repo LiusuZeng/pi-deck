@@ -6901,7 +6901,12 @@ test("bulk delete dialog qualifies offline-looking workflow candidates and retai
           workspaceId: active.activeWorkspace.id,
           inputs: {},
         });
-        return { runId: run.id, workspaceId: active.activeWorkspace.id };
+        if (run.status !== "started") {
+          throw new Error(
+            `Bulk deletion fixture start was not confirmed: ${run.status}`,
+          );
+        }
+        return { runId: run.run.id, workspaceId: active.activeWorkspace.id };
       },
       { eligibleFile: canonicalEligibleFile },
     );
