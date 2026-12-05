@@ -433,6 +433,93 @@ test("double Save defers only a real create IPC response and keeps the persisted
   }
 });
 
+test("step picker stays within the viewport and keeps every role reachable", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-step-picker-bounds-"),
+  );
+  const env = {
+    PI_DECK_BACKEND: "real",
+    PI_DECK_PI_BINARY: fakePiBinary(root),
+    PI_DECK_PROJECT_CWD: root,
+    PI_CODING_AGENT_DIR: path.join(root, "agent"),
+    PI_DECK_HOME: path.join(root, "pideck-home"),
+    PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+  };
+  const { app, page } = await launch(env);
+  try {
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    await page.getByRole("button", { name: /New workflow/i }).click();
+    const add = page.getByRole("button", {
+      name: "+ Add step",
+      exact: true,
+    });
+    const picker = page.getByRole("menu", { name: "Choose step type" });
+    let stepCount = 1;
+    for (const { width, height } of [
+      { width: 900, height: 600 },
+      { width: 1200, height: 800 },
+      { width: 560, height: 600 },
+    ]) {
+      await page.setViewportSize({ width, height });
+      await add.click();
+      await expect(picker).toBeVisible();
+      await expect(picker.getByRole("menuitem")).toHaveCount(4);
+      const bounds = await picker.evaluate((menu) => {
+        const rect = menu.getBoundingClientRect();
+        return {
+          menu: {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+          },
+          items: Array.from(menu.querySelectorAll('[role="menuitem"]')).map(
+            (item) => {
+              const itemRect = item.getBoundingClientRect();
+              return {
+                left: itemRect.left,
+                top: itemRect.top,
+                right: itemRect.right,
+                bottom: itemRect.bottom,
+              };
+            },
+          ),
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+        };
+      });
+      expect(bounds.menu.left).toBeGreaterThanOrEqual(0);
+      expect(bounds.menu.top).toBeGreaterThanOrEqual(0);
+      expect(bounds.menu.right).toBeLessThanOrEqual(bounds.viewport.width);
+      expect(bounds.menu.bottom).toBeLessThanOrEqual(bounds.viewport.height);
+      for (const item of bounds.items) {
+        expect(item.top).toBeGreaterThanOrEqual(bounds.menu.top);
+        expect(item.bottom).toBeLessThanOrEqual(bounds.menu.bottom);
+      }
+
+      await page.getByRole("heading", { name: "New agent workflow" }).click();
+      await expect(picker).toBeHidden();
+      for (const index of width === 900 ? [0, 1, 2, 3] : [3]) {
+        await add.focus();
+        await page.keyboard.press("ArrowUp");
+        const item = picker.getByRole("menuitem").nth(index);
+        await page.keyboard.press("Home");
+        for (let offset = 0; offset < index; offset += 1)
+          await page.keyboard.press("ArrowDown");
+        await expect(item).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(picker).toBeHidden();
+        await expect
+          .poll(() => page.locator(".agent-workflow-step-card").count())
+          .toBeGreaterThan(stepCount);
+        stepCount = await page.locator(".agent-workflow-step-card").count();
+      }
+    }
+  } finally {
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("workflow builder remains interactive after renaming workflow and step", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-builder-ui-"));
   const env = {

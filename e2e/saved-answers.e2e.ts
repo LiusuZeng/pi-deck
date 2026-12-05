@@ -188,9 +188,57 @@ test("a completed answer can be saved and reopened after app restart", async () 
     await expect(
       first.page.getByText(/Revising Kept answer, revision 1/),
     ).toBeVisible();
-    await expect(first.page.getByLabel("Prompt text")).toHaveValue(
-      /Add a rollback section/,
-    );
+    const revisionPrompt = first.page.getByLabel("Prompt text");
+    await expect(revisionPrompt).toHaveValue(/Add a rollback section/);
+    await revisionPrompt.focus();
+    for (let line = 0; line < 8; line += 1) {
+      await first.page.keyboard.press("Shift+Enter");
+      await revisionPrompt.type(`Typed layout review line ${line}. `);
+    }
+    const textScrolls = await revisionPrompt.evaluate((textarea) => {
+      textarea.scrollTop = textarea.scrollHeight;
+      return {
+        scrollHeight: textarea.scrollHeight,
+        clientHeight: textarea.clientHeight,
+        scrollTop: textarea.scrollTop,
+      };
+    });
+    expect(textScrolls.scrollHeight).toBeGreaterThan(textScrolls.clientHeight);
+    expect(textScrolls.scrollTop).toBeGreaterThan(0);
+    for (const { width, height } of [
+      { width: 900, height: 600 },
+      { width: 1200, height: 800 },
+      { width: 560, height: 600 },
+    ]) {
+      await first.page.setViewportSize({ width, height });
+      const layout = await first.page.evaluate(() => {
+        const textarea = document.querySelector<HTMLTextAreaElement>(
+          '[aria-label="Prompt text"]',
+        );
+        const meta = document.querySelector(".composer-meta");
+        const input = document.querySelector(".composer-input-wrap");
+        const send = document.querySelector('[aria-label="Send"]');
+        if (!textarea || !meta || !input || !send)
+          throw new Error("Revision composer controls are missing.");
+        const textareaBounds = textarea.getBoundingClientRect();
+        const metaBounds = meta.getBoundingClientRect();
+        const inputBounds = input.getBoundingClientRect();
+        const sendBounds = send.getBoundingClientRect();
+        return {
+          textareaAboveMeta: textareaBounds.bottom <= metaBounds.top,
+          inputContainsTextarea:
+            inputBounds.top <= textareaBounds.top &&
+            inputBounds.bottom >= textareaBounds.bottom,
+          sendWithinViewport:
+            sendBounds.left >= 0 && sendBounds.right <= window.innerWidth,
+          pageFits: document.documentElement.scrollWidth <= window.innerWidth,
+        };
+      });
+      expect(layout.textareaAboveMeta).toBe(true);
+      expect(layout.inputContainsTextarea).toBe(true);
+      expect(layout.sendWithinViewport).toBe(true);
+      expect(layout.pageFits).toBe(true);
+    }
     await first.page.getByRole("button", { name: "Send" }).click();
     const revisedRow = first.page.locator("article.assistant-row").last();
     await expect(
