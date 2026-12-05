@@ -1,6 +1,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -24,6 +25,7 @@ import {
   type AgentWorkflowNode,
 } from "../../workflows/agentWorkflowDefinition.js";
 import { PiModelThinkingMenu } from "../PiModelThinkingMenu.js";
+import { WorkflowConfirmationDialog } from "./WorkflowConfirmationDialog.js";
 import { AgentWorkflowGraph } from "./AgentWorkflowGraph.js";
 
 type View = "build" | "graph" | "json";
@@ -164,6 +166,8 @@ export function AgentWorkflowBuilder(props: {
   initialScopeWorkspaceId?: string | null;
   modelChoices?: WorkflowModelChoice[];
   thinkingChoices?: WorkflowThinkingChoice[];
+  /** App-owned operation status for this retained editor session. */
+  saving?: boolean;
   onSave(
     definition: AgentWorkflowDefinition,
     scopeWorkspaceId: string | null,
@@ -196,6 +200,17 @@ export function AgentWorkflowBuilder(props: {
   const [showPicker, setShowPicker] = useState(false);
   const [buildConflictOpen, setBuildConflictOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [modeChange, setModeChange] = useState<
+    | {
+        ownerId: string;
+        deciderId: string;
+        deciderName: string;
+        definition: string;
+        revision: number;
+        scopeWorkspaceId: string | null;
+      }
+    | undefined
+  >();
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [compactLayout, setCompactLayout] = useState(isCompactViewport);
   const inspectorId = useId();
@@ -207,6 +222,7 @@ export function AgentWorkflowBuilder(props: {
   const originCardRef = useRef<HTMLButtonElement>(null);
   const previousCompactLayout = useRef(compactLayout);
   const initialFocus = useRef(0);
+  const confirmationOpenerRef = useRef<HTMLElement | null>(null);
   const canonicalDraftRef = useRef(definitionJson(definition));
   // These values belong to the editing session, rather than to this component
   // mount.  App retains a draft while sidebar/workspace navigation unmounts us,
@@ -220,6 +236,19 @@ export function AgentWorkflowBuilder(props: {
   );
   const draftRevisionRef = useRef(props.initialDraft?.revision ?? 0);
   const draftFingerprintRef = useRef<string | undefined>(undefined);
+  const acceptedBaseline =
+    props.initialDraft?.baselineDefinition ?? props.initialDefinition;
+  // App accepts a deferred create/update without replacing a retained newer
+  // draft. Consume that durable baseline without hydrating local Build/JSON
+  // state, which must continue to represent edits made while Save was open.
+  useLayoutEffect(() => {
+    if (acceptedBaseline === undefined) return;
+    initialDefinitionRef.current = definitionJson(acceptedBaseline);
+    initialScopeRef.current = initialDraftBaselineScope(
+      props.initialDraft,
+      props.initialScopeWorkspaceId,
+    );
+  }, [acceptedBaseline, props.initialDraft, props.initialScopeWorkspaceId]);
   const selected =
     definition.nodes.find((node) => node.id === selectedId) ??
     definition.nodes[0]!;
@@ -289,6 +318,7 @@ export function AgentWorkflowBuilder(props: {
       | ((current: AgentWorkflowDefinition) => AgentWorkflowDefinition),
   ): boolean => {
     if (draftHasUnappliedChanges) {
+      confirmationOpenerRef.current = document.activeElement as HTMLElement;
       setBuildConflictOpen(true);
       return false;
     }
@@ -317,21 +347,28 @@ export function AgentWorkflowBuilder(props: {
   useEffect(() => {
     const next = {
       definition,
-      baselineDefinition:
-        props.initialDraft?.baselineDefinition ??
-        props.initialDefinition ??
-        definition,
+      // Publish the session baseline, not a possibly stale prop snapshot.
+      // A deferred completion can replace it while local Build/JSON remains
+      // deliberately newer.
+      baselineDefinition: JSON.parse(initialDefinitionRef.current),
       draft,
       selectedId,
       scopeWorkspaceId,
-      baselineScopeWorkspaceId: initialDraftBaselineScope(
-        props.initialDraft,
-        props.initialScopeWorkspaceId,
-      ),
+      baselineScopeWorkspaceId: initialScopeRef.current,
       view,
       ...(saveError === undefined ? {} : { saveError }),
     } satisfies Omit<AgentWorkflowBuilderDraft, "revision">;
-    const fingerprint = JSON.stringify(next);
+    // Accepted persistence baselines arrive asynchronously from App. They
+    // change Cancel semantics but are not user edits, so they must not advance
+    // the save fence revision. All remaining fields are renderer-local edits.
+    const fingerprint = JSON.stringify({
+      definition,
+      draft,
+      selectedId,
+      scopeWorkspaceId,
+      view,
+      ...(saveError === undefined ? {} : { saveError }),
+    });
     if (
       draftFingerprintRef.current !== undefined &&
       draftFingerprintRef.current !== fingerprint
@@ -344,8 +381,7 @@ export function AgentWorkflowBuilder(props: {
     definition,
     draft,
     props.initialDefinition,
-    props.initialDraft?.baselineDefinition,
-    props.initialDraft?.baselineScopeWorkspaceId,
+    props.initialDraft,
     props.initialScopeWorkspaceId,
     props.onDraftChange,
     saveError,
@@ -510,7 +546,36 @@ export function AgentWorkflowBuilder(props: {
   const changeMode = (
     node: Extract<AgentWorkflowNode, { role: "orchestrator" }>,
     mode: "loop" | "fanout",
-  ) => update(setOrchestratorMode(definition, node.id, mode));
+  ) => {
+    if (node.config.mode === mode) return;
+    if (draftHasUnappliedChanges) {
+      confirmationOpenerRef.current = document.activeElement as HTMLElement;
+      setBuildConflictOpen(true);
+      return;
+    }
+    if (node.config.mode === "loop" && mode === "fanout") {
+      const loopConfig = node.config as Extract<
+        typeof node.config,
+        { mode: "loop" }
+      >;
+      const decider = definition.nodes.find(
+        (candidate) => candidate.id === loopConfig.decider,
+      );
+      if (decider) {
+        confirmationOpenerRef.current = document.activeElement as HTMLElement;
+        setModeChange({
+          ownerId: node.id,
+          deciderId: decider.id,
+          deciderName: workflowNodeLabel(definition, decider),
+          definition: definitionJson(definition),
+          revision: draftRevisionRef.current,
+          scopeWorkspaceId,
+        });
+        return;
+      }
+    }
+    update(setOrchestratorMode(definition, node.id, mode));
+  };
   const applyJsonDraft = (): AgentWorkflowDefinition | undefined => {
     const result = validateJsonDraft(draft);
     if (!result.definition) {
@@ -524,6 +589,9 @@ export function AgentWorkflowBuilder(props: {
     return result.definition;
   };
   const save = async () => {
+    // The App registry is the synchronous source of truth; this visual guard
+    // also covers a retained editor remount while the request is pending.
+    if (props.saving) return;
     // A JSON draft is the current document whenever it differs semantically;
     // never persist an older Build snapshot behind the user's back.
     const result = validateJsonDraft(
@@ -547,17 +615,11 @@ export function AgentWorkflowBuilder(props: {
     }
     const saveDraft: AgentWorkflowBuilderDraft = {
       definition: result.definition,
-      baselineDefinition:
-        props.initialDraft?.baselineDefinition ??
-        props.initialDefinition ??
-        definition,
+      baselineDefinition: JSON.parse(initialDefinitionRef.current),
       draft,
       selectedId: result.definition.entryNodeId,
       scopeWorkspaceId,
-      baselineScopeWorkspaceId: initialDraftBaselineScope(
-        props.initialDraft,
-        props.initialScopeWorkspaceId,
-      ),
+      baselineScopeWorkspaceId: initialScopeRef.current,
       revision: saveRevision,
       view,
     };
@@ -649,15 +711,22 @@ export function AgentWorkflowBuilder(props: {
     if (validateBuildDraft(next).repairable) update(next);
   };
   return (
-    <div className="agent-workflow-builder">
+    <div
+      className="agent-workflow-builder"
+      aria-busy={props.saving || undefined}
+    >
       <header className="workflow-page-heading">
         <div>
           <button
             type="button"
             className="workflow-back-button"
-            onClick={() =>
-              hasUnsavedChanges ? setDiscardOpen(true) : props.onCancel()
-            }
+            onClick={(event) => {
+              if (hasUnsavedChanges) {
+                confirmationOpenerRef.current = event.currentTarget;
+                setDiscardOpen(true);
+              } else props.onCancel();
+            }}
+            aria-expanded={discardOpen || undefined}
           >
             ← Agent Workflows
           </button>
@@ -672,9 +741,13 @@ export function AgentWorkflowBuilder(props: {
           <button
             type="button"
             className="workflow-secondary-button"
-            onClick={() =>
-              hasUnsavedChanges ? setDiscardOpen(true) : props.onCancel()
-            }
+            onClick={(event) => {
+              if (hasUnsavedChanges) {
+                confirmationOpenerRef.current = event.currentTarget;
+                setDiscardOpen(true);
+              } else props.onCancel();
+            }}
+            aria-expanded={discardOpen || undefined}
           >
             Cancel
           </button>
@@ -682,8 +755,9 @@ export function AgentWorkflowBuilder(props: {
             type="button"
             className="workflow-primary-button"
             onClick={() => void save()}
+            disabled={props.saving}
           >
-            Save workflow
+            {props.saving ? "Saving…" : "Save workflow"}
           </button>
         </div>
       </header>
@@ -1631,51 +1705,126 @@ export function AgentWorkflowBuilder(props: {
         </section>
       )}
       {buildConflictOpen && (
-        <section className="workflow-error" role="alertdialog">
-          <p>
-            Apply or discard the unresolved JSON draft before editing Build.
-            Your Build change has not been made.
-          </p>
-          <div className="workflow-form-actions">
-            <button
-              type="button"
-              onClick={() => {
-                if (applyJsonDraft()) {
-                  setBuildConflictOpen(false);
-                  setView("build");
-                }
-              }}
-            >
-              Apply JSON draft
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDraft(definitionJson(definition));
-                setJsonError(undefined);
+        <WorkflowConfirmationDialog
+          title="Resolve JSON draft before editing Build"
+          description={
+            <p>
+              Apply or discard the unresolved JSON draft before editing Build.
+              Your Build change has not been made.
+            </p>
+          }
+          opener={confirmationOpenerRef.current}
+          onCancel={() => setBuildConflictOpen(false)}
+        >
+          <button
+            type="button"
+            data-workflow-confirmation-default
+            onClick={() => {
+              setBuildConflictOpen(false);
+              setView("json");
+            }}
+          >
+            Keep editing JSON
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (applyJsonDraft()) {
                 setBuildConflictOpen(false);
-              }}
-            >
-              Discard JSON draft
-            </button>
-            <button type="button" onClick={() => setBuildConflictOpen(false)}>
-              Keep editing JSON
-            </button>
-          </div>
-        </section>
+                setView("build");
+              }
+            }}
+          >
+            Apply JSON draft
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDraft(definitionJson(definition));
+              setJsonError(undefined);
+              setBuildConflictOpen(false);
+            }}
+          >
+            Discard JSON draft
+          </button>
+        </WorkflowConfirmationDialog>
       )}
       {discardOpen && (
-        <section className="workflow-error" role="alertdialog">
-          <p>Discard unsaved Build and JSON changes?</p>
-          <div className="workflow-form-actions">
-            <button type="button" onClick={() => setDiscardOpen(false)}>
-              Keep editing
-            </button>
-            <button type="button" onClick={props.onCancel}>
-              Discard changes
-            </button>
-          </div>
-        </section>
+        <WorkflowConfirmationDialog
+          title="Discard unsaved changes?"
+          description={<p>Discard unsaved Build and JSON changes?</p>}
+          opener={confirmationOpenerRef.current}
+          onCancel={() => setDiscardOpen(false)}
+        >
+          <button
+            type="button"
+            data-workflow-confirmation-default
+            onClick={() => setDiscardOpen(false)}
+          >
+            Keep editing
+          </button>
+          <button type="button" onClick={props.onCancel}>
+            Discard changes
+          </button>
+        </WorkflowConfirmationDialog>
+      )}
+      {modeChange && (
+        <WorkflowConfirmationDialog
+          title="Switch to Fan-out?"
+          description={
+            <p>
+              Switching to Fan-out removes the loop decider “
+              {modeChange.deciderName}”, including its question, settings, and
+              affected routes.
+            </p>
+          }
+          opener={confirmationOpenerRef.current}
+          onCancel={() => setModeChange(undefined)}
+        >
+          <button
+            type="button"
+            data-workflow-confirmation-default
+            onClick={() => setModeChange(undefined)}
+          >
+            Keep Loop
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const owner = definition.nodes.find(
+                (node) =>
+                  node.id === modeChange.ownerId &&
+                  node.role === "orchestrator",
+              );
+              const loopOwner =
+                owner?.role === "orchestrator" && owner.config.mode === "loop"
+                  ? (owner as Extract<
+                      AgentWorkflowNode,
+                      { role: "orchestrator" }
+                    >)
+                  : undefined;
+              if (
+                draftRevisionRef.current === modeChange.revision &&
+                scopeWorkspaceId === modeChange.scopeWorkspaceId &&
+                definitionJson(definition) === modeChange.definition &&
+                loopOwner?.config.mode === "loop" &&
+                (
+                  loopOwner.config as Extract<
+                    typeof loopOwner.config,
+                    { mode: "loop" }
+                  >
+                ).decider === modeChange.deciderId
+              ) {
+                update(
+                  setOrchestratorMode(definition, modeChange.ownerId, "fanout"),
+                );
+              }
+              setModeChange(undefined);
+            }}
+          >
+            Switch to Fan-out
+          </button>
+        </WorkflowConfirmationDialog>
       )}
       {saveError && (
         <p className="workflow-error" role="alert">

@@ -91,6 +91,63 @@ describe("LegacyWorkflowRunCompatibility", () => {
     );
   });
 
+  it("clears the pending shutdown diagnostic when status becomes idle", async () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () =>
+      root?.render(
+        createElement(LegacyWorkflowRunCompatibility, {
+          run,
+          onBack: vi.fn(),
+          onStop: vi.fn(),
+          onRetryShutdown: vi.fn(),
+          onRetryStep: vi.fn(),
+          onRetryCondition: vi.fn(),
+          onOverrideCondition: vi.fn(),
+          onApproveGate: vi.fn(),
+          onOpenSession: vi.fn(),
+          shutdownStatus: {
+            runId: run.id,
+            status: "shutdown_pending",
+            pendingRuntimeCount: 1,
+          },
+        }),
+      ),
+    );
+    expect(container.textContent).toContain(
+      "Runtime shutdown is still pending",
+    );
+    await act(async () =>
+      root?.render(
+        createElement(LegacyWorkflowRunCompatibility, {
+          run,
+          onBack: vi.fn(),
+          onStop: vi.fn(),
+          onRetryShutdown: vi.fn(),
+          onRetryStep: vi.fn(),
+          onRetryCondition: vi.fn(),
+          onOverrideCondition: vi.fn(),
+          onApproveGate: vi.fn(),
+          onOpenSession: vi.fn(),
+          shutdownStatus: {
+            runId: run.id,
+            status: "idle",
+            pendingRuntimeCount: 0,
+          },
+        }),
+      ),
+    );
+    expect(container.textContent).not.toContain(
+      "Runtime shutdown is still pending",
+    );
+    expect(
+      [...container.querySelectorAll("button")].some(
+        (button) => button.textContent === "Retry shutdown",
+      ),
+    ).toBe(false);
+  });
+
   it("synchronously admits only one destructive action", async () => {
     let releaseStop!: () => void;
     const onStop = vi.fn(

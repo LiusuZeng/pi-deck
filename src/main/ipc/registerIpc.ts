@@ -3,6 +3,7 @@ import type { ZodType } from "zod";
 import { ZodError } from "zod";
 import { apiResponseSchema, type IpcChannel } from "../../shared/ipcSchemas.js";
 import { isUnknownJsonlRpcDeliveryError } from "../pi/jsonlClient.js";
+import { WorkflowStartNotAcceptedError } from "../workflows/agentWorkflowRuntime.js";
 import type { IpcErrorPayload } from "../../shared/types.js";
 import type { DiagnosticsRecorder } from "../diagnostics/diagnostics.js";
 
@@ -26,7 +27,7 @@ export function registerValidatedIpc<TRequest, TResponse>(options: {
         data,
       });
     } catch (error) {
-      const payload = toIpcErrorPayload(error);
+      const payload = toIpcErrorPayload(options.channel, error);
       options.diagnostics.recordError(
         `IPC ${options.channel} rejected: ${payload.message}`,
       );
@@ -38,12 +39,25 @@ export function registerValidatedIpc<TRequest, TResponse>(options: {
   });
 }
 
-function toIpcErrorPayload(error: unknown): IpcErrorPayload {
+function toIpcErrorPayload(
+  channel: IpcChannel,
+  error: unknown,
+): IpcErrorPayload {
   if (error instanceof ZodError) {
     return {
       code: "VALIDATION_ERROR",
       message: "IPC payload validation failed",
       issues: error.issues,
+    };
+  }
+
+  if (
+    channel === "workflows:canonicalStartRun" &&
+    error instanceof WorkflowStartNotAcceptedError
+  ) {
+    return {
+      code: error.code,
+      message: error.message,
     };
   }
 

@@ -6,6 +6,7 @@ import {
   AgentWorkflowBuilder,
   type AgentWorkflowBuilderDraft,
 } from "./AgentWorkflowBuilder.js";
+import { WorkflowConfirmationDialog } from "./WorkflowConfirmationDialog.js";
 import {
   addRole,
   defaultAgentWorkflowDefinition,
@@ -46,7 +47,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
   };
   const click = (text: string) =>
     act(() =>
-      [...container!.querySelectorAll("button")]
+      [...document.querySelectorAll("button")]
         .find((button) => button.textContent === text)
         ?.dispatchEvent(new MouseEvent("click", { bubbles: true })),
     );
@@ -150,6 +151,277 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     const decider = loop.nodes.find((node) => node.role === "decider")!;
     expect(decider.id).toMatch(uuid);
     expect(decider.managedBy).toBe(orchestrator.id);
+  });
+
+  it("puts dirty confirmation in a body modal with safe focus and inert background", () => {
+    render();
+    const preexistingInert = document.createElement("div");
+    preexistingInert.setAttribute("inert", "");
+    document.body.append(preexistingInert);
+    const name = container!.querySelectorAll<HTMLInputElement>("input")[0]!;
+    setValue(name, "Dirty workflow");
+    const cancel = [...container!.querySelectorAll("button")].find(
+      (button) => button.textContent === "Cancel",
+    )!;
+    act(() => cancel.click());
+    const dialog = document.querySelector<HTMLDialogElement>(
+      '[role="alertdialog"]',
+    )!;
+    const keep = dialog.querySelector<HTMLButtonElement>(
+      "[data-workflow-confirmation-default]",
+    )!;
+    expect(dialog.parentElement).toBe(document.body);
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(container!.hasAttribute("inert")).toBe(true);
+    expect(document.activeElement).toBe(keep);
+
+    act(() =>
+      keep.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Tab",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
+    expect(document.activeElement).toBe(
+      Array.from(dialog.querySelectorAll<HTMLElement>("button")).at(-1),
+    );
+    click("Keep editing");
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(container!.hasAttribute("inert")).toBe(false);
+    // This inert attribute belonged to the page before the dialog opened;
+    // releasing the modal must not remove another owner's state.
+    expect(preexistingInert.hasAttribute("inert")).toBe(true);
+    preexistingInert.remove();
+    expect(document.activeElement).toBe(cancel);
+  });
+
+  it("falls back to body focus when a confirmation opener is unmounted", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const opener = document.createElement("button");
+    opener.textContent = "Removed opener";
+    document.body.append(opener);
+    act(() =>
+      root?.render(
+        createElement(
+          WorkflowConfirmationDialog,
+          {
+            title: "Detached opener",
+            description: "The opener is gone.",
+            opener,
+            onCancel: () => undefined,
+          },
+          createElement(
+            "button",
+            { "data-workflow-confirmation-default": true },
+            "Keep editing",
+          ),
+        ),
+      ),
+    );
+    opener.focus();
+    opener.remove();
+    act(() => root?.render(null));
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("keeps overlapping confirmation ownership inert and ARIA references unique", () => {
+    const renderDialogs = (first: boolean, second: boolean) =>
+      act(() =>
+        root?.render(
+          createElement(
+            "div",
+            undefined,
+            first
+              ? createElement(
+                  WorkflowConfirmationDialog,
+                  {
+                    title: "First decision",
+                    description: "First description",
+                    opener: null,
+                    onCancel: () => undefined,
+                  },
+                  createElement(
+                    "button",
+                    { "data-workflow-confirmation-default": true },
+                    "Keep first",
+                  ),
+                )
+              : null,
+            second
+              ? createElement(
+                  WorkflowConfirmationDialog,
+                  {
+                    title: "Second decision",
+                    description: "Second description",
+                    opener: null,
+                    onCancel: () => undefined,
+                  },
+                  createElement(
+                    "button",
+                    { "data-workflow-confirmation-default": true },
+                    "Keep second",
+                  ),
+                )
+              : null,
+          ),
+        ),
+      );
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    renderDialogs(true, true);
+
+    const dialogs = Array.from(
+      document.querySelectorAll<HTMLDialogElement>("[role=alertdialog]"),
+    );
+    expect(dialogs).toHaveLength(2);
+    const titleIds = dialogs.map((dialog) =>
+      dialog.getAttribute("aria-labelledby"),
+    );
+    const descriptionIds = dialogs.map((dialog) =>
+      dialog.getAttribute("aria-describedby"),
+    );
+    expect(new Set(titleIds).size).toBe(2);
+    expect(new Set(descriptionIds).size).toBe(2);
+    for (const dialog of dialogs) {
+      expect(
+        document.getElementById(dialog.getAttribute("aria-labelledby")!),
+      ).toBe(dialog.querySelector("h3"));
+      expect(
+        document.getElementById(dialog.getAttribute("aria-describedby")!),
+      ).toBe(dialog.querySelector("div"));
+    }
+    expect(container.hasAttribute("inert")).toBe(true);
+
+    // A stale first decision may unmount while its replacement is open. Its
+    // cleanup must not reopen the background or steal focus from the second.
+    renderDialogs(false, true);
+    const remaining =
+      document.querySelector<HTMLDialogElement>("[role=alertdialog]")!;
+    expect(container.hasAttribute("inert")).toBe(true);
+    expect(document.activeElement).toBe(
+      remaining.querySelector("[data-workflow-confirmation-default]"),
+    );
+    renderDialogs(false, false);
+    expect(container.hasAttribute("inert")).toBe(false);
+  });
+
+  it("holds Loop mode and its authored decider unchanged until Fan-out is confirmed", () => {
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    const withOrchestrator = addRole(
+      defaultAgentWorkflowDefinition(),
+      "orchestrator",
+    ).definition;
+    const orchestrator = withOrchestrator.nodes.find(
+      (node) => node.role === "orchestrator",
+    )!;
+    const loop = setOrchestratorMode(withOrchestrator, orchestrator.id, "loop");
+    const decider = loop.nodes.find((node) => node.role === "decider")!;
+    const authoredLoop = {
+      ...loop,
+      nodes: loop.nodes.map((node) =>
+        node.id === decider.id && node.role === "decider"
+          ? { ...node, name: "Authored completion decision" }
+          : node,
+      ),
+    } as typeof loop;
+    render(vi.fn(), {
+      initialDefinition: authoredLoop,
+      onDraftChange: (draft: AgentWorkflowBuilderDraft) => {
+        retained = draft;
+      },
+    });
+    const card = container!.querySelector<HTMLButtonElement>(
+      `[data-workflow-node-id="${orchestrator.id}"]`,
+    )!;
+    act(() => card.click());
+    const mode = [...container!.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("Mode"))!
+      .querySelector<HTMLSelectElement>("select")!;
+    setValue(mode, "fanout");
+
+    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain("Authored completion decision");
+    expect(mode.value).toBe("loop");
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(true);
+
+    act(() =>
+      dialog.dispatchEvent(
+        new Event("cancel", { bubbles: true, cancelable: true }),
+      ),
+    );
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(mode.value).toBe("loop");
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(true);
+
+    setValue(mode, "fanout");
+    click("Switch to Fan-out");
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(false);
+    expect(validateBuildDraft(retained!.definition).repairable).toBe(true);
+  });
+
+  it("invalidates a stale Loop confirmation after its draft revision or target changes", () => {
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    const withOrchestrator = addRole(
+      defaultAgentWorkflowDefinition(),
+      "orchestrator",
+    ).definition;
+    const orchestrator = withOrchestrator.nodes.find(
+      (node) => node.role === "orchestrator",
+    )!;
+    const loop = setOrchestratorMode(withOrchestrator, orchestrator.id, "loop");
+    const decider = loop.nodes.find((node) => node.role === "decider")!;
+    render(vi.fn(), {
+      initialDefinition: loop,
+      workspaceChoices: [{ id: "workspace-b", name: "Beta" }],
+      onDraftChange: (draft: AgentWorkflowBuilderDraft) => {
+        retained = draft;
+      },
+    });
+    const card = container!.querySelector<HTMLButtonElement>(
+      `[data-workflow-node-id="${orchestrator.id}"]`,
+    )!;
+    act(() => card.click());
+    const mode = [...container!.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("Mode"))!
+      .querySelector<HTMLSelectElement>("select")!;
+    setValue(mode, "fanout");
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    // A programmatic state replacement models navigation/draft restoration
+    // racing this confirmation: neither a new scope/revision nor an edited
+    // node may receive the captured decider deletion.
+    setValue(
+      container!.querySelector<HTMLSelectElement>(
+        '[aria-label="Workflow scope"]',
+      )!,
+      "workspace-b",
+    );
+    setValue(
+      container!.querySelector<HTMLInputElement>("label.workflow-field input")!,
+      "Revised while confirmation was open",
+    );
+    click("Switch to Fan-out");
+
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(retained!.scopeWorkspaceId).toBe("workspace-b");
+    expect(retained!.definition.name).toBe(
+      "Revised while confirmation was open",
+    );
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(true);
   });
 
   it("lists active workspace scopes, excludes archived choices supplied by App, and saves the selected ID", async () => {
@@ -822,7 +1094,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     );
     click("Cancel");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved Build and JSON changes");
     expect(onCancel).not.toHaveBeenCalled();
   });
@@ -863,7 +1135,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     );
     click("Cancel");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved Build and JSON changes");
     expect(onCancel).not.toHaveBeenCalled();
   });
@@ -902,6 +1174,96 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     expect(notifications).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the draft revision exact for a deferred create baseline across remount, while retaining real edits", () => {
+    const notifications = vi.fn();
+    let completeDeferredCreate:
+      | ((baseline: AgentWorkflowBuilderDraft["baselineDefinition"]) => void)
+      | undefined;
+    let remount: (() => void) | undefined;
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    function RetainingCaller() {
+      const [draft, setDraft] = useState<AgentWorkflowBuilderDraft>();
+      const [mount, setMount] = useState(0);
+      retained = draft;
+      completeDeferredCreate = (baseline) =>
+        setDraft((current) =>
+          current
+            ? {
+                ...current,
+                baselineDefinition: baseline,
+                baselineScopeWorkspaceId: current.scopeWorkspaceId,
+              }
+            : current,
+        );
+      remount = () => setMount((current) => current + 1);
+      const onDraftChange = useCallback((next: AgentWorkflowBuilderDraft) => {
+        notifications(next);
+        // This is App's revision fence: an equal revision is the same local
+        // editing session, even when its durable baseline changed.
+        setDraft((current) =>
+          current?.revision === next.revision ? current : next,
+        );
+      }, []);
+      return createElement(AgentWorkflowBuilder, {
+        key: `editor-${mount}`,
+        initialDraft: draft,
+        onDraftChange,
+        onSave: vi.fn(),
+        onCancel: vi.fn(),
+      });
+    }
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root?.render(createElement(RetainingCaller)));
+
+    const name = container.querySelectorAll<HTMLInputElement>("input")[0]!;
+    setValue(name, "Deferred saved name");
+    const savedBaseline = JSON.parse(
+      JSON.stringify(retained!.definition),
+    ) as AgentWorkflowBuilderDraft["baselineDefinition"];
+    setValue(name, "Newer local edit");
+    const beforeCompletion = retained!.revision;
+
+    // The create response accepts the old saved document while a real local
+    // edit is retained. That durable baseline must not look like another edit.
+    act(() => completeDeferredCreate?.(savedBaseline));
+    expect(notifications).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baselineDefinition: expect.objectContaining({
+          name: "Deferred saved name",
+        }),
+        definition: expect.objectContaining({ name: "Newer local edit" }),
+        revision: beforeCompletion,
+      }),
+    );
+    expect(retained!.revision).toBe(beforeCompletion);
+
+    act(() => remount?.());
+    expect(notifications).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baselineDefinition: expect.objectContaining({
+          name: "Deferred saved name",
+        }),
+        definition: expect.objectContaining({ name: "Newer local edit" }),
+        revision: beforeCompletion,
+      }),
+    );
+    expect(retained!.revision).toBe(beforeCompletion);
+
+    const remountedName =
+      container.querySelectorAll<HTMLInputElement>("input")[0]!;
+    setValue(remountedName, "Newer local follow-up");
+    expect(notifications).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        definition: expect.objectContaining({ name: "Newer local follow-up" }),
+        revision: expect.any(Number),
+      }),
+    );
+    const afterFollowUp = notifications.mock.lastCall?.[0]?.revision;
+    expect(afterFollowUp).toBeGreaterThan(beforeCompletion);
+  });
+
   it("does not overwrite unresolved JSON with a conflicting Build edit or Cancel", () => {
     const onCancel = vi.fn();
     container = document.createElement("div");
@@ -926,7 +1288,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     const name = container!.querySelectorAll<HTMLInputElement>("input")[0]!;
     setValue(name, "Build overwrite");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Build change has not been made");
     click("Keep editing JSON");
     click("JSON");
@@ -937,7 +1299,7 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     ).toBe(text);
     click("Cancel");
     expect(
-      container!.querySelector('[role="alertdialog"]')?.textContent,
+      document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved");
     click("Keep editing");
     expect(onCancel).not.toHaveBeenCalled();

@@ -100,6 +100,8 @@ import {
   canonicalWorkflowGetRunRequestSchema,
   canonicalWorkflowHumanAnswerRequestSchema,
   canonicalWorkflowListRunsRequestSchema,
+  workflowShutdownStatusRequestSchema,
+  workflowShutdownStatusSchema,
   canonicalWorkflowOccurrenceRequestSchema,
   canonicalWorkflowRetryOccurrenceRequestSchema,
   canonicalWorkflowStartRunRequestSchema,
@@ -122,10 +124,12 @@ import type {
   AttachmentReleaseRequest,
   ChatCreateSessionRequest,
   ChatInterventionRequest,
+  ChatListSessionsResult,
   ChatPromptRequest,
   ChatPromptDeliveryResult,
   ChatRespondToExtensionUiRequest,
   ChatRuntimeEvent,
+  CanonicalWorkflowStartResult,
   MultitaskModeRequest,
   MultitaskModeUpdateRequest,
   MultitaskSettingsRequest,
@@ -192,12 +196,68 @@ async function invokeValidated<TRequest, TResponse>(options: {
   return response.data;
 }
 
+function shouldHideAttachedSessionIdsForTest(): boolean {
+  return (
+    process.env.PI_DECK_E2E_TEST === "1" &&
+    process.env.PI_DECK_TEST_HIDE_ATTACHED_SESSION_IDS === "1"
+  );
+}
+
+async function listChatSessionsForRenderer(request?: {
+  workspaceId?: string;
+  projectId?: string;
+}): Promise<ChatListSessionsResult> {
+  const result = await invokeValidated({
+    channel: ipcChannels.chatListSessions,
+    request: chatListSessionsRequestSchema.parse(request),
+    responseSchema: chatListSessionsResultSchema,
+  });
+  // This deliberately narrow E2E fault simulates a stale renderer-side list
+  // response. It runs only with both test flags and parses the transformed
+  // response again; the destructive command remains the real, validated IPC.
+  if (!shouldHideAttachedSessionIdsForTest()) return result;
+  return chatListSessionsResultSchema.parse({
+    ...result,
+    sessions: result.sessions.map(
+      ({ attachedRuntimeId: _attached, ...session }) => session,
+    ),
+  });
+}
+
 /**
  * Context bridge promise rejections serialize Error objects down to their
  * message, dropping custom fields such as `deliveryStatus`. Return the
  * schema-validated uncertain-receipt outcome instead, while ordinary failures
  * keep the established rejection contract.
  */
+async function invokeCanonicalWorkflowStart(
+  request: unknown,
+): Promise<CanonicalWorkflowStartResult> {
+  try {
+    const rawResponse: unknown = await ipcRenderer.invoke(
+      ipcChannels.canonicalWorkflowStartRun,
+      request,
+    );
+    const response = apiResponseSchema(workflowRunEnvelopeSchema).parse(
+      rawResponse,
+    );
+    if (response.ok)
+      return { status: "started", id: response.data.id, run: response.data };
+    if (response.error.code === "WORKFLOW_START_NOT_ACCEPTED") {
+      return { status: "notAccepted", message: response.error.message };
+    }
+    return { status: "unknown", message: response.error.message };
+  } catch (error) {
+    return {
+      status: "unknown",
+      message:
+        error instanceof Error
+          ? error.message
+          : "Unable to confirm whether the workflow started.",
+    };
+  }
+}
+
 async function invokeDeliveryAwareChatCommand(
   channel: string,
   request: unknown,
@@ -266,11 +326,7 @@ const api: PiDeckApi = Object.freeze({
         responseSchema: chatRuntimeStatusSchema,
       }),
     listSessions: (request?: { workspaceId?: string; projectId?: string }) =>
-      invokeValidated({
-        channel: ipcChannels.chatListSessions,
-        request: chatListSessionsRequestSchema.parse(request),
-        responseSchema: chatListSessionsResultSchema,
-      }),
+      listChatSessionsForRenderer(request),
     resumeSession: (request: {
       workspaceId?: string;
       projectId?: string;
@@ -390,6 +446,11 @@ const api: PiDeckApi = Object.freeze({
           console.warn("Dropping invalid chat IPC event", parsed.error);
           return;
         }
+        // Paired with the schema-validated stale-list response above, this
+        // E2E-only fault models a renderer that missed the attached-runtime
+        // update. Main still receives real destructive IPC and returns its
+        // validated partial result.
+        if (shouldHideAttachedSessionIdsForTest()) return;
         listener(parsed.data);
       };
       ipcRenderer.on(ipcChannels.chatEvent, wrapped);
@@ -660,16 +721,26 @@ const api: PiDeckApi = Object.freeze({
       workspaceId: string;
       inputs?: Record<string, string>;
     }) =>
-      invokeValidated({
-        channel: ipcChannels.canonicalWorkflowStartRun,
-        request: canonicalWorkflowStartRunRequestSchema.parse(request),
-        responseSchema: workflowRunEnvelopeSchema,
-      }),
+      invokeCanonicalWorkflowStart(
+        canonicalWorkflowStartRunRequestSchema.parse(request),
+      ),
     canonicalStopRun: (request: { runId: string; expectedRevision: number }) =>
       invokeValidated({
         channel: ipcChannels.canonicalWorkflowStopRun,
         request: canonicalWorkflowStopRunRequestSchema.parse(request),
         responseSchema: workflowRunEnvelopeSchema,
+      }),
+    canonicalGetShutdownStatus: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.canonicalWorkflowGetShutdownStatus,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
+      }),
+    canonicalRetryShutdown: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.canonicalWorkflowRetryShutdown,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
       }),
     canonicalRetryOccurrence: (request: {
       runId: string;
@@ -763,6 +834,18 @@ const api: PiDeckApi = Object.freeze({
         channel: ipcChannels.workflowStopRun,
         request: workflowStopRunRequestSchema.parse(request),
         responseSchema: workflowRunSchema,
+      }),
+    getShutdownStatus: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.workflowGetShutdownStatus,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
+      }),
+    retryShutdown: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.workflowRetryShutdown,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
       }),
     retryStep: (request: { runId: string; stepRunId: string }) =>
       invokeValidated({

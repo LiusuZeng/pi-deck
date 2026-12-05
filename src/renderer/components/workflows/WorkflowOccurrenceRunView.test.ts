@@ -397,6 +397,96 @@ describe("WorkflowOccurrenceRunView", () => {
     expect(retry.disabled).toBe(false);
   });
 
+  it("clears pending shutdown status and surfaces rejected retry without an unhandled promise", async () => {
+    const definition = {
+      format: "pi-deck.agent-workflow" as const,
+      schemaVersion: 2 as const,
+      id: "00000000-0000-4000-8000-000000000320",
+      revision: 1,
+      name: "Shutdown flow",
+      inputs: [],
+      entryNodeId: "00000000-0000-4000-8000-000000000321",
+      nodes: [
+        {
+          id: "00000000-0000-4000-8000-000000000321",
+          name: "Work",
+          role: "worker" as const,
+          config: { instructions: "Work." },
+        },
+      ],
+      relationships: [],
+    };
+    const run = createWorkflowRoleRun(definition, "workspace");
+    const onRetryShutdown = vi.fn(async () => {
+      throw new Error("Pi runtime remains attached");
+    });
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = (shutdownStatus: {
+      runId: string;
+      status: "idle" | "shutdown_pending";
+      pendingRuntimeCount: number;
+    }) =>
+      root.render(
+        createElement(WorkflowOccurrenceRunView, {
+          run,
+          onBack: vi.fn(),
+          onStop: vi.fn(),
+          onRetry: vi.fn(),
+          onAnswer: vi.fn(),
+          onRetryShutdown,
+          shutdownStatus,
+        }),
+      );
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    document.body.append(container);
+    try {
+      await act(async () => {
+        render({
+          runId: run.id,
+          status: "shutdown_pending",
+          pendingRuntimeCount: 1,
+        });
+      });
+      expect(container.textContent).toContain(
+        "Runtime shutdown is still pending",
+      );
+      const retry = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent === "Retry shutdown",
+      )!;
+      await act(async () => {
+        retry.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Retry shutdown failed: Pi runtime remains attached",
+      );
+      expect(unhandled).toEqual([]);
+
+      await act(async () => {
+        render({
+          runId: run.id,
+          status: "idle",
+          pendingRuntimeCount: 0,
+        });
+      });
+      expect(container.textContent).not.toContain(
+        "Runtime shutdown is still pending",
+      );
+      expect(
+        [...container.querySelectorAll("button")].some(
+          (button) => button.textContent === "Retry shutdown",
+        ),
+      ).toBe(false);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
   it("summarizes logical nodes and reveals raw attempts on intentional selection", async () => {
     const definition = {
       format: "pi-deck.agent-workflow" as const,

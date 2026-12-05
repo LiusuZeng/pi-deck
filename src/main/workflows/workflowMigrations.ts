@@ -12,9 +12,72 @@ import {
 } from "../../shared/agentWorkflowSchemas.js";
 
 /** Converts old prompt-first templates without retaining a second v1 shape. */
+export class V1MigrationIncompatibilityError extends Error {
+  constructor(reasons: string[]) {
+    super(
+      `Cannot migrate v1 workflow without changing its behavior: ${reasons.join("; ")}`,
+    );
+    this.name = "V1MigrationIncompatibilityError";
+  }
+}
+
+/**
+ * Reject every v1 feature without an exact canonical representation. This is
+ * intentionally narrower than the v1 schema: migration must not turn a
+ * dynamic prompt or policy into inert text or broader context.
+ */
+export function analyzeV1Template(template: WorkflowTemplate): void {
+  const reasons: string[] = [];
+  const add = (reason: string) => reasons.push(`${template.name}: ${reason}`);
+  if (template.context !== undefined)
+    add("workflow context is not representable");
+  if (template.defaultModel !== undefined)
+    add("default model is not representable");
+  if (template.defaultThinkingLevel !== undefined)
+    add("default thinking level is not representable");
+  for (const input of template.inputs) {
+    if (input.defaultValue !== undefined)
+      add(`input ${input.id} has a default value`);
+  }
+  for (const step of template.steps) {
+    if (step.promptParts.some((part) => part.type !== "text"))
+      add(`step ${step.id} has prompt interpolation`);
+    if (Object.values(step.inputPolicy).some(Boolean))
+      add(`step ${step.id} has an input/context policy`);
+    const override = step.modelOverride;
+    if (override) {
+      if (override.provider !== undefined && override.modelId === undefined)
+        add(`step ${step.id} has a provider-only model override`);
+      else if (override.modelId !== undefined) {
+        // Only the complete encoded canonical value `inherit` means inherit.
+        // A qualified `provider/inherit` splits back to the exact v1 pair.
+        if (override.provider === undefined && override.modelId === "inherit")
+          add(`step ${step.id} uses reserved model value inherit`);
+        if (override.provider?.includes("/"))
+          add(`step ${step.id} provider contains / and cannot round-trip`);
+        if (override.provider === undefined && override.modelId.includes("/"))
+          add(
+            `step ${step.id} model-only override contains / and is ambiguous`,
+          );
+      }
+    }
+    if (step.thinkingOverride === "inherit")
+      add(`step ${step.id} uses reserved thinking value inherit`);
+  }
+  for (const transition of template.transitions) {
+    // v1 condition evaluation always has yes/no/unsure outcomes. An omitted
+    // unsure route still leaves the run in needsAttention, while canonical
+    // Deciders are binary. Do not collapse either form to a false route.
+    if (transition.kind === "condition")
+      add(`condition ${transition.id} uses three-state routing`);
+  }
+  if (reasons.length > 0) throw new V1MigrationIncompatibilityError(reasons);
+}
+
 export function migrateV1Template(
   template: WorkflowTemplate,
 ): WorkflowDefinition {
+  analyzeV1Template(template);
   // v1 step and transition IDs were user-facing slugs. They are never valid
   // canonical identities, so allocate opaque IDs before constructing the v2 document.
   const nodeIds = new Map(
@@ -34,7 +97,12 @@ export function migrateV1Template(
       ? {
           execution: {
             ...(step.modelOverride?.modelId
-              ? { model: step.modelOverride.modelId }
+              ? {
+                  model:
+                    step.modelOverride.provider === undefined
+                      ? step.modelOverride.modelId
+                      : `${step.modelOverride.provider}/${step.modelOverride.modelId}`,
+                }
               : {}),
             ...(step.thinkingOverride
               ? { thinking: step.thinkingOverride }
@@ -145,8 +213,9 @@ export function migrateV1Template(
           when: { equals: false },
           to: { end: "stopped" },
         });
-      // v1's third value has no agentWorkflow equivalent. It is explicitly normalized
-      // to the false route; agentWorkflow never fabricates a third decision value.
+      // analyzeV1Template rejects all v1 conditions: their un-routed unsure
+      // outcome is needsAttention, which binary canonical Deciders cannot
+      // represent without a lossy collapse.
     }
   }
   const targets = new Set(
@@ -209,11 +278,6 @@ export function preserveLegacyRun(run: WorkflowRun): WorkflowRun {
   return structuredClone(run);
 }
 
-/**
- * Replaces the human-readable node identities used by persisted v2 canonical
- * documents. Every snapshot gets its own map: run snapshots are immutable and
- * may not match the workflow currently being edited.
- */
 /**
  * The v2 persistence boundary predates UUID node/relationship identities.
  * Its non-identity fields are validated by the canonical parse after remapping.
@@ -369,13 +433,7 @@ function migrateDefinition(
 function renderLegacyPrompt(
   parts: WorkflowTemplate["steps"][number]["promptParts"],
 ): string {
-  return parts
-    .map((part) =>
-      part.type === "text"
-        ? part.text
-        : part.type === "workflowInput"
-          ? `{{input:${part.inputId}}}`
-          : `{{output:${part.stepId}:${part.output}}}`,
-    )
-    .join("\n");
+  // analyzeV1Template has already rejected dynamic parts. v1 rendered
+  // adjacent text parts without a separator, so retain bytes exactly.
+  return parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 }

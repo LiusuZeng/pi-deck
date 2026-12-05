@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { it as test } from "vitest";
 import { buildFakeRpcServer } from "../../test/fakeRpcHarness.js";
 import { SinglePiAdapter } from "./piAdapter.js";
@@ -44,6 +47,16 @@ function eventTypesFor(events: RuntimeEvent[], runtimeId: string): Set<string> {
       .filter((event) => event.runtimeId === runtimeId)
       .map((event) => event.type),
   );
+}
+
+async function waitForFile(filePath: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(filePath)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${filePath}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 async function closeIfPresent(
@@ -268,6 +281,77 @@ test("SinglePiAdapter routes concurrent worker events by runtime id", async () =
       adapter.closeSession(workerA.runtimeId),
       adapter.closeSession(workerB.runtimeId),
     ]);
+  }
+});
+
+test("SinglePiAdapter rejects a delayed old exit after runtime-id replacement", async () => {
+  const adapter = new SinglePiAdapter();
+  const directory = mkdtempSync(path.join(tmpdir(), "pi-deck-runtime-reuse-"));
+  const sigtermReceived = path.join(directory, "sigterm-received");
+  const allowExit = path.join(directory, "allow-exit");
+  const events: RuntimeEvent[] = [];
+  const unsubscribe = adapter.onEvent((event) => events.push(event));
+  const fakeServer = buildFakeRpcServer();
+  const runtimeId = "runtime-reused";
+  const workerA = adapter.createWorker({
+    runtimeId,
+    command: process.execPath,
+    args: [
+      fakeServer,
+      "--sigterm-received-signal-file",
+      sigtermReceived,
+      "--sigterm-exit-wait-file",
+      allowExit,
+    ],
+    cwd: process.cwd(),
+    env: process.env,
+    requestTimeoutMs: 5_000,
+    killGraceMs: 5_000,
+  });
+
+  try {
+    await workerA.getState();
+    const oldClose = workerA.closeAndWait();
+    await waitForFile(sigtermReceived);
+
+    const workerB = adapter.createWorker({
+      runtimeId,
+      command: process.execPath,
+      args: [fakeServer],
+      cwd: process.cwd(),
+      env: process.env,
+      requestTimeoutMs: 5_000,
+      killGraceMs: 100,
+    });
+    assert.equal(adapter.getWorker(runtimeId), workerB);
+    assert.equal(adapter.workerCount(), 1);
+
+    writeFileSync(allowExit, "release\n");
+    await oldClose;
+
+    const exitsAfterOldWorker = events.filter(
+      (event) => event.runtimeId === runtimeId && event.type === "worker_exit",
+    );
+    assert.equal(exitsAfterOldWorker.length, 0);
+    assert.equal(adapter.getWorker(runtimeId), workerB);
+    assert.equal(adapter.workerCount(), 1);
+
+    await adapter.closeSession(runtimeId);
+    const exitsAfterReplacement = events.filter(
+      (event) => event.runtimeId === runtimeId && event.type === "worker_exit",
+    );
+    assert.equal(exitsAfterReplacement.length, 1);
+    assert.equal(adapter.hasRuntime(runtimeId), false);
+  } finally {
+    unsubscribe();
+    writeFileSync(allowExit, "release\n");
+    await Promise.allSettled([
+      workerA.closeAndWait(),
+      adapter.hasRuntime(runtimeId)
+        ? adapter.closeSession(runtimeId)
+        : Promise.resolve(),
+    ]);
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

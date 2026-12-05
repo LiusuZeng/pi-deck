@@ -264,6 +264,586 @@ describe("AgentWorkflowHome", () => {
     );
   });
 
+  it("retains form values for definite and unknown start outcomes, and submits Enter once", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    const start = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "notAccepted",
+        message: "Target is unavailable.",
+      })
+      .mockResolvedValueOnce({
+        status: "unknown",
+        message: "Connection lost.",
+      });
+    const props = render({
+      workflows: [inputWorkflow],
+      onStart: start,
+      onShowRuns: vi.fn(),
+    });
+    act(() => button("Start run").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set?.call(input, "IMPORTANT RUN INPUT");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const form = container!.querySelector("form")!;
+    await act(async () =>
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      ),
+    );
+    expect(start).toHaveBeenCalledWith(inputWorkflow, {
+      target: "IMPORTANT RUN INPUT",
+    });
+    expect(input.value).toBe("IMPORTANT RUN INPUT");
+    expect(container?.textContent).toContain("Target is unavailable.");
+
+    await act(async () =>
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      ),
+    );
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(input.value).toBe("IMPORTANT RUN INPUT");
+    expect(container?.textContent).toContain("Inspect runs");
+    expect(
+      form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled,
+    ).toBe(true);
+
+    act(() => {
+      button("Inspect runs").click();
+      root?.render(
+        createElement(AgentWorkflowHome, { ...props, view: "runs", runs: [] }),
+      );
+    });
+    expect(props.onShowRuns).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+    expect(container?.querySelector("h2")?.textContent).toBe("Runs");
+    expect(container?.textContent).toContain("No runs yet");
+
+    act(() =>
+      root?.render(createElement(AgentWorkflowHome, { ...props, runs: [] })),
+    );
+    const reopenedDialog = container!.querySelector('[role="dialog"]')!;
+    const reopenedInput = reopenedDialog.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    expect(reopenedInput.value).toBe("IMPORTANT RUN INPUT");
+    expect(reopenedDialog.textContent).toContain("Inspect runs");
+    expect(
+      reopenedDialog.querySelector<HTMLButtonElement>('button[type="submit"]')
+        ?.disabled,
+    ).toBe(true);
+    expect(document.activeElement).toBe(reopenedInput);
+    expect(start).toHaveBeenCalledTimes(2);
+
+    act(() =>
+      [...reopenedDialog.querySelectorAll("button")]
+        .find((item) => item.textContent?.trim() === "Cancel")
+        ?.click(),
+    );
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(button("Start run"));
+    expect(start).toHaveBeenCalledTimes(2);
+    act(() => button("Start run").click());
+    const freshDialog = container!.querySelector('[role="dialog"]')!;
+    expect(
+      freshDialog.querySelector<HTMLInputElement>('input[name="target"]')
+        ?.value,
+    ).toBe("");
+    expect(freshDialog.textContent).not.toContain("Inspect runs");
+  });
+
+  it("does not resurrect an inspected input form in another workspace or revision", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: false,
+        },
+      ],
+    };
+    const props = render({
+      workflows: [inputWorkflow],
+      workspaceId: "workspace-a",
+      onStart: vi.fn().mockResolvedValue({
+        status: "unknown",
+        message: "Connection lost.",
+      }),
+    });
+    act(() => button("Start run").click());
+    const dialog = container!.querySelector('[role="dialog"]')!;
+    await act(async () =>
+      dialog.querySelector<HTMLButtonElement>('button[type="submit"]')?.click(),
+    );
+    act(() => {
+      button("Inspect runs").click();
+      root?.render(
+        createElement(AgentWorkflowHome, { ...props, view: "runs", runs: [] }),
+      );
+    });
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+          workflows: [{ ...inputWorkflow, revision: 2 }],
+        }),
+      ),
+    );
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("keeps a zero-input unknown outcome locked until runs are inspected", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "unknown" as const,
+      message: "Connection lost.",
+    });
+    const onShowRuns = vi.fn();
+    const props = render({
+      onStart: start,
+      onShowRuns,
+      workspaceId: "workspace-a",
+    });
+
+    await act(async () => button("Start run").click());
+
+    expect(start).toHaveBeenCalledOnce();
+    expect(container?.querySelector('[role="alert"]')?.textContent).toContain(
+      "Connection lost.",
+    );
+    expect(container?.textContent).toContain(
+      "The start may have been accepted. Inspect runs before trying again.",
+    );
+    expect(button("Start run").disabled).toBe(true);
+    expect(button("Inspect runs")).toBeDefined();
+
+    act(() => button("Inspect runs").click());
+    act(() => button("Start run").click());
+    expect(onShowRuns).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+        }),
+      ),
+    );
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(button("Start run").disabled).toBe(false);
+  });
+
+  it("keeps every zero-input unknown workflow locked", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "unknown" as const,
+      message: "Connection lost.",
+    });
+    render({
+      workflows: [workflow, semanticWorkflow],
+      view: "workflows",
+      onStart: start,
+    });
+    const startButtons = () =>
+      [...container!.querySelectorAll<HTMLButtonElement>("button")].filter(
+        (item) => item.textContent?.trim() === "Start run",
+      );
+
+    await act(async () => startButtons()[0].click());
+    expect(startButtons()[0].disabled).toBe(true);
+    expect(startButtons()[1].disabled).toBe(false);
+
+    await act(async () => startButtons()[1].click());
+    act(() => startButtons()[0].click());
+
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(startButtons().every((item) => item.disabled)).toBe(true);
+  });
+
+  it("keeps ordinary zero-input successes retryable without uncertainty UI", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "started" as const,
+      id: run.id,
+      run,
+    });
+    render({ onStart: start });
+
+    await act(async () => button("Start run").click());
+
+    expect(button("Start run").disabled).toBe(false);
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+
+    await act(async () => button("Start run").click());
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps zero-input not-accepted outcomes retryable and scoped", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "notAccepted" as const,
+      message: "Workflow is unavailable.",
+    });
+    const props = render({ onStart: start, workspaceId: "workspace-a" });
+
+    await act(async () => button("Start run").click());
+
+    expect(container?.querySelector('[role="alert"]')?.textContent).toContain(
+      "Workflow is unavailable.",
+    );
+    expect(button("Start run").disabled).toBe(false);
+    expect(container?.textContent).not.toContain("Inspect runs");
+    await act(async () => button("Start run").click());
+    expect(start).toHaveBeenCalledTimes(2);
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+        }),
+      ),
+    );
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workflows: [{ ...workflow, revision: 2 }],
+        }),
+      ),
+    );
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("ignores zero-input unknown outcomes after workspace or revision changes", async () => {
+    let resolveStart!: (outcome: any) => void;
+    const start = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    const props = render({
+      onStart: start,
+      workspaceId: "workspace-a",
+    });
+    act(() => button("Start run").click());
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+        }),
+      ),
+    );
+    await act(async () => {
+      resolveStart({ status: "unknown", message: "Connection lost." });
+      await Promise.resolve();
+    });
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(button("Start run").disabled).toBe(false);
+
+    await act(async () => root?.unmount());
+    container?.remove();
+    const revisionStart = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    const revisionProps = render({ onStart: revisionStart });
+    act(() => button("Start run").click());
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...revisionProps,
+          workflows: [{ ...workflow, revision: 2 }],
+        }),
+      ),
+    );
+    await act(async () => {
+      resolveStart({ status: "unknown", message: "Connection lost." });
+      await Promise.resolve();
+    });
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(button("Start run").disabled).toBe(false);
+  });
+
+  it("single-flights repeated Enter submits and clicks while a start is pending", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    let resolveStart!: (outcome: any) => void;
+    const start = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    render({ workflows: [inputWorkflow], onStart: start });
+    act(() => button("Start run").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    const form = container!.querySelector("form")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set?.call(input, "one run only");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      form.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
+    });
+    expect(start).toHaveBeenCalledOnce();
+    expect(
+      form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled,
+    ).toBe(true);
+    await act(async () => {
+      resolveStart({ status: "notAccepted", message: "Try again." });
+      await Promise.resolve();
+    });
+  });
+
+  it("focuses a required input with selector-hostile schema IDs", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: 'topic"]',
+          label: "Topic",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    render({ workflows: [inputWorkflow] });
+    act(() => button("Start run").click());
+    const input = [
+      ...container!.querySelectorAll<HTMLInputElement>("input"),
+    ].find((element) => element.name === 'topic"]')!;
+
+    act(() =>
+      container
+        ?.querySelector<HTMLButtonElement>(
+          '[role="dialog"] button[type="submit"]',
+        )
+        ?.click(),
+    );
+    await act(async () => Promise.resolve());
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("does not apply a pending start outcome after its workspace changes", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    let resolveStart!: (outcome: any) => void;
+    const start = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    const props = render({
+      workflows: [inputWorkflow],
+      workspaceId: "workspace-a",
+      onStart: start,
+    });
+    act(() => button("Start run").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set?.call(input, "keep me");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      container!
+        .querySelector("form")!
+        .dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        );
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+        }),
+      );
+    });
+    await act(async () => {
+      resolveStart({ status: "started", id: run.id, run });
+      await Promise.resolve();
+    });
+    expect(container?.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(input.value).toBe("keep me");
+  });
+
+  it("does not apply a pending start outcome after its workflow revision changes", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    let resolveStart!: (outcome: any) => void;
+    const start = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    const props = render({ workflows: [inputWorkflow], onStart: start });
+    act(() => button("Start run").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set?.call(input, "keep me");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      container!
+        .querySelector("form")!
+        .dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        );
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workflows: [{ ...inputWorkflow, revision: 2 }],
+        }),
+      );
+    });
+    await act(async () => {
+      resolveStart({ status: "started", id: run.id, run });
+      await Promise.resolve();
+    });
+    expect(container?.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(input.value).toBe("keep me");
+  });
+
+  it("does not let a stale form response close a reopened dialog", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    let resolveStart!: (outcome: any) => void;
+    const start = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    const props = render({ workflows: [inputWorkflow], onStart: start });
+    act(() => button("Start run").click());
+    const firstInput = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set?.call(firstInput, "old value");
+      firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+      container!
+        .querySelector("form")!
+        .dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        );
+    });
+    await act(async () => root?.render(null));
+    await act(async () =>
+      root?.render(createElement(AgentWorkflowHome, props)),
+    );
+    act(() => button("Start run").click());
+    const reopenedInput = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    await act(async () => {
+      resolveStart({ status: "started", id: run.id, run });
+      await Promise.resolve();
+    });
+    expect(container?.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(reopenedInput.value).toBe("");
+  });
+
+  it("keeps composition Enter out of the form submit path", () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    const start = vi.fn();
+    render({ workflows: [inputWorkflow], onStart: start });
+    act(() => button("Start run").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    act(() => {
+      input.dispatchEvent(
+        new CompositionEvent("compositionstart", { bubbles: true }),
+      );
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it("shows semantic branch and loop routes without implying a linear execution path", () => {
     render({ workflows: [semanticWorkflow], runs: [] });
     const preview = container!.querySelector(".agent-workflow-flow-preview");

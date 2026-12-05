@@ -4,6 +4,7 @@ import type {
   WorkflowRunEnvelope,
 } from "../../../shared/agentWorkflowSchemas.js";
 import type { WorkflowRun } from "../../../shared/workflowSchemas.js";
+import type { CanonicalWorkflowStartResult } from "../../../shared/types.js";
 import {
   agentWorkflowCardViewModel,
   agentWorkflowRoleLabel,
@@ -18,6 +19,21 @@ export interface AgentWorkflowStartCapability {
 }
 
 type AgentWorkflowHomeView = "overview" | "workflows" | "runs";
+type NoInputStartFailure = {
+  workflowId: string;
+  workspaceId: string | undefined;
+  revision: number;
+  outcome: Extract<
+    CanonicalWorkflowStartResult,
+    { status: "unknown" | "notAccepted" }
+  >;
+};
+type InputDialogOpener = {
+  dialogId: number;
+  workflowId: string;
+  workspaceId: string | undefined;
+  revision: number;
+};
 
 export interface AgentWorkflowHomeProps {
   workflows: WorkflowDefinition[];
@@ -26,7 +42,9 @@ export interface AgentWorkflowHomeProps {
   onStart(
     workflow: WorkflowDefinition,
     inputs: Record<string, string>,
-  ): Promise<void> | void;
+  ): Promise<CanonicalWorkflowStartResult> | CanonicalWorkflowStartResult;
+  /** Fences late replies from a form opened in another workspace. */
+  workspaceId?: string;
   runs?: WorkflowRunEnvelope[];
   /** Runs retained from the pre-occurrence store format. */
   legacyRuns?: WorkflowRun[];
@@ -84,24 +102,160 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
   const [startError, setStartError] = useState<string>();
   const [inputWorkflow, setInputWorkflow] = useState<WorkflowDefinition>();
   const [inputValues, setInputValues] = useState<Record<string, string>>({});
+  const [inputDialogSuspended, setInputDialogSuspended] = useState(false);
+  const [inputOutcome, setInputOutcome] = useState<
+    Extract<CanonicalWorkflowStartResult, { status: "unknown" }> | undefined
+  >();
+  const [noInputFailures, setNoInputFailures] = useState<NoInputStartFailure[]>(
+    [],
+  );
   const starting = useRef(new Set<string>());
   const inputDialogRef = useRef<HTMLDivElement>(null);
+  const activeInputDialog = useRef<number | undefined>(undefined);
+  const inputDialogWorkspace = useRef<string | undefined>(undefined);
+  const inputDialogRevision = useRef<number | undefined>(undefined);
+  const inputDialogVisitedRuns = useRef(false);
+  const inputDialogOpener = useRef<InputDialogOpener | undefined>(undefined);
+  const inputDialogReturnFocus = useRef<InputDialogOpener | undefined>(
+    undefined,
+  );
+  const startButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const latestWorkspace = useRef(props.workspaceId);
+  const latestWorkflows = useRef(props.workflows);
+  latestWorkspace.current = props.workspaceId;
+  latestWorkflows.current = props.workflows;
+  const inputDialogSequence = useRef(0);
+  const composing = useRef(false);
   const startCapability = props.startCapability ?? { enabled: true };
   const unavailableReason =
     startCapability.unavailableReason ?? defaultStartUnavailable;
+  const isCurrentNoInputStart = (
+    workflow: WorkflowDefinition,
+    noInputStart: Pick<NoInputStartFailure, "workspaceId" | "revision">,
+  ) =>
+    noInputStart.workspaceId === latestWorkspace.current &&
+    latestWorkflows.current.find((candidate) => candidate.id === workflow.id)
+      ?.revision === noInputStart.revision;
+  const rememberNoInputFailure = (
+    workflow: WorkflowDefinition,
+    noInputStart: Pick<NoInputStartFailure, "workspaceId" | "revision">,
+    outcome: NoInputStartFailure["outcome"],
+  ) =>
+    setNoInputFailures((current) => [
+      ...current.filter(
+        (candidate) =>
+          candidate.workflowId !== workflow.id ||
+          candidate.workspaceId !== noInputStart.workspaceId ||
+          candidate.revision !== noInputStart.revision,
+      ),
+      { workflowId: workflow.id, ...noInputStart, outcome },
+    ]);
+  const noInputFailureFor = (workflow: WorkflowDefinition) =>
+    noInputFailures.find(
+      (outcome) =>
+        outcome.workflowId === workflow.id &&
+        outcome.workspaceId === props.workspaceId &&
+        outcome.revision === workflow.revision,
+    );
+
+  const isCurrentInputDialog = (
+    workflow = inputWorkflow,
+    dialogId = activeInputDialog.current,
+  ) =>
+    dialogId !== undefined &&
+    workflow !== undefined &&
+    inputDialogWorkspace.current === latestWorkspace.current &&
+    inputDialogRevision.current === workflow.revision &&
+    latestWorkflows.current.find((candidate) => candidate.id === workflow.id)
+      ?.revision === inputDialogRevision.current;
+
+  const closeInputDialog = (dialogId: number) => {
+    if (activeInputDialog.current !== dialogId) return;
+    const opener = inputDialogOpener.current;
+    if (opener?.dialogId === dialogId) {
+      inputDialogReturnFocus.current = opener;
+      inputDialogOpener.current = undefined;
+    }
+    activeInputDialog.current = undefined;
+    inputDialogWorkspace.current = undefined;
+    inputDialogRevision.current = undefined;
+    inputDialogVisitedRuns.current = false;
+    setInputWorkflow(undefined);
+    setInputValues({});
+    setInputDialogSuspended(false);
+    setInputOutcome(undefined);
+    setStartError(undefined);
+  };
 
   const start = async (
     workflow: WorkflowDefinition,
     inputs: Record<string, string>,
-  ) => {
-    if (!startCapability.enabled || starting.current.has(workflow.id)) return;
+    dialogId?: number,
+    noInputStart?: Pick<NoInputStartFailure, "workspaceId" | "revision">,
+  ): Promise<CanonicalWorkflowStartResult> => {
+    if (!startCapability.enabled)
+      return { status: "notSubmitted", message: unavailableReason };
+    if (starting.current.has(workflow.id))
+      return {
+        status: "notSubmitted",
+        message: "This workflow is already starting.",
+      };
     starting.current.add(workflow.id);
     setStartingId(workflow.id);
     setStartError(undefined);
     try {
-      await props.onStart(workflow, inputs);
+      const outcome = (await props.onStart(workflow, inputs)) ?? {
+        status: "notSubmitted" as const,
+        message: "The workflow start was not submitted.",
+      };
+      // A completion belongs only to the dialog instance and workspace that sent it.
+      if (
+        dialogId !== undefined &&
+        (activeInputDialog.current !== dialogId ||
+          inputDialogWorkspace.current !== latestWorkspace.current ||
+          latestWorkflows.current.find(
+            (candidate) => candidate.id === workflow.id,
+          )?.revision !== inputDialogRevision.current)
+      )
+        return outcome;
+      if (outcome.status === "started") {
+        if (dialogId !== undefined) closeInputDialog(dialogId);
+      } else if (dialogId !== undefined) {
+        setStartError(outcome.message);
+        setInputOutcome(outcome.status === "unknown" ? outcome : undefined);
+      } else if (
+        noInputStart &&
+        isCurrentNoInputStart(workflow, noInputStart)
+      ) {
+        if (outcome.status === "notAccepted" || outcome.status === "unknown")
+          rememberNoInputFailure(workflow, noInputStart, outcome);
+      }
+      return outcome;
     } catch (error) {
-      setStartError(error instanceof Error ? error.message : String(error));
+      const outcome: CanonicalWorkflowStartResult = {
+        status: "unknown",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Unable to confirm whether the workflow started.",
+      };
+      if (
+        dialogId !== undefined &&
+        activeInputDialog.current === dialogId &&
+        inputDialogWorkspace.current === latestWorkspace.current &&
+        latestWorkflows.current.find(
+          (candidate) => candidate.id === workflow.id,
+        )?.revision === inputDialogRevision.current
+      ) {
+        setStartError(outcome.message);
+        setInputOutcome(outcome);
+      } else if (
+        noInputStart &&
+        isCurrentNoInputStart(workflow, noInputStart)
+      ) {
+        rememberNoInputFailure(workflow, noInputStart, outcome);
+      }
+      return outcome;
     } finally {
       starting.current.delete(workflow.id);
       setStartingId((current) =>
@@ -111,37 +265,126 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
   };
 
   const requestStart = (workflow: WorkflowDefinition) => {
-    if (workflow.inputs.length === 0) void start(workflow, {});
-    else {
+    if (workflow.inputs.length === 0)
+      void start(workflow, {}, undefined, {
+        workspaceId: props.workspaceId,
+        revision: workflow.revision,
+      });
+    else if (
+      inputOutcome &&
+      inputWorkflow?.id === workflow.id &&
+      isCurrentInputDialog(inputWorkflow)
+    ) {
+      setInputDialogSuspended(false);
+    } else {
+      const dialogId = activeInputDialog.current;
+      if (dialogId !== undefined) closeInputDialog(dialogId);
+      inputDialogReturnFocus.current = undefined;
+      const nextDialogId = ++inputDialogSequence.current;
+      activeInputDialog.current = nextDialogId;
+      inputDialogOpener.current = {
+        dialogId: nextDialogId,
+        workflowId: workflow.id,
+        workspaceId: props.workspaceId,
+        revision: workflow.revision,
+      };
+      inputDialogWorkspace.current = props.workspaceId;
+      inputDialogRevision.current = workflow.revision;
       setStartError(undefined);
+      setInputOutcome(undefined);
       setInputWorkflow(workflow);
       setInputValues({});
     }
   };
   const submitInputs = () => {
-    if (!inputWorkflow) return;
-    for (const input of inputWorkflow.inputs)
+    const workflow = inputWorkflow;
+    const dialogId = activeInputDialog.current;
+    if (!workflow || dialogId === undefined || inputOutcome) return;
+    if (!isCurrentInputDialog(workflow, dialogId)) {
+      closeInputDialog(dialogId);
+      return;
+    }
+    for (const input of workflow.inputs)
       if (input.required && !inputValues[input.id]?.trim()) {
         setStartError(`${input.label} is required.`);
+        queueMicrotask(() => {
+          // Input IDs are user-authored schema data, so never interpolate one
+          // into a CSS selector. Comparing the DOM name is safe for quotes,
+          // brackets, and every other valid input ID.
+          const invalidInput = Array.from(
+            inputDialogRef.current?.querySelectorAll<HTMLInputElement>(
+              "input",
+            ) ?? [],
+          ).find((element) => element.name === input.id);
+          invalidInput?.focus();
+        });
         return;
       }
-    setInputWorkflow(undefined);
-    void start(inputWorkflow, inputValues);
+    void start(workflow, inputValues, dialogId);
   };
 
   useLayoutEffect(() => {
-    if (!inputWorkflow) return;
-    const opener = document.activeElement as HTMLElement | null;
+    const dialogId = activeInputDialog.current;
+    if (
+      inputDialogSuspended &&
+      inputWorkflow &&
+      dialogId !== undefined &&
+      !isCurrentInputDialog(inputWorkflow, dialogId)
+    ) {
+      closeInputDialog(dialogId);
+      return;
+    }
+    if (inputDialogSuspended) {
+      if (view === "runs") inputDialogVisitedRuns.current = true;
+      else if (inputDialogVisitedRuns.current) setInputDialogSuspended(false);
+    }
+  }, [
+    inputDialogSuspended,
+    inputWorkflow,
+    props.workspaceId,
+    props.workflows,
+    view,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!inputWorkflow || inputDialogSuspended) return;
     const initialFocus = inputDialogRef.current?.querySelector<HTMLElement>(
       "[data-dialog-initial-focus], input:not([disabled]), button:not([disabled])",
     );
     initialFocus?.focus();
-    return () => {
-      if (opener?.isConnected) opener.focus();
-    };
-  }, [inputWorkflow?.id]);
+  }, [inputDialogSuspended, inputWorkflow?.id]);
 
-  const inputDialog = inputWorkflow ? (
+  useLayoutEffect(() => {
+    const opener = inputDialogReturnFocus.current;
+    if (!opener) return;
+    inputDialogReturnFocus.current = undefined;
+    const workflow = latestWorkflows.current.find(
+      (candidate) => candidate.id === opener.workflowId,
+    );
+    const startButton =
+      opener.workspaceId === latestWorkspace.current &&
+      workflow?.revision === opener.revision
+        ? startButtonRefs.current.get(opener.workflowId)
+        : undefined;
+    if (startButton?.isConnected) {
+      startButton.focus();
+      return;
+    }
+    const app = document.getElementById("root");
+    if (app instanceof HTMLElement && app.isConnected) app.focus();
+    if (document.activeElement !== app) document.body?.focus();
+  });
+
+  const setStartButtonRef = (
+    workflowId: string,
+    button: HTMLButtonElement | null,
+  ) => {
+    if (button) startButtonRefs.current.set(workflowId, button);
+    else startButtonRefs.current.delete(workflowId);
+  };
+
+  const showInputDialog = inputWorkflow && !inputDialogSuspended;
+  const inputDialog = showInputDialog ? (
     <div className="workflow-input-dialog-backdrop">
       <div
         ref={inputDialogRef}
@@ -150,9 +393,21 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
         aria-modal="true"
         aria-labelledby="agent-workflow-inputs-title"
         onKeyDown={(event) => {
+          const dialogId = activeInputDialog.current;
           if (event.key === "Escape") {
+            if (startingId === inputWorkflow.id) {
+              event.preventDefault();
+              return;
+            }
             event.preventDefault();
-            setInputWorkflow(undefined);
+            if (dialogId !== undefined) closeInputDialog(dialogId);
+            return;
+          }
+          if (
+            event.key === "Enter" &&
+            (composing.current || event.nativeEvent.isComposing)
+          ) {
+            event.preventDefault();
             return;
           }
           if (event.key !== "Tab") return;
@@ -174,47 +429,97 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
         }}
       >
         <h3 id="agent-workflow-inputs-title">Run inputs</h3>
-        {inputWorkflow.inputs.map((input, index) => {
-          const errorId = `agent-workflow-input-${input.id}-error`;
-          const invalid =
-            input.required && startError === `${input.label} is required.`;
-          return (
-            <label key={input.id}>
-              {input.label}
-              <input
-                data-dialog-initial-focus={index === 0 ? true : undefined}
-                type="text"
-                required={input.required}
-                aria-invalid={invalid}
-                aria-describedby={invalid ? errorId : undefined}
-                value={inputValues[input.id] ?? ""}
-                onChange={(event) =>
-                  setInputValues({
-                    ...inputValues,
-                    [input.id]: event.target.value,
-                  })
-                }
-              />
-              {invalid ? <span id={errorId}>{startError}</span> : null}
-            </label>
-          );
-        })}
-        <div className="workflow-card-actions">
-          <button
-            type="button"
-            className="workflow-secondary-button"
-            onClick={() => setInputWorkflow(undefined)}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="workflow-primary-button"
-            onClick={submitInputs}
-          >
-            Start run
-          </button>
-        </div>
+        <form
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitInputs();
+          }}
+        >
+          {inputWorkflow.inputs.map((input, index) => {
+            const errorId = `agent-workflow-input-${input.id}-error`;
+            const invalid =
+              input.required && startError === `${input.label} is required.`;
+            return (
+              <label key={input.id}>
+                {input.label}
+                <input
+                  data-dialog-initial-focus={index === 0 ? true : undefined}
+                  name={input.id}
+                  type="text"
+                  required={input.required}
+                  aria-invalid={invalid}
+                  aria-describedby={invalid ? errorId : undefined}
+                  value={inputValues[input.id] ?? ""}
+                  onCompositionStart={() => {
+                    composing.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    composing.current = false;
+                  }}
+                  onChange={(event) =>
+                    setInputValues({
+                      ...inputValues,
+                      [input.id]: event.target.value,
+                    })
+                  }
+                />
+                {invalid ? <span id={errorId}>{startError}</span> : null}
+              </label>
+            );
+          })}
+          {startError &&
+          !inputWorkflow.inputs.some(
+            (input) =>
+              input.required && startError === `${input.label} is required.`,
+          ) ? (
+            <p className="workflow-error" role="alert">
+              {startError}
+            </p>
+          ) : null}
+          {inputOutcome ? (
+            <p className="workflow-help">
+              The start may have been accepted. Inspect runs before trying
+              again.
+            </p>
+          ) : null}
+          <div className="workflow-card-actions">
+            <button
+              type="button"
+              className="workflow-secondary-button"
+              disabled={startingId === inputWorkflow.id}
+              onClick={() => {
+                const dialogId = activeInputDialog.current;
+                if (dialogId !== undefined) closeInputDialog(dialogId);
+              }}
+            >
+              Cancel
+            </button>
+            {inputOutcome && props.onShowRuns ? (
+              <button
+                type="button"
+                className="workflow-secondary-button"
+                onClick={() => {
+                  if (!isCurrentInputDialog()) return;
+                  inputDialogVisitedRuns.current = false;
+                  setInputDialogSuspended(true);
+                  props.onShowRuns?.();
+                }}
+              >
+                Inspect runs
+              </button>
+            ) : null}
+            <button
+              type="submit"
+              className="workflow-primary-button"
+              disabled={
+                startingId === inputWorkflow.id || inputOutcome !== undefined
+              }
+            >
+              {startingId === inputWorkflow.id ? "Starting…" : "Start run"}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   ) : null;
@@ -242,6 +547,13 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
       ? deriveAgentWorkflowGraph(onlyWorkflow)
       : undefined;
     const isStarting = onlyWorkflow ? startingId === onlyWorkflow.id : false;
+    const onlyWorkflowFailure = onlyWorkflow
+      ? noInputFailureFor(onlyWorkflow)
+      : undefined;
+    const onlyWorkflowUncertain =
+      onlyWorkflowFailure?.outcome.status === "unknown"
+        ? onlyWorkflowFailure.outcome
+        : undefined;
     const unavailableId = onlyWorkflow
       ? `agent-workflow-start-${onlyWorkflow.id}`
       : undefined;
@@ -318,14 +630,39 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
                     {unavailableReason}
                   </p>
                 ) : null}
+                {onlyWorkflowFailure ? (
+                  <p className="workflow-error" role="alert">
+                    {onlyWorkflowFailure.outcome.message}
+                  </p>
+                ) : null}
+                {onlyWorkflowUncertain ? (
+                  <p className="workflow-help">
+                    The start may have been accepted. Inspect runs before trying
+                    again.
+                  </p>
+                ) : null}
                 <div className="workflow-card-actions">
+                  {onlyWorkflowUncertain && props.onShowRuns ? (
+                    <button
+                      type="button"
+                      className="workflow-secondary-button"
+                      onClick={props.onShowRuns}
+                    >
+                      Inspect runs
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="workflow-primary-button"
-                    disabled={!startCapability.enabled || isStarting}
+                    disabled={
+                      !startCapability.enabled ||
+                      isStarting ||
+                      onlyWorkflowUncertain !== undefined
+                    }
                     aria-describedby={
                       !startCapability.enabled ? unavailableId : undefined
                     }
+                    ref={(button) => setStartButtonRef(onlyWorkflow.id, button)}
                     onClick={() => requestStart(onlyWorkflow)}
                   >
                     {isStarting ? "Starting…" : "Start run"}
@@ -553,6 +890,11 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
               const titleId = `agent-workflow-${card.id}-title`;
               const unavailableId = `agent-workflow-start-${workflow.id}`;
               const isStarting = startingId === workflow.id;
+              const workflowFailure = noInputFailureFor(workflow);
+              const workflowUncertain =
+                workflowFailure?.outcome.status === "unknown"
+                  ? workflowFailure.outcome
+                  : undefined;
               return (
                 <article
                   className="workflow-card workflow-template-card"
@@ -582,14 +924,39 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
                       {unavailableReason}
                     </p>
                   ) : null}
+                  {workflowFailure ? (
+                    <p className="workflow-error" role="alert">
+                      {workflowFailure.outcome.message}
+                    </p>
+                  ) : null}
+                  {workflowUncertain ? (
+                    <p className="workflow-help">
+                      The start may have been accepted. Inspect runs before
+                      trying again.
+                    </p>
+                  ) : null}
                   <div className="workflow-card-actions">
+                    {workflowUncertain && props.onShowRuns ? (
+                      <button
+                        type="button"
+                        className="workflow-secondary-button"
+                        onClick={props.onShowRuns}
+                      >
+                        Inspect runs
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="workflow-primary-button"
-                      disabled={!startCapability.enabled || isStarting}
+                      disabled={
+                        !startCapability.enabled ||
+                        isStarting ||
+                        workflowUncertain !== undefined
+                      }
                       aria-describedby={
                         !startCapability.enabled ? unavailableId : undefined
                       }
+                      ref={(button) => setStartButtonRef(workflow.id, button)}
                       onClick={() => requestStart(workflow)}
                     >
                       {isStarting ? "Starting…" : "Start run"}

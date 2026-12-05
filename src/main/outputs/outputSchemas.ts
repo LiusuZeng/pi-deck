@@ -115,6 +115,8 @@ export const attemptSchema = z
     ]),
     state: z.enum(["preparing", "saved", "conflict", "failed"]),
     createdAtMs: z.number().int().nonnegative(),
+    /** Required by manual saves; optional for non-text publication callers. */
+    contentSha256: sha256Schema.optional(),
     receipt: z
       .object({
         outputId: idSchema,
