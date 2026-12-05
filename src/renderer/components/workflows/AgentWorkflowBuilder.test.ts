@@ -1174,6 +1174,96 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     expect(notifications).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the draft revision exact for a deferred create baseline across remount, while retaining real edits", () => {
+    const notifications = vi.fn();
+    let completeDeferredCreate:
+      | ((baseline: AgentWorkflowBuilderDraft["baselineDefinition"]) => void)
+      | undefined;
+    let remount: (() => void) | undefined;
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    function RetainingCaller() {
+      const [draft, setDraft] = useState<AgentWorkflowBuilderDraft>();
+      const [mount, setMount] = useState(0);
+      retained = draft;
+      completeDeferredCreate = (baseline) =>
+        setDraft((current) =>
+          current
+            ? {
+                ...current,
+                baselineDefinition: baseline,
+                baselineScopeWorkspaceId: current.scopeWorkspaceId,
+              }
+            : current,
+        );
+      remount = () => setMount((current) => current + 1);
+      const onDraftChange = useCallback((next: AgentWorkflowBuilderDraft) => {
+        notifications(next);
+        // This is App's revision fence: an equal revision is the same local
+        // editing session, even when its durable baseline changed.
+        setDraft((current) =>
+          current?.revision === next.revision ? current : next,
+        );
+      }, []);
+      return createElement(AgentWorkflowBuilder, {
+        key: `editor-${mount}`,
+        initialDraft: draft,
+        onDraftChange,
+        onSave: vi.fn(),
+        onCancel: vi.fn(),
+      });
+    }
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root?.render(createElement(RetainingCaller)));
+
+    const name = container.querySelectorAll<HTMLInputElement>("input")[0]!;
+    setValue(name, "Deferred saved name");
+    const savedBaseline = JSON.parse(
+      JSON.stringify(retained!.definition),
+    ) as AgentWorkflowBuilderDraft["baselineDefinition"];
+    setValue(name, "Newer local edit");
+    const beforeCompletion = retained!.revision;
+
+    // The create response accepts the old saved document while a real local
+    // edit is retained. That durable baseline must not look like another edit.
+    act(() => completeDeferredCreate?.(savedBaseline));
+    expect(notifications).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baselineDefinition: expect.objectContaining({
+          name: "Deferred saved name",
+        }),
+        definition: expect.objectContaining({ name: "Newer local edit" }),
+        revision: beforeCompletion,
+      }),
+    );
+    expect(retained!.revision).toBe(beforeCompletion);
+
+    act(() => remount?.());
+    expect(notifications).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baselineDefinition: expect.objectContaining({
+          name: "Deferred saved name",
+        }),
+        definition: expect.objectContaining({ name: "Newer local edit" }),
+        revision: beforeCompletion,
+      }),
+    );
+    expect(retained!.revision).toBe(beforeCompletion);
+
+    const remountedName =
+      container.querySelectorAll<HTMLInputElement>("input")[0]!;
+    setValue(remountedName, "Newer local follow-up");
+    expect(notifications).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        definition: expect.objectContaining({ name: "Newer local follow-up" }),
+        revision: expect.any(Number),
+      }),
+    );
+    const afterFollowUp = notifications.mock.lastCall?.[0]?.revision;
+    expect(afterFollowUp).toBeGreaterThan(beforeCompletion);
+  });
+
   it("does not overwrite unresolved JSON with a conflicting Build edit or Cancel", () => {
     const onCancel = vi.fn();
     container = document.createElement("div");

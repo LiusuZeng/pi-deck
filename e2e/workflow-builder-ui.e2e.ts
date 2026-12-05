@@ -297,6 +297,142 @@ test("workflow confirmations are native, modal, and visible at supported geometr
   }
 });
 
+test("double Save defers only a real create IPC response and keeps the persisted workflow route", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-builder-double-save-"),
+  );
+  const home = path.join(root, "pideck-home");
+  const storeFile = path.join(home, "workflows.json");
+  const { app, page } = await launch({
+    // The local fake Pi keeps this provider-free. workflows:create still uses
+    // the registered validated main-process handler and WorkflowStore; all
+    // persistence assertions read that actual store file, never a mocked list.
+    PI_DECK_BACKEND: "real",
+    PI_DECK_PI_BINARY: fakePiBinary(root),
+    PI_DECK_PROJECT_CWD: root,
+    PI_CODING_AGENT_DIR: path.join(root, "agent"),
+    PI_DECK_HOME: home,
+    PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+  });
+  try {
+    await app.evaluate(({ ipcMain }) => {
+      type InvokeHandler = (...args: unknown[]) => unknown;
+      const handlers = (
+        ipcMain as unknown as { _invokeHandlers: Map<string, InvokeHandler> }
+      )._invokeHandlers;
+      const original = handlers.get("workflows:create");
+      if (!original)
+        throw new Error("Missing validated workflows:create handler");
+      let release!: () => void;
+      const responseGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const observed = {
+        invocations: 0,
+        originalOutcomes: [] as boolean[],
+        release,
+      };
+      (
+        globalThis as unknown as {
+          __workflowBuilderDeferredCreate: typeof observed;
+        }
+      ).__workflowBuilderDeferredCreate = observed;
+      handlers.set("workflows:create", (...args) => {
+        observed.invocations += 1;
+        // Run the original validated handler and real WorkflowStore immediately.
+        // Only its renderer response remains deferred.
+        const response = Promise.resolve().then(() => original(...args));
+        response.then(
+          () => observed.originalOutcomes.push(true),
+          () => observed.originalOutcomes.push(false),
+        );
+        return response.then(
+          async (value) => {
+            await responseGate;
+            return value;
+          },
+          async (error) => {
+            await responseGate;
+            throw error;
+          },
+        );
+      });
+    });
+
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    await page.getByRole("button", { name: "New workflow" }).click();
+    await page.getByLabel("Workflow name").fill("Deferred canonical workflow");
+    const save = page.getByRole("button", {
+      name: "Save workflow",
+      exact: true,
+    });
+    // Deliver both activations in one renderer turn, before React can paint
+    // the disabled button. This is the real repeated-activation race.
+    await save.evaluate((button) => {
+      (button as HTMLButtonElement).click();
+      (button as HTMLButtonElement).click();
+    });
+
+    // A synchronous App fence permits exactly one real IPC request. A mocked
+    // list would miss both the validated handler and atomic disk persistence.
+    await expect
+      .poll(() =>
+        app.evaluate(
+          () =>
+            (
+              globalThis as unknown as {
+                __workflowBuilderDeferredCreate: { invocations: number };
+              }
+            ).__workflowBuilderDeferredCreate.invocations,
+        ),
+      )
+      .toBe(1);
+    await expect
+      .poll(() => {
+        if (!fs.existsSync(storeFile)) return [];
+        return JSON.parse(fs.readFileSync(storeFile, "utf8")).workflows.map(
+          (workflow: { name: string }) => workflow.name,
+        );
+      })
+      .toEqual(["Deferred canonical workflow"]);
+    await expect
+      .poll(() =>
+        app.evaluate(
+          () =>
+            (
+              globalThis as unknown as {
+                __workflowBuilderDeferredCreate: {
+                  originalOutcomes: boolean[];
+                };
+              }
+            ).__workflowBuilderDeferredCreate.originalOutcomes,
+        ),
+      )
+      .toEqual([true]);
+
+    await app.evaluate(() =>
+      (
+        globalThis as unknown as {
+          __workflowBuilderDeferredCreate: { release(): void };
+        }
+      ).__workflowBuilderDeferredCreate.release(),
+    );
+    await expect(
+      page.getByRole("heading", { name: "Deferred canonical workflow" }),
+    ).toBeVisible();
+    expect(
+      JSON.parse(fs.readFileSync(storeFile, "utf8")).workflows.map(
+        (workflow: { name: string }) => workflow.name,
+      ),
+    ).toEqual(["Deferred canonical workflow"]);
+    await expect(page.locator(".workflow-error")).toHaveCount(0);
+    await expect(page.getByText(/workflow already exists/i)).toHaveCount(0);
+  } finally {
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("workflow builder remains interactive after renaming workflow and step", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-builder-ui-"));
   const env = {

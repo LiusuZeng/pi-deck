@@ -358,7 +358,17 @@ export function AgentWorkflowBuilder(props: {
       view,
       ...(saveError === undefined ? {} : { saveError }),
     } satisfies Omit<AgentWorkflowBuilderDraft, "revision">;
-    const fingerprint = JSON.stringify(next);
+    // Accepted persistence baselines arrive asynchronously from App. They
+    // change Cancel semantics but are not user edits, so they must not advance
+    // the save fence revision. All remaining fields are renderer-local edits.
+    const fingerprint = JSON.stringify({
+      definition,
+      draft,
+      selectedId,
+      scopeWorkspaceId,
+      view,
+      ...(saveError === undefined ? {} : { saveError }),
+    });
     if (
       draftFingerprintRef.current !== undefined &&
       draftFingerprintRef.current !== fingerprint
