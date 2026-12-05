@@ -317,12 +317,14 @@ export async function waitForDurableConsumption(
   )
     throw new Error("SM016_RUNTIME_STATE_MISSING_SESSION_FILE");
   while (true) {
+    if (now() >= deadline) throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
     const persisted = inspect({
       sessionFile: status.state.sessionFile,
       nativeSessionDir,
       userTexts,
       assistantTokens,
     });
+    if (now() >= deadline) throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
     if (durableConsumptionComplete(persisted)) return { status, persisted };
     if (durableConsumptionDuplicated(persisted))
       throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");

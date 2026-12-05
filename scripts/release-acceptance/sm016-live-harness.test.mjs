@@ -199,6 +199,39 @@ test("SM-016 durable wait does not renew its status budget for JSONL polling", a
   }
 });
 
+test("SM-016 rejects complete evidence delivered after the shared deadline", async () => {
+  const actual = fixture([
+    row("user", "steer"),
+    row("user", "follow-up"),
+    row("assistant", "ack-steer ack-follow-up"),
+  ]);
+  try {
+    for (const lateStage of ["status", "read"]) {
+      let now = 0;
+      await assert.rejects(
+        waitForDurableConsumption(
+          ...waitArguments(actual.sessionFile, actual.nativeSessionDir, {
+            now: () => now,
+            durableStatus: async () => {
+              if (lateStage === "status") now = 15_001;
+              return durableStatus(actual.sessionFile)();
+            },
+            inspect: (args) => {
+              const result = inspectPersistedSession(args);
+              now = 15_001;
+              return result;
+            },
+            sleep: async () => assert.fail("expired evidence must fail"),
+          }),
+        ),
+        /SM016_DURABLE_CONSUMPTION_MISSING/,
+      );
+    }
+  } finally {
+    actual.cleanup();
+  }
+});
+
 test("SM-016 durable wait caps the shared budget by remaining flow time", async () => {
   const actual = fixture([row("user", "steer"), row("user", "follow-up")]);
   try {
