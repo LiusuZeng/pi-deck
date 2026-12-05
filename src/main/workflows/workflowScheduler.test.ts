@@ -298,6 +298,7 @@ function schedulerFanoutDefinition(
   workers: readonly string[],
   maxConcurrency: number,
   withSuccessor = false,
+  completion: "all" | "any" = "all",
 ): AgentWorkflowDefinition {
   const nodes: AgentWorkflowDefinition["nodes"] = [
     {
@@ -308,7 +309,7 @@ function schedulerFanoutDefinition(
         mode: "fanout",
         agents: [...workers],
         maxConcurrency,
-        completion: "all",
+        completion,
       },
     },
     ...workers.map((id, index) => ({
@@ -365,6 +366,7 @@ function schedulerFanoutDefinition(
 interface SchedulerFanoutFixtureOptions {
   closeSession?: (runtimeId: string) => Promise<WorkflowCloseResult>;
   getSnapshot?: (runtimeId: string) => Promise<WorkflowSessionSnapshot>;
+  omitSessionFile?: (runtimeId: string) => boolean;
   onPrompt?: (runtimeId: string) => void;
 }
 
@@ -408,7 +410,9 @@ function setupSchedulerFanoutFixture(
         runtimeId,
         state: {
           sessionId: `session-${runtimeId}`,
-          sessionFile: `/tmp/${runtimeId}.jsonl`,
+          ...(options.omitSessionFile?.(runtimeId)
+            ? {}
+            : { sessionFile: `/tmp/${runtimeId}.jsonl` }),
         },
         messages: [],
         workflowOwnershipClaim: {
@@ -2140,6 +2144,186 @@ describe("WorkflowOccurrenceScheduler fan-out wakeups", () => {
         .occurrences.find((item) => item.nodeId === schedulerFanoutIds.c),
     ).toMatchObject({ status: "queued" });
     expect(fixture.releaseCounts.get("runtime-1")).toBe(1);
+  });
+
+  it("wakes a queued sibling when a terminal close retry confirms exit", async () => {
+    let closeAttempts = 0;
+    const nextStarted = deferred();
+    const fixture = setupSchedulerFanoutFixture(
+      schedulerFanoutDefinition(
+        [schedulerFanoutIds.a, schedulerFanoutIds.b, schedulerFanoutIds.c],
+        1,
+      ),
+      {
+        closeSession: async (runtimeId) => {
+          if (runtimeId === "runtime-1") {
+            closeAttempts += 1;
+            return closeAttempts === 1
+              ? {
+                  shutdownConfirmed: false,
+                  error: new Error("close proof not available yet"),
+                }
+              : { shutdownConfirmed: true };
+          }
+          return { shutdownConfirmed: true };
+        },
+        onPrompt: (runtimeId) => {
+          if (runtimeId === "runtime-2") nextStarted.resolve();
+        },
+      },
+    );
+
+    await fixture.scheduler.schedule(fixture.initial);
+    await fixture.scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "runtime-1",
+    });
+
+    expect(
+      fixture
+        .current()
+        .occurrences.find((item) => item.nodeId === schedulerFanoutIds.b),
+    ).toMatchObject({ status: "ready" });
+    expect(fixture.created).toHaveLength(1);
+
+    await expect(
+      fixture.scheduler.retryShutdown(fixture.initial.id),
+    ).resolves.toMatchObject({
+      status: "idle",
+      pendingRuntimeCount: 0,
+    });
+    expect(await settlesBeforeTimeout(nextStarted.promise)).toBe(true);
+    expect(fixture.created).toEqual([
+      expect.objectContaining({ runtimeId: "runtime-1" }),
+      expect.objectContaining({
+        runtimeId: "runtime-2",
+        occurrenceId: expect.any(String),
+      }),
+    ]);
+    expect(fixture.prompted).toEqual(["runtime-1", "runtime-2"]);
+    expect(fixture.closed).toEqual(["runtime-1", "runtime-1"]);
+    expect(fixture.releaseCounts.get("runtime-1")).toBe(1);
+
+    // A confirmed retry wakes the queued occurrence once; it does not create
+    // another copy when the cleanup endpoint is called again.
+    await fixture.scheduler.retryShutdown(fixture.initial.id);
+    expect(fixture.created).toHaveLength(2);
+  });
+
+  it("does not wake a stopped run after terminal close retry confirmation", async () => {
+    let closeAttempts = 0;
+    const nextStarted = deferred();
+    const fixture = setupSchedulerFanoutFixture(
+      schedulerFanoutDefinition(
+        [schedulerFanoutIds.a, schedulerFanoutIds.b],
+        1,
+      ),
+      {
+        closeSession: async (runtimeId) => {
+          if (runtimeId === "runtime-1") {
+            closeAttempts += 1;
+            return closeAttempts === 1
+              ? {
+                  shutdownConfirmed: false,
+                  error: new Error("close proof not available yet"),
+                }
+              : { shutdownConfirmed: true };
+          }
+          return { shutdownConfirmed: true };
+        },
+        onPrompt: (runtimeId) => {
+          if (runtimeId === "runtime-2") nextStarted.resolve();
+        },
+      },
+    );
+
+    await fixture.scheduler.schedule(fixture.initial);
+    await fixture.scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "runtime-1",
+    });
+    const stopped = await fixture.scheduler.stop(
+      fixture.initial.id,
+      fixture.current().revision,
+    );
+
+    await expect(
+      fixture.scheduler.retryShutdown(fixture.initial.id),
+    ).resolves.toMatchObject({
+      status: "idle",
+      pendingRuntimeCount: 0,
+    });
+    expect(await settlesBeforeTimeout(nextStarted.promise, 50)).toBe(false);
+    expect(fixture.created).toHaveLength(1);
+    expect(stopped.status).toBe("stopped");
+    expect(fixture.current().occurrences).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          nodeId: schedulerFanoutIds.b,
+          status: "cancelled",
+        }),
+      ]),
+    );
+  });
+
+  it("does not wake queued work after an allocation rollback cleanup retry", async () => {
+    let closeAttempts = 0;
+    const closeStarted = deferred();
+    const fixture = setupSchedulerFanoutFixture(
+      schedulerFanoutDefinition(
+        [schedulerFanoutIds.a, schedulerFanoutIds.b, schedulerFanoutIds.c],
+        2,
+        false,
+        "any",
+      ),
+      {
+        omitSessionFile: (runtimeId) => runtimeId === "runtime-2",
+        closeSession: async (runtimeId) => {
+          if (runtimeId === "runtime-2") {
+            closeAttempts += 1;
+            closeStarted.resolve();
+            return closeAttempts === 1
+              ? {
+                  shutdownConfirmed: false,
+                  error: new Error("rollback close proof not available yet"),
+                }
+              : { shutdownConfirmed: true };
+          }
+          return { shutdownConfirmed: true };
+        },
+      },
+    );
+
+    const queued = await fixture.scheduler.schedule(fixture.initial);
+    await closeStarted.promise;
+    expect(queued.occurrences).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ runtimeId: "runtime-1", status: "running" }),
+        expect.objectContaining({
+          status: "ready",
+          nodeId: schedulerFanoutIds.c,
+        }),
+      ]),
+    );
+    expect(fixture.created).toHaveLength(2);
+    expect(fixture.prompted).toEqual(["runtime-1"]);
+
+    await expect(
+      fixture.scheduler.retryShutdown(fixture.initial.id),
+    ).resolves.toMatchObject({
+      status: "idle",
+      pendingRuntimeCount: 0,
+    });
+    expect(fixture.created).toHaveLength(2);
+    expect(fixture.prompted).toEqual(["runtime-1"]);
+    expect(fixture.current().occurrences).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          status: "ready",
+          nodeId: schedulerFanoutIds.c,
+        }),
+      ]),
+    );
   });
 
   it("serializes a worker_exit wake behind a sibling settlement", async () => {

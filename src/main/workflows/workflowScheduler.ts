@@ -128,6 +128,8 @@ type RuntimeOwnership = { runtimeId: string; active: ActiveStep };
 type ClosingRuntimeOwner = RetainedRuntimeOwner & {
   closePromise?: Promise<boolean> | undefined;
   closeAttempted?: boolean | undefined;
+  /** Terminal settlement may wake this run after a later close retry. */
+  wakeRun?: boolean | undefined;
 };
 
 interface ActiveOccurrence extends RetainedRuntimeOwner {
@@ -2112,7 +2114,13 @@ export class WorkflowOccurrenceScheduler {
     owner.claim?.markPhase("closing");
     // Keep even a pre-active allocation discoverable by worker_exit. Such a
     // child can be cancelled while creation/configuration is still in flight.
-    const retained: ClosingRuntimeOwner = existing ?? { ...owner, runtimeId };
+    // Keep terminal cleanup's wake policy on the retained owner; retries must
+    // not infer wake eligibility from their own cleanup options.
+    const retained: ClosingRuntimeOwner = existing ?? {
+      ...owner,
+      runtimeId,
+      wakeRun: options.wakeRun === true,
+    };
     this.closing.set(runtimeId, retained);
     retained.closeAttempted = true;
     const attempt = (async (): Promise<boolean> => {
@@ -2128,7 +2136,7 @@ export class WorkflowOccurrenceScheduler {
           releaseRetainedOwner(retained);
           if (removed) {
             this.notifyShutdownStatusChange(retained);
-            if (options.wakeRun) this.requestPump(retained.runId);
+            if (retained.wakeRun) this.requestPump(retained.runId);
           }
         }
         return confirmed;
