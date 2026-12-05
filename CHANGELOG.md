@@ -7,20 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## 0.6.7
+## [0.6.7]
 
-Source-only metadata preparation for a potential v0.6.7. This entry does not
-create a tag, establish validation evidence, or publish a release; follow the
+Reliability and dependency maintenance for the source-only macOS app. This entry
+records source changes, not validation or publication; follow the
 [release checklist](docs/release-checklist.md), and treat
 [GitHub Releases](https://github.com/LiusuZeng/pi-deck/releases) as authoritative
 for published tags.
 
 ### Fixed
 
-- Settled workflow work and shutdown without leaving sibling work running
+- Waited for confirmed worker settlement before completing workflow work, and
+  cancelled owned siblings on stop/failure while retaining capacity and visible
+  shutdown-retry state when cleanup cannot be confirmed
   ([#255](https://github.com/LiusuZeng/pi-deck/issues/255),
   [#256](https://github.com/LiusuZeng/pi-deck/issues/256)).
-- Preserved supported legacy workflow meaning through lossless migration
+- Migrated supported legacy workflows without losing execution meaning; preserved
+  unsupported stores instead of silently rewriting them
   ([#257](https://github.com/LiusuZeng/pi-deck/issues/257)).
 - Improved workflow Save, confirmation, run-input, and destructive session-action
   reliability ([#258](https://github.com/LiusuZeng/pi-deck/issues/258),
@@ -30,15 +33,18 @@ for published tags.
   [#262](https://github.com/LiusuZeng/pi-deck/issues/262),
   [#263](https://github.com/LiusuZeng/pi-deck/issues/263),
   [#264](https://github.com/LiusuZeng/pi-deck/issues/264)).
-- Preserved output-receipt reliability
+- Made retried Output saves return the original durable revision receipt even
+  after newer revisions are saved
   ([#265](https://github.com/LiusuZeng/pi-deck/issues/265)).
-- Prevented a stale sidebar identity from being applied to another session
+- Kept sidebar selections bound to their workspace and saved file when discovery
+  promotes a cached row to an attached runtime, instead of opening an empty draft
   ([#276](https://github.com/LiusuZeng/pi-deck/pull/276)).
 
 ### Maintenance
 
-- Retained maintained SM-016 and Parallel setup, focused rehearsal, report
-  retention/runbook support, and the fake fan-out barrier
+- Added maintained SM-016 execution and genuine SM-016/Parallel launcher setup
+  proof, focused integration rehearsal, separate fake/real reports, a release
+  runbook, and deterministic fake fan-out observation
   ([#272](https://github.com/LiusuZeng/pi-deck/pull/272),
   [#273](https://github.com/LiusuZeng/pi-deck/pull/273),
   [#274](https://github.com/LiusuZeng/pi-deck/pull/274),
