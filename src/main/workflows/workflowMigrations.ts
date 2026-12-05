@@ -49,7 +49,9 @@ export function analyzeV1Template(template: WorkflowTemplate): void {
       if (override.provider !== undefined && override.modelId === undefined)
         add(`step ${step.id} has a provider-only model override`);
       else if (override.modelId !== undefined) {
-        if (override.modelId === "inherit")
+        // Only the complete encoded canonical value `inherit` means inherit.
+        // A qualified `provider/inherit` splits back to the exact v1 pair.
+        if (override.provider === undefined && override.modelId === "inherit")
           add(`step ${step.id} uses reserved model value inherit`);
         if (override.provider?.includes("/"))
           add(`step ${step.id} provider contains / and cannot round-trip`);
@@ -63,12 +65,11 @@ export function analyzeV1Template(template: WorkflowTemplate): void {
       add(`step ${step.id} uses reserved thinking value inherit`);
   }
   for (const transition of template.transitions) {
-    if (transition.kind === "condition") {
-      if (transition.routes.unsure !== undefined)
-        add(`condition ${transition.id} has an unsure route`);
-      if (transition.previewBeforeStart)
-        add(`condition ${transition.id} requires preview before start`);
-    }
+    // v1 condition evaluation always has yes/no/unsure outcomes. An omitted
+    // unsure route still leaves the run in needsAttention, while canonical
+    // Deciders are binary. Do not collapse either form to a false route.
+    if (transition.kind === "condition")
+      add(`condition ${transition.id} uses three-state routing`);
   }
   if (reasons.length > 0) throw new V1MigrationIncompatibilityError(reasons);
 }
@@ -212,8 +213,9 @@ export function migrateV1Template(
           when: { equals: false },
           to: { end: "stopped" },
         });
-      // analyzeV1Template rejects an `unsure` route: canonical deciders are
-      // binary and mapping that third outcome to false would lose behavior.
+      // analyzeV1Template rejects all v1 conditions: their un-routed unsure
+      // outcome is needsAttention, which binary canonical Deciders cannot
+      // represent without a lossy collapse.
     }
   }
   const targets = new Set(
@@ -277,11 +279,6 @@ export function preserveLegacyRun(run: WorkflowRun): WorkflowRun {
 }
 
 /**
- * Replaces the human-readable node identities used by persisted v2 canonical
- * documents. Every snapshot gets its own map: run snapshots are immutable and
- * may not match the workflow currently being edited.
- */
-/**
  * The v2 persistence boundary predates UUID node/relationship identities.
  * Its non-identity fields are validated by the canonical parse after remapping.
  */
@@ -298,11 +295,12 @@ export function migrateV2NodeIds(
   LegacyV2MigrationFile,
   "workflows" | "occurrences" | "runs" | "workflowScopes"
 > {
-  // v2's UI generated `workflow-${uuid}` IDs. Keep each workflow identity,
-  // including snapshots, associated with the same new workflow ID. Node IDs
-  // are deliberately remapped per definition: old node slugs can be reused by
-  // an immutable historical snapshot with a different configuration.
+  // v2's UI generated `workflow-${uuid}` IDs. Keep all definitions and
+  // immutable snapshots for one old workflow associated with the same new ID.
+  // Crucially, retain the old-node-id mapping too: a run snapshot is immutable,
+  // but it must still identify the same configured node after a reload/rename.
   const workflowIds = new Map<string, string>();
+  const nodeIdsByWorkflow = new Map<string, Map<string, string>>();
   const workflowId = (id: string): string => {
     let result = workflowIds.get(id);
     if (!result) {
@@ -312,13 +310,20 @@ export function migrateV2NodeIds(
     return result;
   };
   const migrate = (definition: WorkflowDefinition) =>
-    migrateDefinition(definition, workflowId(definition.id), new Map());
+    migrateDefinition(
+      definition,
+      workflowId(definition.id),
+      nodeIdsByWorkflow.get(definition.id) ?? new Map(),
+    );
   return {
-    workflows: file.workflows.map(
-      (definition) => migrate(definition).definition,
-    ),
+    workflows: file.workflows.map((definition) => {
+      const migrated = migrate(definition);
+      nodeIdsByWorkflow.set(definition.id, migrated.nodeIds);
+      return migrated.definition;
+    }),
     occurrences: file.occurrences.map((occurrence) => {
       const migrated = migrate(occurrence.workflowSnapshot);
+      nodeIdsByWorkflow.set(occurrence.workflowSnapshot.id, migrated.nodeIds);
       return {
         ...occurrence,
         workflowId: workflowId(occurrence.workflowId),
@@ -331,6 +336,7 @@ export function migrateV2NodeIds(
     }),
     runs: file.runs.map((run) => {
       const migrated = migrate(run.definition);
+      nodeIdsByWorkflow.set(run.definition.id, migrated.nodeIds);
       return {
         ...run,
         definition: migrated.definition,

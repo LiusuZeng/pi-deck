@@ -4,12 +4,20 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   WorkflowStore,
+  type WorkflowStoreFileSystem,
   UnsupportedWorkflowStoreVersionError,
 } from "./workflowStore.js";
 import { createWorkflowRun } from "./workflowEngine.js";
 import { createWorkflowRoleRun } from "./agentWorkflowRuntime.js";
+import {
+  renderWorkflowOccurrencePrompt,
+  renderWorkflowPrompt,
+} from "./workflowPromptRenderer.js";
 import { workflowExecutionModelSetting } from "./workflowScheduler.js";
-import type { WorkflowTemplateDefinition } from "../../shared/workflowSchemas.js";
+import {
+  workflowTemplateSchema,
+  type WorkflowTemplateDefinition,
+} from "../../shared/workflowSchemas.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -37,10 +45,106 @@ const legacyDefinition: WorkflowTemplateDefinition = {
   ],
   transitions: [],
 };
-async function fresh(): Promise<WorkflowStore> {
+async function fresh(
+  fileSystem?: WorkflowStoreFileSystem,
+): Promise<WorkflowStore> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-deck-workflow-"));
   dirs.push(dir);
-  return new WorkflowStore(dir, undefined, () => 123);
+  return new WorkflowStore(dir, undefined, () => 123, fileSystem);
+}
+
+type MigrationFault =
+  | "backup-write"
+  | "backup-link"
+  | "backup-sync"
+  | "backup-directory-sync"
+  | "candidate-write"
+  | "candidate-temp-sync"
+  | "rename-before"
+  | "rename-after"
+  | "candidate-sync"
+  | "directory-sync"
+  | "candidate-reread";
+
+function fileSystemWithMigrationFault(
+  storeFile: string,
+  fault: MigrationFault,
+): WorkflowStoreFileSystem {
+  let candidatePublished = false;
+  const fails = (operation: "write" | "link" | "sync" | "read", file: string) =>
+    (fault === "backup-write" &&
+      operation === "write" &&
+      file.includes(".v1-backup-")) ||
+    (fault === "backup-link" &&
+      operation === "link" &&
+      file.includes(".v1-backup-")) ||
+    (fault === "backup-sync" &&
+      operation === "sync" &&
+      file.includes(".v1-backup-") &&
+      !file.includes(".tmp-")) ||
+    (fault === "candidate-write" &&
+      operation === "write" &&
+      file.startsWith(`${storeFile}.tmp-`)) ||
+    (fault === "candidate-temp-sync" &&
+      operation === "sync" &&
+      file.startsWith(`${storeFile}.tmp-`)) ||
+    (fault === "backup-directory-sync" &&
+      operation === "sync" &&
+      file === path.dirname(storeFile) &&
+      !candidatePublished) ||
+    (fault === "candidate-sync" &&
+      operation === "sync" &&
+      file === storeFile) ||
+    (fault === "directory-sync" &&
+      operation === "sync" &&
+      file === path.dirname(storeFile) &&
+      candidatePublished) ||
+    (fault === "candidate-reread" &&
+      operation === "read" &&
+      file === storeFile &&
+      candidatePublished);
+  const fail = (
+    operation: "write" | "link" | "sync" | "read",
+    file: string,
+  ) => {
+    if (fails(operation, file))
+      throw new Error(`injected ${fault} failure at ${operation}: ${file}`);
+  };
+  return {
+    ...fs,
+    writeFile: async (...args) => {
+      fail("write", String(args[0]));
+      return fs.writeFile(...args);
+    },
+    link: async (...args) => {
+      fail("link", String(args[1]));
+      return fs.link(...args);
+    },
+    rename: async (...args) => {
+      if (fault === "rename-before" && String(args[1]) === storeFile)
+        throw new Error(`injected rename failure: ${storeFile}`);
+      await fs.rename(...args);
+      if (String(args[1]) === storeFile) {
+        candidatePublished = true;
+        if (fault === "rename-after")
+          throw new Error(`injected post-rename failure: ${storeFile}`);
+      }
+    },
+    readFile: async (...args) => {
+      fail("read", String(args[0]));
+      return fs.readFile(...args);
+    },
+    open: async (file, flags) => {
+      const handle = await fs.open(file, flags);
+      return {
+        sync: async () => {
+          fail("sync", file);
+          await handle.sync();
+        },
+        close: () => handle.close(),
+      };
+    },
+  };
 }
 const nativeWorkflowId = "00000000-0000-4000-8000-000000000001";
 const nativeWorkerId = "00000000-0000-4000-8000-000000000002";
@@ -173,21 +277,29 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     expect(disk.occurrences).toEqual([]);
   });
 
-  it("round-trips representable v1 model settings without changing text prompts", async () => {
+  it("round-trips exactly representable v1 text and execution settings", async () => {
     const store = await fresh();
-    const template = await store.createTemplate({
+    const template = workflowTemplateSchema.parse({
       ...legacyDefinition,
+      id: "00000000-0000-4000-8000-000000000011",
+      createdAtMs: 1,
+      updatedAtMs: 1,
       steps: [
         {
           ...legacyDefinition.steps[0]!,
           promptParts: [
-            { type: "text", text: "first" },
-            { type: "text", text: " second" },
+            { type: "text", text: "  first" },
+            { type: "text", text: " second  " },
           ],
           modelOverride: { provider: "provider", modelId: "model/with/slash" },
           thinkingOverride: "high",
         },
       ],
+    });
+    const legacyRun = createWorkflowRun({
+      template,
+      workspaceId: "workspace",
+      inputs: {},
     });
     await fs.writeFile(
       store.storeFile,
@@ -203,116 +315,274 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     expect(
       workflowExecutionModelSetting(workflow.nodes[0]!.execution?.model),
     ).toEqual({ provider: "provider", modelId: "model/with/slash" });
+    const canonicalRun = createWorkflowRoleRun(workflow, "workspace");
+    expect(
+      renderWorkflowOccurrencePrompt(
+        canonicalRun,
+        canonicalRun.occurrences[0]!,
+      ),
+    ).toBe(
+      renderWorkflowPrompt({
+        step: template.steps[0]!,
+        run: legacyRun,
+      }),
+    );
+  });
+
+  it("round-trips model-only and provider-qualified reserved inherit settings", async () => {
+    const store = await fresh();
+    const templates = [
+      workflowTemplateSchema.parse({
+        ...legacyDefinition,
+        id: "00000000-0000-4000-8000-000000000012",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        steps: [
+          {
+            ...legacyDefinition.steps[0]!,
+            modelOverride: { modelId: "model" },
+          },
+        ],
+      }),
+      workflowTemplateSchema.parse({
+        ...legacyDefinition,
+        id: "00000000-0000-4000-8000-000000000013",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        steps: [
+          {
+            ...legacyDefinition.steps[0]!,
+            modelOverride: { provider: "provider", modelId: "inherit" },
+          },
+        ],
+      }),
+    ];
+    await fs.writeFile(
+      store.storeFile,
+      JSON.stringify({ version: 1, templates, runs: [] }),
+    );
+
+    const migrated = new WorkflowStore(path.dirname(store.storeFile));
+    const workflows = await migrated.listWorkflows();
+    expect(
+      workflowExecutionModelSetting(
+        workflows.find((item) => item.id === templates[0]!.id)?.nodes[0]
+          ?.execution?.model,
+      ),
+    ).toEqual({ modelId: "model" });
+    expect(
+      workflowExecutionModelSetting(
+        workflows.find((item) => item.id === templates[1]!.id)?.nodes[0]
+          ?.execution?.model,
+      ),
+    ).toEqual({ provider: "provider", modelId: "inherit" });
   });
 
   it("rejects incompatible v1 stores without backup, corruption fallback, or replacement", async () => {
-    const cases: Array<[string, Partial<WorkflowTemplateDefinition>]> = [
-      [
-        "input default",
+    const condition = (previewBeforeStart: boolean, unsure = false) => ({
+      steps: [
+        legacyDefinition.steps[0]!,
+        { ...legacyDefinition.steps[0]!, id: "next" },
+      ],
+      transitions: [
         {
-          inputs: [
-            {
-              id: "topic",
-              label: "Topic",
-              type: "text",
-              required: false,
-              defaultValue: "default",
-            },
-          ],
+          id: "condition",
+          fromStepId: "work",
+          kind: "condition" as const,
+          question: "Continue?",
+          previewBeforeStart,
+          routes: {
+            yes: { kind: "step" as const, stepId: "next" },
+            ...(unsure ? { unsure: { kind: "stop" as const } } : {}),
+          },
         },
       ],
+    });
+    const cases: Array<[string, Partial<WorkflowTemplateDefinition>, RegExp]> =
       [
-        "interpolation",
-        {
-          steps: [
-            {
-              ...legacyDefinition.steps[0]!,
-              promptParts: [{ type: "workflowInput", inputId: "topic" }],
-            },
-          ],
-          inputs: [
-            { id: "topic", label: "Topic", type: "text", required: false },
-          ],
-        },
-      ],
-      ["context", { context: { objective: "do work", relevantPaths: [] } }],
-      [
-        "policy",
-        {
-          steps: [
-            {
-              ...legacyDefinition.steps[0]!,
-              inputPolicy: {
-                ...legacyDefinition.steps[0]!.inputPolicy,
-                includeParentSummary: true,
+        [
+          "input default",
+          {
+            inputs: [
+              {
+                id: "topic",
+                label: "Topic",
+                type: "text",
+                required: false,
+                defaultValue: "default",
               },
-            },
-          ],
-        },
-      ],
-      [
-        "provider slash",
-        {
-          steps: [
-            {
-              ...legacyDefinition.steps[0]!,
-              modelOverride: { provider: "a/b", modelId: "c" },
-            },
-          ],
-        },
-      ],
-      [
-        "ambiguous model",
-        {
-          steps: [
-            {
-              ...legacyDefinition.steps[0]!,
-              modelOverride: { modelId: "a/b" },
-            },
-          ],
-        },
-      ],
-      [
-        "unsure route",
-        {
-          steps: [
-            legacyDefinition.steps[0]!,
-            { ...legacyDefinition.steps[0]!, id: "next" },
-          ],
-          transitions: [
-            {
-              id: "condition",
-              fromStepId: "work",
-              kind: "condition",
-              question: "Continue?",
-              previewBeforeStart: false,
-              routes: {
-                yes: { kind: "step", stepId: "next" },
-                unsure: { kind: "stop" },
+            ],
+          },
+          /input topic has a default value/,
+        ],
+        [
+          "workflow input interpolation",
+          {
+            steps: [
+              {
+                ...legacyDefinition.steps[0]!,
+                promptParts: [{ type: "workflowInput", inputId: "topic" }],
               },
-            },
-          ],
-        },
-      ],
-    ];
-    for (const [label, definition] of cases) {
+            ],
+            inputs: [
+              { id: "topic", label: "Topic", type: "text", required: false },
+            ],
+          },
+          /prompt interpolation/,
+        ],
+        [
+          "step output interpolation",
+          {
+            steps: [
+              legacyDefinition.steps[0]!,
+              {
+                ...legacyDefinition.steps[0]!,
+                id: "next",
+                promptParts: [
+                  {
+                    type: "stepOutput",
+                    stepId: "work",
+                    output: "finalAnswer",
+                  },
+                ],
+              },
+            ],
+            transitions: [
+              {
+                id: "next",
+                fromStepId: "work",
+                kind: "always",
+                toStepId: "next",
+              },
+            ],
+          },
+          /prompt interpolation/,
+        ],
+        [
+          "context",
+          { context: { objective: "do work", relevantPaths: [] } },
+          /workflow context/,
+        ],
+        [
+          "default model",
+          { defaultModel: { modelId: "model" } },
+          /default model/,
+        ],
+        [
+          "default thinking level",
+          { defaultThinkingLevel: "high" },
+          /default thinking level/,
+        ],
+        ...(
+          [
+            "includeWorkflowContext",
+            "includeParentFinalAnswer",
+            "includeParentSummary",
+            "includeParentTranscript",
+          ] as const
+        ).map(
+          (policy) =>
+            [
+              `policy ${policy}`,
+              {
+                steps: [
+                  {
+                    ...legacyDefinition.steps[0]!,
+                    inputPolicy: {
+                      ...legacyDefinition.steps[0]!.inputPolicy,
+                      [policy]: true,
+                    },
+                  },
+                ],
+              },
+              /input\/context policy/,
+            ] as [string, Partial<WorkflowTemplateDefinition>, RegExp],
+        ),
+        [
+          "provider only",
+          {
+            steps: [
+              {
+                ...legacyDefinition.steps[0]!,
+                modelOverride: { provider: "provider" },
+              },
+            ],
+          },
+          /provider-only/,
+        ],
+        [
+          "provider delimiter collision",
+          {
+            steps: [
+              {
+                ...legacyDefinition.steps[0]!,
+                modelOverride: { provider: "a/b", modelId: "c" },
+              },
+            ],
+          },
+          /cannot round-trip/,
+        ],
+        [
+          "ambiguous model-only delimiter",
+          {
+            steps: [
+              {
+                ...legacyDefinition.steps[0]!,
+                modelOverride: { modelId: "a/b" },
+              },
+            ],
+          },
+          /ambiguous/,
+        ],
+        [
+          "reserved model-only inherit",
+          {
+            steps: [
+              {
+                ...legacyDefinition.steps[0]!,
+                modelOverride: { modelId: "inherit" },
+              },
+            ],
+          },
+          /reserved model value inherit/,
+        ],
+        [
+          "reserved thinking inherit",
+          {
+            steps: [
+              { ...legacyDefinition.steps[0]!, thinkingOverride: "inherit" },
+            ],
+          },
+          /reserved thinking value inherit/,
+        ],
+        [
+          "condition without unsure route",
+          condition(false),
+          /three-state routing/,
+        ],
+        [
+          "condition with unsure route",
+          condition(false, true),
+          /three-state routing/,
+        ],
+        ["condition preview", condition(true), /three-state routing/],
+      ];
+    for (const [label, definition, reason] of cases) {
       const store = await fresh();
-      const template = {
+      const template = workflowTemplateSchema.parse({
         ...legacyDefinition,
         ...definition,
         id: "00000000-0000-4000-8000-000000000010",
         createdAtMs: 1,
         updatedAtMs: 1,
-      };
+      });
       const original = JSON.stringify({
         version: 1,
         templates: [template],
         runs: [],
       });
       await fs.writeFile(store.storeFile, original);
-      await expect(store.listWorkflows(), label).rejects.toThrow(
-        /Could not migrate v1 workflow metadata/,
-      );
+      await expect(store.listWorkflows(), label).rejects.toThrow(reason);
       expect(await fs.readFile(store.storeFile, "utf8"), label).toBe(original);
       const files = await fs.readdir(path.dirname(store.storeFile));
       expect(
@@ -324,9 +594,159 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     }
   });
 
-  it("rejects incompatible legacy updates without changing the saved definition", async () => {
+  it("preflights the complete v1 store before creating a backup or converting a neighbor", async () => {
+    const store = await fresh();
+    const compatible = workflowTemplateSchema.parse({
+      ...legacyDefinition,
+      id: "00000000-0000-4000-8000-000000000014",
+      createdAtMs: 1,
+      updatedAtMs: 1,
+    });
+    const incompatible = workflowTemplateSchema.parse({
+      ...legacyDefinition,
+      id: "00000000-0000-4000-8000-000000000015",
+      createdAtMs: 1,
+      updatedAtMs: 1,
+      defaultThinkingLevel: "high",
+    });
+    const original = JSON.stringify({
+      version: 1,
+      templates: [compatible, incompatible],
+      runs: [],
+    });
+    await fs.writeFile(store.storeFile, original);
+
+    await expect(store.listWorkflows()).rejects.toThrow(
+      /default thinking level/,
+    );
+    expect(await fs.readFile(store.storeFile, "utf8")).toBe(original);
+    expect(await fs.readdir(path.dirname(store.storeFile))).not.toContain(
+      "workflows.json.v1-backup-123",
+    );
+    expect(
+      (store as unknown as { state: { workflows: unknown[] } }).state.workflows,
+    ).toEqual([]);
+  });
+
+  it("keeps the v1 source and private candidate on pre-publication filesystem failures", async () => {
+    const faults: MigrationFault[] = [
+      "backup-write",
+      "backup-link",
+      "backup-sync",
+      "backup-directory-sync",
+      "candidate-write",
+      "candidate-temp-sync",
+      "rename-before",
+    ];
+    for (const fault of faults) {
+      const source = await fresh();
+      const template = workflowTemplateSchema.parse({
+        ...legacyDefinition,
+        id: "00000000-0000-4000-8000-000000000016",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+      });
+      const original = JSON.stringify({
+        version: 1,
+        templates: [template],
+        runs: [],
+      });
+      await fs.writeFile(source.storeFile, original);
+      const failed = new WorkflowStore(
+        path.dirname(source.storeFile),
+        undefined,
+        () => 123,
+        fileSystemWithMigrationFault(source.storeFile, fault),
+      );
+
+      await expect(failed.listWorkflows(), fault).rejects.toThrow(
+        /Could not migrate v1 workflow metadata safely/,
+      );
+      expect(await fs.readFile(source.storeFile, "utf8"), fault).toBe(original);
+      expect(
+        (failed as unknown as { state: { workflows: unknown[] } }).state
+          .workflows,
+        fault,
+      ).toEqual([]);
+      expect(
+        (await fs.readdir(path.dirname(source.storeFile))).some((name) =>
+          name.includes(".corrupt-"),
+        ),
+        fault,
+      ).toBe(false);
+      const restarted = new WorkflowStore(path.dirname(source.storeFile));
+      expect(await restarted.getWorkflow(template.id), fault).toMatchObject({
+        id: template.id,
+      });
+    }
+  });
+
+  it("reports post-publication filesystem uncertainty without publishing an empty in-memory store", async () => {
+    const faults: MigrationFault[] = [
+      "rename-after",
+      "candidate-sync",
+      "directory-sync",
+      "candidate-reread",
+    ];
+    for (const fault of faults) {
+      const source = await fresh();
+      const template = workflowTemplateSchema.parse({
+        ...legacyDefinition,
+        id: "00000000-0000-4000-8000-000000000017",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+      });
+      await fs.writeFile(
+        source.storeFile,
+        JSON.stringify({ version: 1, templates: [template], runs: [] }),
+      );
+      const failed = new WorkflowStore(
+        path.dirname(source.storeFile),
+        undefined,
+        () => 123,
+        fileSystemWithMigrationFault(source.storeFile, fault),
+      );
+
+      await expect(failed.listWorkflows(), fault).rejects.toThrow(
+        /on-disk outcome/,
+      );
+      expect(
+        (failed as unknown as { state: { workflows: unknown[] } }).state
+          .workflows,
+        fault,
+      ).toEqual([]);
+      expect(
+        JSON.parse(await fs.readFile(source.storeFile, "utf8")),
+        fault,
+      ).toMatchObject({
+        version: 3,
+        workflows: [{ id: template.id }],
+      });
+      expect(
+        (await fs.readdir(path.dirname(source.storeFile))).some((name) =>
+          name.includes(".corrupt-"),
+        ),
+        fault,
+      ).toBe(false);
+      const restarted = new WorkflowStore(path.dirname(source.storeFile));
+      expect(await restarted.getWorkflow(template.id), fault).toMatchObject({
+        id: template.id,
+      });
+    }
+  });
+
+  it("rejects incompatible legacy creates and updates without changing saved definitions", async () => {
     const store = await fresh();
     const template = await store.createTemplate(legacyDefinition);
+    await expect(
+      store.createTemplate({
+        ...legacyDefinition,
+        defaultModel: { modelId: "model" },
+      }),
+    ).rejects.toThrow(/default model/);
+    expect((await store.listTemplates()).map((item) => item.id)).toEqual([
+      template.id,
+    ]);
     await expect(
       store.updateTemplate(template.id, {
         ...legacyDefinition,
@@ -565,9 +985,9 @@ describe("WorkflowStore agentWorkflow migration foundation", () => {
     expect(migratedRun.occurrences[0]!.nodeId).toBe(
       migratedRun.definition.entryNodeId,
     );
-    // Immutable run snapshots receive their own internally-consistent node
-    // identities; their old display labels/IDs never leak into live edits.
-    expect(migratedRun.definition.nodes.map((node) => node.id)).not.toEqual(
+    // Legacy IDs map once per workflow, including immutable run snapshots;
+    // duplicate display labels are never consulted for this resolution.
+    expect(migratedRun.definition.nodes.map((node) => node.id)).toEqual(
       workflow.nodes.map((node) => node.id),
     );
     const renamed = await migrated.updateWorkflow(

@@ -78,6 +78,15 @@ type LegacyV2WorkflowStoreFile = Omit<
 > &
   LegacyV2MigrationFile;
 type WorkflowStoreFile = z.infer<typeof agentWorkflowStoreSchema>;
+export type WorkflowStoreFileSystem = Pick<
+  typeof fs,
+  "link" | "mkdir" | "readFile" | "rename" | "rm" | "writeFile"
+> & {
+  open(
+    file: string,
+    flags: string,
+  ): Promise<{ sync(): Promise<void>; close(): Promise<void> }>;
+};
 const emptyStore = (): WorkflowStoreFile => ({
   version: 3,
   workflows: [],
@@ -99,6 +108,7 @@ export class WorkflowStore {
     private readonly piDeckHome: string,
     private readonly diagnostics?: DiagnosticsRecorder,
     private readonly now: () => number = () => Date.now(),
+    private readonly fileSystem: WorkflowStoreFileSystem = fs,
   ) {
     this.storeFile = path.join(piDeckHome, "workflows.json");
   }
@@ -369,9 +379,12 @@ export class WorkflowStore {
   }
 
   private async load(): Promise<void> {
-    await fs.mkdir(this.piDeckHome, { recursive: true, mode: 0o700 });
+    await this.fileSystem.mkdir(this.piDeckHome, {
+      recursive: true,
+      mode: 0o700,
+    });
     try {
-      const raw = await fs.readFile(this.storeFile, "utf8");
+      const raw = await this.fileSystem.readFile(this.storeFile, "utf8");
       const parsed: unknown = JSON.parse(raw);
       const version = z
         .object({ version: z.number() })
@@ -428,7 +441,7 @@ export class WorkflowStore {
           `Pi Deck workflow metadata was invalid and defaults were applied: ${errorToMessage(error)}`,
         );
         try {
-          await fs.rename(this.storeFile, backup);
+          await this.fileSystem.rename(this.storeFile, backup);
         } catch {
           /* best effort */
         }
@@ -462,34 +475,56 @@ export class WorkflowStore {
     candidate: WorkflowStoreFile,
   ): Promise<WorkflowStoreFile> {
     const temp = `${this.storeFile}.tmp-${process.pid}-${this.now()}-${Math.random().toString(36).slice(2)}`;
+    // A failed rename can still have replaced the source. Treat it as an
+    // ambiguous commit until a reread establishes what survived on disk.
+    let publication: "not-started" | "uncertain" | "published" = "not-started";
     try {
-      await fs.writeFile(temp, `${JSON.stringify(candidate, null, 2)}\n`, {
-        mode: 0o600,
-        flag: "wx",
-      });
-      await fs.rename(temp, this.storeFile);
-    } catch (error) {
-      await fs.rm(temp, { force: true }).catch(() => undefined);
-      // A rename can be reported ambiguously by some filesystems. Reread for
-      // diagnostics, but never infer rollback or write defaults after this.
-      const outcome = await this.readMigrationOutcome();
-      throw new Error(
-        `migration replacement failed${outcome ? `; store now contains ${outcome}` : " and its on-disk outcome could not be confirmed"}: ${errorToMessage(error)}`,
+      await this.fileSystem.writeFile(
+        temp,
+        `${JSON.stringify(candidate, null, 2)}\n`,
+        { mode: 0o600, flag: "wx" },
       );
-    }
-    try {
+      await this.syncFile(temp);
+      publication = "uncertain";
+      await this.fileSystem.rename(temp, this.storeFile);
+      publication = "published";
+      // Sync the published name, not only the temporary inode, before the
+      // directory entry that makes it authoritative.
+      await this.syncFile(this.storeFile);
+      await this.syncParentDirectory();
       return agentWorkflowStoreSchema.parse(
-        JSON.parse(await fs.readFile(this.storeFile, "utf8")),
+        JSON.parse(await this.fileSystem.readFile(this.storeFile, "utf8")),
       );
     } catch (error) {
-      throw new Error(
-        `migration replacement outcome is uncertain; reopen Pi Deck before retrying: ${errorToMessage(error)}`,
+      if (publication === "not-started")
+        await this.fileSystem.rm(temp, { force: true }).catch(() => undefined);
+      // Rename, file-sync, directory-sync, and validation failures can occur
+      // after publication. Observe, but do not infer rollback or publish the
+      // private candidate in memory; a restart reads the authoritative file.
+      const outcome = await this.readMigrationOutcome();
+      throw new MigrationPersistenceError(
+        publication === "not-started"
+          ? "before candidate publication"
+          : "during or after candidate publication",
+        outcome,
+        error,
       );
     }
   }
+  private async syncFile(file: string): Promise<void> {
+    const handle = await this.fileSystem.open(file, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+  private async syncParentDirectory(): Promise<void> {
+    await this.syncFile(path.dirname(this.storeFile));
+  }
   private async readMigrationOutcome(): Promise<string | undefined> {
     try {
-      const raw = await fs.readFile(this.storeFile, "utf8");
+      const raw = await this.fileSystem.readFile(this.storeFile, "utf8");
       const version = JSON.parse(raw) as { version?: unknown };
       return `version ${String(version.version)}`;
     } catch {
@@ -503,12 +538,17 @@ export class WorkflowStore {
     const backup = `${this.storeFile}.${kind}-${this.now()}`;
     const temp = `${backup}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
     try {
-      await fs.writeFile(temp, raw, { mode: 0o600, flag: "wx" });
+      await this.fileSystem.writeFile(temp, raw, { mode: 0o600, flag: "wx" });
+      await this.syncFile(temp);
       // link creates the final backup name without replacing an existing backup.
-      await fs.link(temp, backup);
-      await fs.rm(temp);
+      await this.fileSystem.link(temp, backup);
+      // Sync the final hard-link name as well as its temporary source, then
+      // persist the directory entry before the migration can replace source.
+      await this.syncFile(backup);
+      await this.syncParentDirectory();
+      await this.fileSystem.rm(temp);
     } catch (error) {
-      await fs.rm(temp, { force: true }).catch(() => undefined);
+      await this.fileSystem.rm(temp, { force: true }).catch(() => undefined);
       throw error;
     }
   }
@@ -522,10 +562,12 @@ export class WorkflowStore {
       .catch(() => undefined)
       .then(async () => {
         const temp = `${this.storeFile}.tmp-${process.pid}-${this.now()}-${Math.random().toString(36).slice(2)}`;
-        await fs.writeFile(temp, `${JSON.stringify(snapshot, null, 2)}\n`, {
-          mode: 0o600,
-        });
-        await fs.rename(temp, this.storeFile);
+        await this.fileSystem.writeFile(
+          temp,
+          `${JSON.stringify(snapshot, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        await this.fileSystem.rename(temp, this.storeFile);
       });
     return this.persistQueue;
   }
@@ -560,10 +602,25 @@ export class UnsupportedWorkflowStoreVersionError extends Error {
     this.name = "UnsupportedWorkflowStoreVersionError";
   }
 }
+class MigrationPersistenceError extends Error {
+  constructor(
+    phase:
+      | "before candidate publication"
+      | "during or after candidate publication",
+    outcome: string | undefined,
+    error: unknown,
+  ) {
+    super(
+      `Migration persistence failed ${phase}; on-disk outcome ${outcome ?? "could not be confirmed"}. Reopen Pi Deck before retrying: ${errorToMessage(error)}`,
+    );
+    this.name = "MigrationPersistenceError";
+  }
+}
+
 export class WorkflowStoreMigrationError extends Error {
   constructor(version: "v1" | "v2", error: unknown) {
     super(
-      `Could not migrate ${version} workflow metadata safely; no empty replacement was written. Keep the original store and any raw migration backup before retrying: ${errorToMessage(error)}`,
+      `Could not migrate ${version} workflow metadata safely; no empty replacement was written. ${errorToMessage(error)}`,
     );
     this.name = "WorkflowStoreMigrationError";
   }
