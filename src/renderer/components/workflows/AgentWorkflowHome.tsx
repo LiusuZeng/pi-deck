@@ -96,6 +96,7 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
   const [startError, setStartError] = useState<string>();
   const [inputWorkflow, setInputWorkflow] = useState<WorkflowDefinition>();
   const [inputValues, setInputValues] = useState<Record<string, string>>({});
+  const [inputDialogSuspended, setInputDialogSuspended] = useState(false);
   const [inputOutcome, setInputOutcome] = useState<
     Extract<CanonicalWorkflowStartResult, { status: "unknown" }> | undefined
   >();
@@ -107,6 +108,7 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
   const activeInputDialog = useRef<number | undefined>(undefined);
   const inputDialogWorkspace = useRef<string | undefined>(undefined);
   const inputDialogRevision = useRef<number | undefined>(undefined);
+  const inputDialogVisitedRuns = useRef(false);
   const latestWorkspace = useRef(props.workspaceId);
   const latestWorkflows = useRef(props.workflows);
   latestWorkspace.current = props.workspaceId;
@@ -145,13 +147,26 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
         outcome.revision === workflow.revision,
     );
 
+  const isCurrentInputDialog = (
+    workflow = inputWorkflow,
+    dialogId = activeInputDialog.current,
+  ) =>
+    dialogId !== undefined &&
+    workflow !== undefined &&
+    inputDialogWorkspace.current === latestWorkspace.current &&
+    inputDialogRevision.current === workflow.revision &&
+    latestWorkflows.current.find((candidate) => candidate.id === workflow.id)
+      ?.revision === inputDialogRevision.current;
+
   const closeInputDialog = (dialogId: number) => {
     if (activeInputDialog.current !== dialogId) return;
     activeInputDialog.current = undefined;
     inputDialogWorkspace.current = undefined;
     inputDialogRevision.current = undefined;
+    inputDialogVisitedRuns.current = false;
     setInputWorkflow(undefined);
     setInputValues({});
+    setInputDialogSuspended(false);
     setInputOutcome(undefined);
     setStartError(undefined);
   };
@@ -239,7 +254,15 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
         workspaceId: props.workspaceId,
         revision: workflow.revision,
       });
-    else {
+    else if (
+      inputOutcome &&
+      inputWorkflow?.id === workflow.id &&
+      isCurrentInputDialog(inputWorkflow)
+    ) {
+      setInputDialogSuspended(false);
+    } else {
+      const dialogId = activeInputDialog.current;
+      if (dialogId !== undefined) closeInputDialog(dialogId);
       activeInputDialog.current = ++inputDialogSequence.current;
       inputDialogWorkspace.current = props.workspaceId;
       inputDialogRevision.current = workflow.revision;
@@ -253,6 +276,10 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
     const workflow = inputWorkflow;
     const dialogId = activeInputDialog.current;
     if (!workflow || dialogId === undefined || inputOutcome) return;
+    if (!isCurrentInputDialog(workflow, dialogId)) {
+      closeInputDialog(dialogId);
+      return;
+    }
     for (const input of workflow.inputs)
       if (input.required && !inputValues[input.id]?.trim()) {
         setStartError(`${input.label} is required.`);
@@ -273,7 +300,30 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
   };
 
   useLayoutEffect(() => {
-    if (!inputWorkflow) return;
+    const dialogId = activeInputDialog.current;
+    if (
+      inputDialogSuspended &&
+      inputWorkflow &&
+      dialogId !== undefined &&
+      !isCurrentInputDialog(inputWorkflow, dialogId)
+    ) {
+      closeInputDialog(dialogId);
+      return;
+    }
+    if (inputDialogSuspended) {
+      if (view === "runs") inputDialogVisitedRuns.current = true;
+      else if (inputDialogVisitedRuns.current) setInputDialogSuspended(false);
+    }
+  }, [
+    inputDialogSuspended,
+    inputWorkflow,
+    props.workspaceId,
+    props.workflows,
+    view,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!inputWorkflow || inputDialogSuspended) return;
     const opener = document.activeElement as HTMLElement | null;
     const initialFocus = inputDialogRef.current?.querySelector<HTMLElement>(
       "[data-dialog-initial-focus], input:not([disabled]), button:not([disabled])",
@@ -282,9 +332,10 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
     return () => {
       if (opener?.isConnected) opener.focus();
     };
-  }, [inputWorkflow?.id]);
+  }, [inputDialogSuspended, inputWorkflow?.id]);
 
-  const inputDialog = inputWorkflow ? (
+  const showInputDialog = inputWorkflow && !inputDialogSuspended;
+  const inputDialog = showInputDialog ? (
     <div className="workflow-input-dialog-backdrop">
       <div
         ref={inputDialogRef}
@@ -400,8 +451,9 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
                 type="button"
                 className="workflow-secondary-button"
                 onClick={() => {
-                  const dialogId = activeInputDialog.current;
-                  if (dialogId !== undefined) closeInputDialog(dialogId);
+                  if (!isCurrentInputDialog()) return;
+                  inputDialogVisitedRuns.current = false;
+                  setInputDialogSuspended(true);
                   props.onShowRuns?.();
                 }}
               >

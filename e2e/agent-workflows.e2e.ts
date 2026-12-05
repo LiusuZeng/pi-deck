@@ -2516,7 +2516,7 @@ test("real context bridge presents generic start failures as unknown with Inspec
     // Make the captured definition inaccessible from this workspace. The
     // request remains valid, so main emits a generic IPC envelope which must
     // cross the real context bridge as an unknown (not retry-safe) receipt.
-    await page.evaluate(async () => {
+    const otherWorkspaceId = await page.evaluate(async () => {
       const active = await window.piDeck.workspaces.getActive();
       if (!active.activeWorkspace) throw new Error("No active workspace");
       const created = await window.piDeck.workspaces.create({
@@ -2539,6 +2539,7 @@ test("real context bridge presents generic start failures as unknown with Inspec
         scopeWorkspaceId: other.id,
         workflow: { ...current, revision: 2 },
       });
+      return other.id;
     });
     await dialog.getByRole("button", { name: "Start run" }).click();
     await expect(dialog.getByRole("alert")).toBeVisible();
@@ -2557,6 +2558,38 @@ test("real context bridge presents generic start failures as unknown with Inspec
       workspaceId,
     );
     expect(runsBeforeInspection).toEqual([]);
+    // Restore the exact captured context before navigation. A matching
+    // workspace/revision may reopen the suspended uncertain form; a changed
+    // one must be discarded instead.
+    await page.evaluate(
+      async ({ otherWorkspaceId, workspaceId }) => {
+        const current = (
+          await window.piDeck.workflows.listWorkflows({
+            workspaceId: otherWorkspaceId,
+          })
+        ).find(
+          (item) => item.workflow.id === "92000000-0000-4000-8000-000000000001",
+        )?.workflow;
+        if (!current) throw new Error("Missing scoped workflow");
+        await window.piDeck.workflows.updateWorkflow({
+          workspaceId: otherWorkspaceId,
+          scopeWorkspaceId: null,
+          workflow: { ...current, revision: 1 },
+        });
+        const restored = await window.piDeck.workflows.listWorkflows({
+          workspaceId,
+        });
+        if (
+          !restored.some(
+            (item) =>
+              item.workflow.id === "92000000-0000-4000-8000-000000000001" &&
+              item.workflow.revision === 1,
+          )
+        )
+          throw new Error("Workflow context was not restored");
+      },
+      { otherWorkspaceId, workspaceId },
+    );
 
     await dialog.getByRole("button", { name: "Inspect runs" }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -2566,6 +2599,18 @@ test("real context bridge presents generic start failures as unknown with Inspec
     await expect(
       page.getByRole("heading", { name: "No runs yet" }),
     ).toBeVisible();
+    await page.getByRole("button", { name: "Back to overview" }).click();
+    const reopenedDialog = page.getByRole("dialog", { name: "Run inputs" });
+    await expect(reopenedDialog).toBeVisible();
+    await expect(reopenedDialog.locator('input[name="topic"]')).toHaveValue(
+      "deliver via bridge",
+    );
+    await expect(
+      reopenedDialog.getByText("Inspect runs before trying again."),
+    ).toBeVisible();
+    await expect(
+      reopenedDialog.getByRole("button", { name: "Start run" }),
+    ).toBeDisabled();
     await expect
       .poll(() =>
         page.evaluate(
