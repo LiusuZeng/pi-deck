@@ -198,6 +198,9 @@ export function AgentWorkflowBuilder(props: {
     () => props.initialDraft?.saveError,
   );
   const [showPicker, setShowPicker] = useState(false);
+  const [pickerPlacement, setPickerPlacement] = useState<
+    { side: "above" | "below"; maxHeight: number } | undefined
+  >();
   const [buildConflictOpen, setBuildConflictOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [modeChange, setModeChange] = useState<
@@ -396,6 +399,42 @@ export function AgentWorkflowBuilder(props: {
     media?.addEventListener?.("change", updateLayout);
     return () => media?.removeEventListener?.("change", updateLayout);
   }, []);
+  useLayoutEffect(() => {
+    if (!showPicker) {
+      setPickerPlacement(undefined);
+      return;
+    }
+    const positionPicker = () => {
+      const trigger = addRef.current;
+      const picker = pickerRef.current?.querySelector<HTMLElement>(
+        ".agent-workflow-step-picker",
+      );
+      if (!trigger || !picker) return;
+      const gap = 8;
+      const gutter = 8;
+      const triggerBounds = trigger.getBoundingClientRect();
+      const above = Math.max(0, triggerBounds.top - gap - gutter);
+      const below = Math.max(
+        0,
+        window.innerHeight - triggerBounds.bottom - gap - gutter,
+      );
+      const height = picker.scrollHeight;
+      const side = below >= height || below >= above ? "below" : "above";
+      const maxHeight = side === "below" ? below : above;
+      setPickerPlacement((current) =>
+        current?.side === side && current.maxHeight === maxHeight
+          ? current
+          : { side, maxHeight },
+      );
+    };
+    positionPicker();
+    window.addEventListener("resize", positionPicker);
+    document.addEventListener("scroll", positionPicker, true);
+    return () => {
+      window.removeEventListener("resize", positionPicker);
+      document.removeEventListener("scroll", positionPicker, true);
+    };
+  }, [showPicker]);
   useEffect(() => {
     if (!showPicker) return;
     pickerRef.current
@@ -864,9 +903,14 @@ export function AgentWorkflowBuilder(props: {
               </button>
               {showPicker && (
                 <div
-                  className="agent-workflow-step-picker"
+                  className={`agent-workflow-step-picker${pickerPlacement?.side === "above" ? " is-above" : ""}`}
                   role="menu"
                   aria-label="Choose step type"
+                  style={
+                    pickerPlacement === undefined
+                      ? undefined
+                      : { maxHeight: pickerPlacement.maxHeight }
+                  }
                   onKeyDown={pickerKeys}
                 >
                   {workflowRoleTemplates.map((role) => (

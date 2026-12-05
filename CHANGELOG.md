@@ -39,6 +39,9 @@ for published tags.
 - Kept sidebar selections bound to their workspace and saved file when discovery
   promotes a cached row to an attached runtime, instead of opening an empty draft
   ([#276](https://github.com/LiusuZeng/pi-deck/pull/276)).
+- Separated multiline composer text from its controls and kept the workflow Add
+  Step picker within the viewport
+  ([#280](https://github.com/LiusuZeng/pi-deck/pull/280)).
 
 ### Maintenance
 
@@ -49,6 +52,10 @@ for published tags.
   [#273](https://github.com/LiusuZeng/pi-deck/pull/273),
   [#274](https://github.com/LiusuZeng/pi-deck/pull/274),
   [#275](https://github.com/LiusuZeng/pi-deck/pull/275)).
+- Validated generated archive setup proofs against their runtime consumer, waited
+  for durable SM-016 evidence within the existing deadline, and synchronized
+  observer/bootstrap tests with the events they verify
+  ([#279](https://github.com/LiusuZeng/pi-deck/pull/279)).
 - Updated dependency maintenance to Electron 43.9.1 (from end-of-life 42.x),
   Zod 4.6.7, concurrently 10.1.0, Vite 8.4.1, Vitest 4.1.12, and compatible
   transitives ([#277](https://github.com/LiusuZeng/pi-deck/pull/277)). The
