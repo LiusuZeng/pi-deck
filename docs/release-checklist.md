@@ -39,6 +39,42 @@ Before final freeze:
 - Rehearsals do not replace protected exact-head CI or final-candidate release
   acceptance. Do not add repeated broad local suites merely to duplicate CI.
 
+## Routine execution path
+
+Use the steps below in order, not a release-specific controller. Prepare a fresh
+private output directory, private HOME/TMPDIR and an authorized isolated profile
+at `$PRIVATE_HOME/.pi/agent`; never use the normal user HOME for validation.
+`VALIDATION_PATH` must select the pinned Node/npm plus required system tools, and
+`PI` must name the reviewed private Pi executable. Do not export
+`PI_CODING_AGENT_DIR` or E2E overrides across the canonical run: fake/unit stages
+must retain their own isolation. Scope the authenticated profile through the
+private HOME instead, as used by the successful v0.6.6 validation.
+
+After preflight, a clean final candidate and exact-main CI approval:
+
+```sh
+# Requires explicit authenticated-provider approval. Existing logs are not overwritten.
+(
+  umask 077
+  set -C
+  env -i PATH="$VALIDATION_PATH" HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_TMP" \
+    LANG=en_US.UTF-8 PI_DECK_PI_BINARY="$PI" \
+    PI_DECK_RELEASE_ACCEPTANCE_OUTPUT="$PRIVATE_OUTPUT" \
+    npm run verify:release > "$PRIVATE_OUTPUT/verify-release.log" 2>&1
+)
+```
+
+Record the exit status and stop advancement on failure. Preserve both
+`playwright-report/{fake,real}/` and `test-results/{fake,real}/` outside the
+candidate before any later run of those stages. Then run the maintained
+`test:acceptance:sm016` and `test:acceptance:parallel` commands with the same
+candidate/Pi identity and an explicitly supplied isolated profile, using the
+[complete argument examples](release-acceptance-tooling.md). They validate the
+existing build; do not rebuild or edit the candidate between these stages.
+Complete the required visual/manual rows, review the actual reports/captures,
+and resolve every blocker before the tag/draft/publication steps. Neither the
+commands nor this checklist authorize publication by themselves.
+
 ## Required before every release
 
 1. Prepare the release notes, changelog, and consistent version markers in
@@ -90,6 +126,11 @@ Before final freeze:
    Release before publication. Confirm the Pages deployment separately: the
    current Pages workflow is path-filtered on `main` pushes and is not triggered
    by a tag. Publishing a source release does not create an installer.
+9. Verify publication from public reads: the annotated tag target, Release ID,
+   body/flags/latest status, and downloaded asset bytes against approved hashes.
+   Record completion separately from validation. If a write's outcome is unknown,
+   reconcile the existing tag/draft/Release read-only before doing anything else;
+   never repeat a create/publish operation merely because a response was lost.
 
 ## Parallel task-session acceptance criteria
 
