@@ -65,7 +65,7 @@ describe("startCanonicalWorkflowRun", () => {
         state: {},
         messages: [],
       }),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       persist: async (run) => {
         persisted = { ...run, revision: (persisted?.revision ?? 1) + 1 };
         return structuredClone(persisted);
@@ -127,7 +127,7 @@ describe("startCanonicalWorkflowRun", () => {
         state: {},
         messages: [],
       }),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       persist: async () => {
         throw new Error("disk unavailable");
       },

@@ -5985,12 +5985,26 @@ body {
 }
 
 .workflow-run-overview,
-.workflow-waiting-human {
+.workflow-waiting-human,
+.workflow-shutdown-diagnostic {
   margin-bottom: 14px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   padding: 14px;
   background: var(--color-surface);
+}
+
+.workflow-shutdown-diagnostic {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-color: var(--color-warning, var(--color-accent));
+}
+
+.workflow-shutdown-diagnostic p {
+  margin: 0;
+  color: var(--color-text-muted);
 }
 
 .workflow-run-overview h3,
@@ -6089,6 +6103,31 @@ body {
 
 .workflow-builder-error {
   margin-top: 16px;
+}
+
+.workflow-confirmation-dialog {
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(420px, calc(100vh - 32px));
+  overflow: auto;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  color: var(--color-text);
+  background: var(--color-surface-raised, var(--color-surface));
+  box-shadow: 0 18px 48px rgb(0 0 0 / 35%);
+}
+
+.workflow-confirmation-dialog::backdrop {
+  background: rgb(0 0 0 / 48%);
+}
+
+.workflow-confirmation-dialog h3 {
+  margin: 0 0 10px;
+}
+
+.workflow-confirmation-dialog .workflow-form-actions {
+  margin-top: 18px;
 }
 
 .workflow-loading {

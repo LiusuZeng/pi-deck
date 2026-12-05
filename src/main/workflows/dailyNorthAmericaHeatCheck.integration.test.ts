@@ -56,7 +56,7 @@ describe("Daily North America Heat Check canonical execution", () => {
         state: {},
         messages: [{ role: "assistant", content: messages.get(runtimeId) }],
       }),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       getRun: (id) => store.getWorkflowRun(id),
       persist: (run) => store.updateWorkflowRun(run),
       emit: () => undefined,
@@ -82,7 +82,7 @@ describe("Daily North America Heat Check canonical execution", () => {
       )!;
       messages.set(occurrence.runtimeId!, output);
       await scheduler.handleRuntimeEvent({
-        type: "agent_end",
+        type: "agent_settled",
         runtimeId: occurrence.runtimeId!,
         status: "completed",
       });
@@ -170,7 +170,7 @@ describe("Daily North America Heat Check canonical execution", () => {
         state: {},
         messages: [{ role: "assistant", content: `answer ${runtimeId}` }],
       }),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       getRun: async () => {
         // The old unsynchronized scheduler lets both handlers load this same
         // snapshot. A serialized handler instead times out the first read,
@@ -196,7 +196,7 @@ describe("Daily North America Heat Check canonical execution", () => {
     await Promise.all(
       ["runtime-1", "runtime-2"].map((runtimeId) =>
         scheduler.handleRuntimeEvent({
-          type: "agent_end",
+          type: "agent_settled",
           runtimeId,
           status: "completed",
         }),
@@ -205,7 +205,7 @@ describe("Daily North America Heat Check canonical execution", () => {
     await Promise.all(
       ["runtime-3", "runtime-4"].map((runtimeId) =>
         scheduler.handleRuntimeEvent({
-          type: "agent_end",
+          type: "agent_settled",
           runtimeId,
           status: "completed",
         }),
@@ -270,6 +270,7 @@ describe("Daily North America Heat Check canonical execution", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       persist: async (run) => run,
       emit: () => undefined,

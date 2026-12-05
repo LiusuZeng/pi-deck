@@ -5,6 +5,7 @@ import type {
   WorkflowRunEnvelope,
   WorkflowGraphSnapshot,
 } from "../../../shared/agentWorkflowSchemas.js";
+import type { WorkflowShutdownStatus } from "../../../shared/types.js";
 import { AgentWorkflowGraph } from "./AgentWorkflowGraph.js";
 
 export interface WorkflowOccurrenceRunViewProps {
@@ -12,6 +13,8 @@ export interface WorkflowOccurrenceRunViewProps {
   graphSnapshot?: WorkflowGraphSnapshot | undefined;
   onBack(): void;
   onStop(): Promise<void> | void;
+  shutdownStatus?: WorkflowShutdownStatus | undefined;
+  onRetryShutdown?(): Promise<void> | void;
   onRetry(occurrenceId: string): Promise<void> | void;
   onAnswer(occurrenceId: string, value: string | boolean): Promise<void> | void;
   onOpenSession?(occurrence: CanonicalNodeOccurrence): void;
@@ -252,6 +255,7 @@ export function WorkflowOccurrenceRunView(
   // admits exactly one destructive mutation, so every request uses the same
   // rendered revision and Stop cannot race an in-flight Human Answer.
   const mutationInFlight = useRef(false);
+  const [mutationError, setMutationError] = useState<string>();
   const [selectedNodeId, setSelectedNodeId] = useState<string>();
   const nodes = props.run.definition.nodes;
   const groups = nodes
@@ -288,8 +292,19 @@ export function WorkflowOccurrenceRunView(
     if (mutationInFlight.current) return;
     mutationInFlight.current = true;
     setBusy(busyId);
+    setMutationError(undefined);
     try {
       await action();
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "string"
+            ? error
+            : "The workflow request was rejected.";
+      setMutationError(
+        `${busyId === "__retry-shutdown__" ? "Retry shutdown" : "Workflow action"} failed: ${message.trim() || "The workflow request was rejected."}`,
+      );
     } finally {
       mutationInFlight.current = false;
       setBusy(undefined);
@@ -334,6 +349,34 @@ export function WorkflowOccurrenceRunView(
           ) : null}
         </div>
       </header>
+
+      {props.shutdownStatus?.status === "shutdown_pending" ? (
+        <section className="workflow-shutdown-diagnostic" role="status">
+          <p>
+            Runtime shutdown is still pending for{" "}
+            {props.shutdownStatus.pendingRuntimeCount} child
+            {props.shutdownStatus.pendingRuntimeCount === 1 ? "" : "ren"}. The
+            saved workflow result will not change and work will not replay.
+          </p>
+          <button
+            type="button"
+            className="workflow-secondary-button"
+            disabled={busy !== undefined}
+            onClick={() =>
+              void performMutation("__retry-shutdown__", () =>
+                props.onRetryShutdown?.(),
+              )
+            }
+          >
+            Retry shutdown
+          </button>
+        </section>
+      ) : null}
+      {mutationError ? (
+        <p className="workflow-error" role="alert">
+          {mutationError}
+        </p>
+      ) : null}
 
       <section
         className="workflow-run-overview"

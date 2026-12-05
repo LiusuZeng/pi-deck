@@ -183,6 +183,90 @@ describe("preload PiDeck API validation", () => {
     ).toThrow();
   });
 
+  it("returns clone-safe workflow start receipts and maps generic IPC faults to unknown", async () => {
+    const request = {
+      workflowId: "00000000-0000-4000-8000-000000000001",
+      workspaceId: "workspace",
+      inputs: {},
+    };
+    electronMock.ipcRenderer.invoke.mockResolvedValueOnce({
+      ok: false,
+      error: {
+        code: "WORKFLOW_START_NOT_ACCEPTED",
+        message: "Required input is missing.",
+      },
+    });
+    await expect(api.workflows.canonicalStartRun(request)).resolves.toEqual({
+      status: "notAccepted",
+      message: "Required input is missing.",
+    });
+
+    electronMock.ipcRenderer.invoke.mockResolvedValueOnce({
+      ok: false,
+      error: { code: "INTERNAL_ERROR", message: "Persistence is uncertain." },
+    });
+    await expect(api.workflows.canonicalStartRun(request)).resolves.toEqual({
+      status: "unknown",
+      message: "Persistence is uncertain.",
+    });
+
+    electronMock.ipcRenderer.invoke.mockResolvedValueOnce({
+      ok: true,
+      data: { id: "not-a-workflow-run" },
+    });
+    await expect(
+      api.workflows.canonicalStartRun(request),
+    ).resolves.toMatchObject({ status: "unknown" });
+
+    electronMock.ipcRenderer.invoke.mockRejectedValueOnce(
+      new Error("IPC disconnected"),
+    );
+    await expect(api.workflows.canonicalStartRun(request)).resolves.toEqual({
+      status: "unknown",
+      message: "IPC disconnected",
+    });
+  });
+
+  it("returns committed workflow identity in a started receipt", async () => {
+    const run = {
+      id: "00000000-0000-4000-8000-000000000002",
+      name: "Workflow",
+      workspaceId: "workspace",
+      status: "waiting",
+      revision: 1,
+      definition: {
+        format: "pi-deck.agent-workflow",
+        schemaVersion: 2,
+        id: "00000000-0000-4000-8000-000000000001",
+        revision: 1,
+        name: "Workflow",
+        inputs: [],
+        entryNodeId: "00000000-0000-4000-8000-000000000003",
+        nodes: [
+          {
+            id: "00000000-0000-4000-8000-000000000003",
+            name: "Worker",
+            role: "worker",
+            config: { instructions: "Work" },
+          },
+        ],
+        relationships: [],
+      },
+      inputs: {},
+      occurrences: [],
+      createdAtMs: 1,
+      updatedAtMs: 1,
+    };
+    electronMock.ipcRenderer.invoke.mockResolvedValue({ ok: true, data: run });
+    await expect(
+      api.workflows.canonicalStartRun({
+        workflowId: run.definition.id,
+        workspaceId: "workspace",
+        inputs: {},
+      }),
+    ).resolves.toMatchObject({ status: "started", id: run.id, run });
+  });
+
   it("exposes a strict workspace-scoped fork IPC method", async () => {
     electronMock.ipcRenderer.invoke.mockResolvedValue({
       ok: true,

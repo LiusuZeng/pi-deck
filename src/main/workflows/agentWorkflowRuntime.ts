@@ -22,16 +22,36 @@ export const workflowRoleRunSchema = workflowRunEnvelopeSchema;
 export type WorkflowOccurrence = CanonicalNodeOccurrence;
 export type WorkflowRoleRun = WorkflowRunEnvelope;
 
+/** A start-specific rejection proven to occur before a run is persisted. */
+export class WorkflowStartNotAcceptedError extends Error {
+  readonly code = "WORKFLOW_START_NOT_ACCEPTED";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowStartNotAcceptedError";
+  }
+}
+
 export function createWorkflowRoleRun(
   definition: AgentWorkflowDefinition,
   workspaceId: string,
   inputs: Record<string, string> = {},
   now = Date.now(),
 ): WorkflowRoleRun {
-  const parsed = agentWorkflowDefinitionSchema.parse(definition);
+  let parsed: AgentWorkflowDefinition;
+  try {
+    parsed = agentWorkflowDefinitionSchema.parse(definition);
+  } catch (error) {
+    throw new WorkflowStartNotAcceptedError(
+      error instanceof Error
+        ? error.message
+        : "Workflow definition is invalid.",
+    );
+  }
   const inputIds = new Set(parsed.inputs.map((input) => input.id));
   for (const key of Object.keys(inputs))
-    if (!inputIds.has(key)) throw new Error(`Unknown workflow input: ${key}`);
+    if (!inputIds.has(key))
+      throw new WorkflowStartNotAcceptedError(`Unknown workflow input: ${key}`);
   const resolved = Object.fromEntries(
     parsed.inputs
       .map((input) => [input.id, inputs[input.id]])
@@ -39,7 +59,9 @@ export function createWorkflowRoleRun(
   ) as Record<string, string>;
   for (const input of parsed.inputs)
     if (input.required && !resolved[input.id]?.trim())
-      throw new Error(`Workflow input is required: ${input.id}`);
+      throw new WorkflowStartNotAcceptedError(
+        `Workflow input is required: ${input.id}`,
+      );
   const entry = node(parsed, parsed.entryNodeId);
   const run = {
     id: randomUUID(),
@@ -1108,13 +1130,17 @@ function isNonFatalFanoutAnyFailure(
 }
 function derive(run: WorkflowRoleRun, now: number): WorkflowRoleRun {
   if (run.status === "stopped") return run;
+  // A graph-directed stop is the same logical cancellation boundary as an
+  // explicit Stop. Preserve the source's completed output/history, but cancel
+  // every remaining executable or Human occurrence and clear process-local
+  // runtime ids. Other business end labels intentionally keep their semantics.
   if (run.terminalOutcome === "stopped")
-    return workflowRoleRunSchema.parse({
-      ...run,
-      status: "stopped",
-      updatedAtMs: now,
-      completedAtMs: run.completedAtMs ?? now,
-    });
+    return workflowRoleRunSchema.parse(
+      stopWorkflowRoleRun(
+        { ...run, status: "waiting", completedAtMs: run.completedAtMs },
+        now,
+      ),
+    );
   const status = run.occurrences.some(
     (item) =>
       item.status === "failed" && !isNonFatalFanoutAnyFailure(run, item),

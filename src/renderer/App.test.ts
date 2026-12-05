@@ -3102,6 +3102,196 @@ describe("renderer saved-session deletion ownership", () => {
   });
 });
 
+describe("renderer destructive session confirmation", () => {
+  function savedSession(id: string, sessionFile: string) {
+    return {
+      ...baseSession(),
+      id,
+      sessionFile,
+      workspaceId: "workspace-a",
+      resumeBacked: true,
+      runtimeBacked: false,
+    } as any;
+  }
+
+  it("binds delete acknowledgement to canonical identity, draft revision, attachments, and runtime state", () => {
+    const session = savedSession("saved-a", "/sessions/a.jsonl");
+    const drafts = {
+      [session.id]: {
+        text: "do not lose this",
+        attachments: [{ id: "image", selectedPathToken: "token-a" }],
+        slashOpen: false,
+      },
+    } as any;
+    const token = __rendererTestHooks.sessionDeletionConfirmation(
+      session,
+      drafts,
+      3,
+    );
+
+    expect(__rendererTestHooks.deletionConsequences(token)).toEqual([
+      "unsent draft text",
+      "selected attachments",
+    ]);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        session,
+        drafts,
+        3,
+      ),
+    ).toBe(true);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        { ...session, workspaceId: "workspace-b" },
+        drafts,
+        3,
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        { ...session, projectId: "project-b" },
+        drafts,
+        3,
+      ),
+    ).toBe(false);
+    const runtimeChanged = {
+      ...session,
+      runtimeBacked: true,
+      status: "working",
+    };
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        runtimeChanged,
+        drafts,
+        3,
+      ),
+    ).toBe(false);
+    // Runtime closure is an acknowledged consequence of this transaction, not
+    // a newer draft: exact composer identity remains safe to clean on success.
+    expect(
+      __rendererTestHooks.sessionDeletionCleanupMatches(
+        token,
+        runtimeChanged,
+        drafts,
+        3,
+      ),
+    ).toBe(true);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        session,
+        {
+          ...drafts,
+          [session.id]: { ...drafts[session.id], text: "new text" },
+        },
+        4,
+      ),
+    ).toBe(false);
+    // Attachment ids/tokens are structured identities, not delimiter-joined
+    // text: replacement and order changes require fresh acknowledgement.
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        session,
+        {
+          ...drafts,
+          [session.id]: {
+            ...drafts[session.id],
+            attachments: [
+              { id: "image", selectedPathToken: "token-b" },
+              { id: "other", selectedPathToken: "token-a" },
+            ],
+          },
+        },
+        3,
+      ),
+    ).toBe(false);
+  });
+
+  it("requires a new bulk acknowledgement when an exact candidate changes", () => {
+    const first = savedSession("saved-a", "/sessions/a.jsonl");
+    const second = savedSession("saved-b", "/sessions/b.jsonl");
+    const revisions = new Map([
+      [first.id, 1],
+      [second.id, 2],
+    ]);
+    const token = __rendererTestHooks.bulkDeletionConfirmation(
+      "workspace-a",
+      [first, second],
+      {},
+      revisions,
+    );
+
+    expect(
+      __rendererTestHooks.bulkDeletionConfirmationMatches(
+        token,
+        "workspace-a",
+        [first, second],
+        {},
+        revisions,
+      ),
+    ).toBe(true);
+    expect(
+      __rendererTestHooks.bulkDeletionConfirmationMatches(
+        token,
+        "workspace-a",
+        [first],
+        {},
+        revisions,
+      ),
+    ).toBe(false);
+  });
+
+  it("excludes attached, resuming, and busy files from bulk candidates", () => {
+    const offline = savedSession("offline", "/sessions/offline.jsonl");
+    const resumingOffline = {
+      ...offline,
+      id: "resuming",
+      sessionFile: "/sessions/resuming.jsonl",
+      isResuming: true,
+      status: "reconnecting" as const,
+    };
+    const busyOffline = {
+      ...offline,
+      id: "busy-offline",
+      sessionFile: "/sessions/busy.jsonl",
+      status: "working" as const,
+    };
+    const idleAttached = {
+      ...savedSession("attached", "/sessions/attached.jsonl"),
+      runtimeBacked: true,
+      resumeBacked: false,
+      status: "idle",
+    };
+    const busyAttached = { ...idleAttached, id: "busy", status: "working" };
+    // Refresh can briefly retain a detached saved row beside its attached
+    // runtime. File identity, not the stale row's state, remains authoritative.
+    const staleIdleSavedRow = {
+      ...offline,
+      id: "stale-idle-saved-row",
+      sessionFile: idleAttached.sessionFile,
+    };
+
+    expect(
+      __rendererTestHooks.savedSessionsForProject(
+        [
+          offline,
+          resumingOffline,
+          busyOffline,
+          staleIdleSavedRow,
+          idleAttached,
+          busyAttached,
+        ],
+        "workspace-a",
+      ),
+    ).toEqual([offline]);
+  });
+});
+
 describe("renderer attachment actions", () => {
   it("deduplicates dropped and picked attachments by displayed file identity", () => {
     const existing = [
@@ -4394,6 +4584,8 @@ describe("renderer session actions", () => {
       attachedCurrentProject,
     ] as any;
 
+    // Only offline saved rows are bulk-delete candidates; folder identity
+    // still has no role in deciding their workspace ownership.
     expect(
       __rendererTestHooks.savedSessionsForProject(sessions, "workspace-a"),
     ).toEqual([currentSaved]);
@@ -4401,7 +4593,7 @@ describe("renderer session actions", () => {
       __rendererTestHooks
         .removeSavedSessionsForProject(sessions, "workspace-a")
         .map((session: any) => session.id),
-    ).toEqual(["other-project-saved", "attached-current"]);
+    ).toEqual(["other-project-saved"]);
   });
 
   it("preserves hidden runtimes and typed drafts while refreshing another workspace", () => {

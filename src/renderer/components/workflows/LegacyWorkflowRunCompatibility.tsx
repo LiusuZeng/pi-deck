@@ -4,6 +4,7 @@ import type {
   WorkflowStepRun,
   WorkflowTransitionRun,
 } from "../../../shared/workflowSchemas.js";
+import type { WorkflowShutdownStatus } from "../../../shared/types.js";
 import { workflowRunStatusLabel } from "../../workflows/workflowViewModels.js";
 
 /**
@@ -15,6 +16,8 @@ export function LegacyWorkflowRunCompatibility(props: {
   run: WorkflowRun;
   onBack(): void;
   onStop(): Promise<void> | void;
+  shutdownStatus?: WorkflowShutdownStatus | undefined;
+  onRetryShutdown?(): Promise<void> | void;
   onRetryStep(step: WorkflowStepRun): Promise<void> | void;
   onRetryCondition(transition: WorkflowTransitionRun): Promise<void> | void;
   onOverrideCondition(
@@ -40,7 +43,13 @@ export function LegacyWorkflowRunCompatibility(props: {
     try {
       await action();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      const message =
+        cause instanceof Error
+          ? cause.message
+          : typeof cause === "string"
+            ? cause
+            : "The workflow request was rejected.";
+      setError(message.trim() || "The workflow request was rejected.");
     } finally {
       mutationInFlight.current = false;
       setBusy(undefined);
@@ -83,6 +92,26 @@ export function LegacyWorkflowRunCompatibility(props: {
           ) : null}
         </div>
       </header>
+      {props.shutdownStatus?.status === "shutdown_pending" ? (
+        <section className="workflow-shutdown-diagnostic" role="status">
+          <p>
+            Runtime shutdown is still pending for{" "}
+            {props.shutdownStatus.pendingRuntimeCount} child
+            {props.shutdownStatus.pendingRuntimeCount === 1 ? "" : "ren"}. The
+            saved workflow result will not change and work will not replay.
+          </p>
+          <button
+            type="button"
+            className="workflow-secondary-button"
+            disabled={disabled}
+            onClick={() =>
+              void perform("retry-shutdown", () => props.onRetryShutdown?.())
+            }
+          >
+            Retry shutdown
+          </button>
+        </section>
+      ) : null}
       {error ? (
         <p className="workflow-error" role="alert">
           {error}

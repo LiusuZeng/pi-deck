@@ -255,6 +255,21 @@ export const canonicalWorkflowHumanAnswerRequestSchema =
     })
     .strict();
 
+/** Ephemeral cleanup state; never persisted in a workflow run envelope. */
+export const workflowShutdownStatusRequestSchema = z
+  .object({ runId: z.string().uuid() })
+  .strict();
+export const workflowShutdownStatusSchema = z
+  .object({
+    runId: z.string().uuid(),
+    status: z.enum(["idle", "shutdown_pending"]),
+    pendingRuntimeCount: z.number().int().nonnegative(),
+  })
+  .strict();
+export type WorkflowShutdownStatus = z.infer<
+  typeof workflowShutdownStatusSchema
+>;
+
 /** A static execution of a node. Repetition creates separate occurrences. */
 export const nodeOccurrenceSchema = z.discriminatedUnion("role", [
   z
@@ -696,12 +711,23 @@ export const workflowGraphEventSchema = z
   })
   .strict();
 export type WorkflowGraphEvent = z.infer<typeof workflowGraphEventSchema>;
-export const canonicalWorkflowEventSchema = z
-  .object({
-    type: z.literal("workflow_occurrence_run_updated"),
-    run: workflowRunEnvelopeSchema,
-  })
-  .strict();
+export const canonicalWorkflowEventSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("workflow_occurrence_run_updated"),
+      run: workflowRunEnvelopeSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("workflow_shutdown_status_changed"),
+      workspaceId: workspaceIdSchema,
+      runId: workflowIdSchema,
+      status: z.enum(["idle", "shutdown_pending"]),
+      pendingRuntimeCount: z.number().int().nonnegative(),
+    })
+    .strict(),
+]);
 export type CanonicalWorkflowEvent = z.infer<
   typeof canonicalWorkflowEventSchema
 >;
