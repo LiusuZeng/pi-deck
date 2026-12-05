@@ -125,6 +125,14 @@ export class SavedAnswerService {
           ),
         );
       }
+      // Older attempts predate the manual-text identity. A recovery above can
+      // still prove their already committed historical revision, but absent
+      // that evidence a retry must not bind freshly supplied text to them.
+      if (attempt.contentSha256 === undefined) {
+        throw new Error(
+          "Legacy saved-answer request has no content identity and no recoverable publication evidence.",
+        );
+      }
 
       await this.writeIdempotentSource(sourcePath, input.content);
       try {

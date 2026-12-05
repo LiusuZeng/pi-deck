@@ -41,6 +41,43 @@ function serviceWithStoreHooks(home: string, hooks: OutputLibraryStoreHooks) {
   return service;
 }
 
+async function installLegacyAttemptFixture(
+  home: string,
+  attemptId: string,
+  fixture: "old-attempt-saved-historic" | "old-attempt-preparing",
+): Promise<Record<string, unknown>> {
+  const attemptPath = path.join(
+    home,
+    "saved-answers",
+    ".staging",
+    attemptId,
+    "attempt.json",
+  );
+  const current = JSON.parse(await fs.readFile(attemptPath, "utf8")) as Record<
+    string,
+    unknown
+  >;
+  const historic = JSON.parse(
+    await fs.readFile(
+      new URL(`./fixtures/${fixture}/attempt.json`, import.meta.url),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  const legacy = {
+    ...historic,
+    attemptId: current.attemptId,
+    workspaceId: current.workspaceId,
+    source: current.source,
+    target: current.target,
+    createdAtMs: current.createdAtMs,
+    ...(historic.state === "saved" && current.receipt !== undefined
+      ? { receipt: current.receipt }
+      : {}),
+  };
+  await fs.writeFile(attemptPath, `${JSON.stringify(legacy)}\n`);
+  return legacy;
+}
+
 function saveInput(
   overrides: Partial<Parameters<SavedAnswerService["save"]>[0]> = {},
 ) {
@@ -295,15 +332,139 @@ describe("SavedAnswerService", () => {
   it("rejects a same request id with different manual text", async () => {
     const { service } = await fixture();
     const input = saveInput();
-    await service.save(input);
+    const saved = await service.save(input);
 
     await expect(
       service.save({ ...input, content: "Different text." }),
     ).rejects.toThrow("Output attempt identity is already in use.");
+    await expect(
+      service.read(input.workspaceId, saved.outputId),
+    ).resolves.toMatchObject({
+      revisionCount: 1,
+      content: input.content,
+    });
   });
 
-  it("retains durable bytes when manual source cleanup fails and retries its receipt", async () => {
+  it("replays a hashless historic receipt without binding retry text", async () => {
     const { home, service } = await fixture();
+    const input = saveInput();
+    const saved = await service.save(input);
+    const legacy = await installLegacyAttemptFixture(
+      home,
+      input.requestId,
+      "old-attempt-saved-historic",
+    );
+    expect(legacy).not.toHaveProperty("contentSha256");
+
+    const replay = await service.save({
+      ...input,
+      content: "New retry text must not replace the historical answer.",
+    });
+
+    expect(replay).toMatchObject(saved);
+    await expect(
+      service.read(input.workspaceId, saved.outputId),
+    ).resolves.toMatchObject({
+      revisionCount: 1,
+      content: input.content,
+    });
+    await expect(
+      fs.readFile(
+        path.join(
+          home,
+          "saved-answers",
+          ".staging",
+          input.requestId,
+          "attempt.json",
+        ),
+        "utf8",
+      ),
+    ).resolves.not.toContain("contentSha256");
+  });
+
+  it("recovers a hashless historic preparing attempt only from committed evidence", async () => {
+    const { home, service } = await fixture();
+    const input = saveInput();
+    const crashing = serviceWithStoreHooks(home, {
+      afterCommitBeforeReceipt: () => {
+        throw new Error("receipt boundary");
+      },
+    });
+
+    await expect(crashing.save(input)).rejects.toThrow("receipt boundary");
+    const legacy = await installLegacyAttemptFixture(
+      home,
+      input.requestId,
+      "old-attempt-preparing",
+    );
+    expect(legacy).not.toHaveProperty("contentSha256");
+    const [outputId] = await fs.readdir(
+      path.join(home, "saved-answers", "outputs"),
+    );
+    const original = JSON.parse(
+      await fs.readFile(
+        path.join(home, "saved-answers", "outputs", outputId!, "output.json"),
+        "utf8",
+      ),
+    ) as { currentRevisionId: string };
+
+    const replay = await service.save({
+      ...input,
+      content: "New retry text must not replace proven historical bytes.",
+    });
+
+    expect(replay).toMatchObject({
+      outputId,
+      revisionId: original.currentRevisionId,
+      displayNumber: 1,
+    });
+    await expect(
+      service.read(input.workspaceId, outputId!),
+    ).resolves.toMatchObject({
+      revisionCount: 1,
+      content: input.content,
+    });
+  });
+
+  it("fails closed for a hashless historic preparing attempt without evidence", async () => {
+    const { home, service } = await fixture();
+    const input = saveInput();
+    const interrupted = serviceWithStoreHooks(home, {
+      afterStagingBeforeLock: () => {
+        throw new Error("before publication");
+      },
+    });
+
+    await expect(interrupted.save(input)).rejects.toThrow("before publication");
+    const legacy = await installLegacyAttemptFixture(
+      home,
+      input.requestId,
+      "old-attempt-preparing",
+    );
+    expect(legacy).not.toHaveProperty("contentSha256");
+
+    await expect(
+      service.save({ ...input, content: "Unverified replacement text." }),
+    ).rejects.toThrow(
+      "Legacy saved-answer request has no content identity and no recoverable publication evidence.",
+    );
+    await expect(
+      fs.readdir(path.join(home, "saved-answers", "outputs")),
+    ).resolves.toEqual([]);
+    await expect(
+      fs.access(
+        path.join(
+          home,
+          "saved-answers",
+          ".manual-inputs",
+          `${input.requestId}.md`,
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("retains durable bytes across an interleaved two-service cleanup failure", async () => {
+    const { home } = await fixture();
     const input = saveInput();
     const sourcePath = path.join(
       home,
@@ -311,87 +472,77 @@ describe("SavedAnswerService", () => {
       ".manual-inputs",
       `${input.requestId}.md`,
     );
+    const cleanupEntered = deferred();
+    const releaseCleanup = deferred();
+    const secondBlockedOnAttempt = deferred();
+    const first = new SavedAnswerService(home);
+    const second = serviceWithStoreHooks(home, {
+      onAttemptLockContended: (attemptId) => {
+        if (attemptId === input.requestId) secondBlockedOnAttempt.resolve();
+      },
+    });
     const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
     let cleanupFailed = false;
     vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
       if (!cleanupFailed && target === sourcePath) {
         cleanupFailed = true;
+        cleanupEntered.resolve();
+        await releaseCleanup.promise;
         throw new Error("manual source cleanup failed");
       }
       await actualFs.rm(target, options);
     });
     try {
-      await expect(service.save(input)).rejects.toThrow(
-        "manual source cleanup failed",
+      const firstSave = first.save(input);
+      await cleanupEntered.promise;
+      await expect(fs.readFile(sourcePath, "utf8")).resolves.toBe(
+        input.content,
       );
+      const replaySave = second.save(input);
+      await secondBlockedOnAttempt.promise;
+      releaseCleanup.resolve();
+
+      await expect(firstSave).rejects.toThrow("manual source cleanup failed");
+      const replay = await replaySave;
+      expect(cleanupFailed).toBe(true);
+      await expect(
+        fs.readdir(path.join(home, "saved-answers", "outputs")),
+      ).resolves.toEqual([replay.outputId]);
+      await expect(
+        second.read(input.workspaceId, replay.outputId),
+      ).resolves.toMatchObject({
+        revisionCount: 1,
+        selectedRevisionId: replay.revisionId,
+        content: input.content,
+      });
+      await expect(
+        fs.readdir(path.join(home, "saved-answers", ".manual-inputs")),
+      ).resolves.toEqual([]);
+      expect(
+        JSON.parse(
+          await fs.readFile(
+            path.join(
+              home,
+              "saved-answers",
+              ".staging",
+              input.requestId,
+              "attempt.json",
+            ),
+            "utf8",
+          ),
+        ),
+      ).toMatchObject({
+        state: "saved",
+        receipt: {
+          outputId: replay.outputId,
+          revisionId: replay.revisionId,
+          displayNumber: 1,
+        },
+      });
     } finally {
+      releaseCleanup.resolve();
       vi.restoreAllMocks();
     }
-    expect(cleanupFailed).toBe(true);
-    await expect(fs.readFile(sourcePath, "utf8")).resolves.toBe(input.content);
-
-    const [outputId] = await fs.readdir(
-      path.join(home, "saved-answers", "outputs"),
-    );
-    expect(outputId).toBeDefined();
-    const original = JSON.parse(
-      await fs.readFile(
-        path.join(home, "saved-answers", "outputs", outputId!, "output.json"),
-        "utf8",
-      ),
-    ) as { currentRevisionId: string };
-    await expect(
-      fs.readFile(
-        path.join(
-          home,
-          "saved-answers",
-          "outputs",
-          outputId!,
-          "revisions",
-          original.currentRevisionId,
-          "files",
-          "answer.md",
-        ),
-        "utf8",
-      ),
-    ).resolves.toBe(input.content);
-
-    const later = await service.save(
-      saveInput({
-        workspaceId: input.workspaceId,
-        content: "A later saved answer revision.",
-        target: {
-          outputId: outputId!,
-          expectedRevisionId: original.currentRevisionId,
-        },
-      }),
-    );
-    const replay = await service.save(input);
-
-    expect(replay).toMatchObject({
-      outputId,
-      revisionId: original.currentRevisionId,
-      displayNumber: 1,
-    });
-    expect(later.revisionId).not.toBe(replay.revisionId);
-    await expect(fs.access(sourcePath)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    await expect(
-      fs.readFile(
-        path.join(
-          home,
-          "saved-answers",
-          "outputs",
-          outputId!,
-          "revisions",
-          replay.revisionId,
-          "files",
-          "answer.md",
-        ),
-        "utf8",
-      ),
-    ).resolves.toBe(input.content);
   });
 
   it("replays a normal receipt as its acknowledged revision after head advancement", async () => {

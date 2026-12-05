@@ -125,7 +125,18 @@ export class OutputLibraryStore {
             existing.workspaceId !== input.workspaceId ||
             existing.source.kind !== input.source.kind ||
             existing.source.runtimeId !== input.source.runtimeId ||
-            existing.contentSha256 !== input.contentSha256 ||
+            // New manual saves carry a content identity and must match it
+            // exactly. Historical attempt records predate that identity: only
+            // their durable receipt or existing publication evidence may decide
+            // a retry, never the retry's newly supplied text.
+            !(
+              existing.contentSha256 === input.contentSha256 ||
+              (existing.contentSha256 === undefined &&
+                input.contentSha256 !== undefined &&
+                (existing.state === "preparing" ||
+                  (existing.state === "saved" &&
+                    existing.receipt !== undefined)))
+            ) ||
             !targetMatches
           ) {
             throw new Error("Output attempt identity is already in use.");
