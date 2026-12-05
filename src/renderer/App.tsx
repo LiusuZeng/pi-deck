@@ -4888,13 +4888,41 @@ export function App(): ReactElement {
     return outcome;
   }
 
-  async function handleSelectSession(sessionId: string): Promise<void> {
+  async function handleSelectSession(
+    selection:
+      | string
+      | Pick<SessionViewModel, "id" | "workspaceId" | "sessionFile">,
+  ): Promise<void> {
+    const source = typeof selection === "string" ? undefined : selection;
+    const requestedSessionId =
+      typeof selection === "string" ? selection : selection.id;
+    // A rendered sidebar button can outlive a synchronous runtime-identity
+    // adoption until React commits the replacement row. Bind a stale button
+    // to its owner and canonical saved file: an ID reused by another workspace
+    // is not its replacement, and a removed source has no route.
+    const direct = sessionsRef.current.find(
+      (item) => item.id === requestedSessionId,
+    );
+    const session =
+      source === undefined
+        ? direct
+        : direct?.workspaceId === source.workspaceId &&
+            direct.sessionFile === source.sessionFile
+          ? direct
+          : source.sessionFile === undefined
+            ? undefined
+            : sessionsRef.current.find(
+                (item) =>
+                  item.workspaceId === source.workspaceId &&
+                  item.sessionFile === source.sessionFile,
+              );
+    if (source !== undefined && session === undefined) return;
+    const sessionId = session?.id ?? requestedSessionId;
     const generation = beginNavigation();
     lastOpenedActivityItemId.current = undefined;
     // Capture the route before workspace activation. A cross-workspace sidebar
     // click changes execution context, but it must not rewrite the Work surface
     // the user came from.
-    const session = sessionsRef.current.find((item) => item.id === sessionId);
     const navigation = planSessionWorkspaceNavigation({
       generation,
       primaryView,
@@ -11734,7 +11762,9 @@ function SessionSidebar(props: {
   composerDrafts: ComposerDraftsBySession;
   primaryView: PrimaryView;
   activityTotalCount: number;
-  onSelect(sessionId: string): void;
+  onSelect(
+    session: Pick<SessionViewModel, "id" | "workspaceId" | "sessionFile">,
+  ): void;
   onOpenActivity(): void;
   onOpenSavedAnswers(): void;
   onOpenWorkflows(): void;
@@ -11875,7 +11905,7 @@ function SessionSidebar(props: {
           className={`session-item ${session.id === props.selectedSessionId ? "active" : ""}`}
           aria-label={`Session: ${session.title}`}
           aria-description={savedSessionTimeDescription(session)}
-          onClick={() => props.onSelect(session.id)}
+          onClick={() => props.onSelect(session)}
         >
           <StateIndicator session={session} />
           <span className="session-copy">
@@ -12115,7 +12145,7 @@ function SessionSidebar(props: {
               key={session.id}
               aria-label={`Active work in ${session.project}: ${session.title}`}
               title={`Open background work from ${session.project}`}
-              onClick={() => props.onSelect(session.id)}
+              onClick={() => props.onSelect(session)}
             >
               <StateIndicator session={session} />
               <span className="session-copy">

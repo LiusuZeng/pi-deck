@@ -16,6 +16,11 @@ type Deferred<T> = {
 
 type SessionListResult = { sessions: unknown[] };
 
+type ApiOptions = {
+  cachedSessions?: unknown[];
+  onGetSnapshot?: () => void;
+};
+
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
   return {
@@ -60,6 +65,21 @@ const staleStartupSessions: SessionListResult = {
     },
   ],
 };
+const cachedSession = {
+  id: "cached-native-session",
+  sessionFile: "/tmp/cached-native-session.jsonl",
+  title: "Cached saved session",
+  updatedAtMs: 1,
+  messageCount: 1,
+};
+const attachedSession: SessionListResult = {
+  sessions: [
+    {
+      ...cachedSession,
+      attachedRuntimeId: "attached-runtime-session",
+    },
+  ],
+};
 
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
@@ -80,7 +100,10 @@ async function flushFrame(): Promise<void> {
   });
 }
 
-function installApi(scans: Deferred<SessionListResult>[]) {
+function installApi(
+  scans: Deferred<SessionListResult>[],
+  options: ApiOptions = {},
+) {
   const api = {
     app: {
       getBootstrapState: vi.fn().mockResolvedValue({
@@ -110,10 +133,29 @@ function installApi(scans: Deferred<SessionListResult>[]) {
         projects: [project],
         workspace: workspaceA,
         workspaces,
-        cachedSessions: [],
+        cachedSessions: options.cachedSessions ?? [],
       }),
     },
     chat: {
+      getSnapshot: vi.fn().mockImplementation(async ({ runtimeId }) => {
+        options.onGetSnapshot?.();
+        return {
+          runtimeId,
+          backendMode: "real",
+          state: { isStreaming: false },
+          messages: [
+            {
+              role: "assistant",
+              content: "Recovered attached transcript",
+            },
+          ],
+        };
+      }),
+      getRuntimeStatus: vi.fn().mockImplementation(async ({ runtimeId }) => ({
+        runtimeId,
+        backendMode: "real",
+        state: { isAgentActive: false },
+      })),
       listModels: vi.fn().mockResolvedValue(emptyModels),
       listSessions: vi.fn(() => {
         const scan = deferred<SessionListResult>();
@@ -123,6 +165,14 @@ function installApi(scans: Deferred<SessionListResult>[]) {
       onEvent: vi.fn(() => () => undefined),
     },
     multitask: {
+      getMode: vi.fn().mockResolvedValue({
+        runtimeId: "attached-runtime-session",
+        mode: "sequential",
+        settings: {},
+        activeCount: 0,
+        activeLimit: 10,
+        tasks: [],
+      }),
       onState: vi.fn(() => () => undefined),
     },
     workflows: {
@@ -153,7 +203,10 @@ function installApi(scans: Deferred<SessionListResult>[]) {
   return api;
 }
 
-async function renderApp(scans: Deferred<SessionListResult>[]) {
+async function renderApp(
+  scans: Deferred<SessionListResult>[],
+  options: ApiOptions = {},
+) {
   frames = [];
   vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
     frames.push(callback);
@@ -165,7 +218,7 @@ async function renderApp(scans: Deferred<SessionListResult>[]) {
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
   }));
-  installApi(scans);
+  const api = installApi(scans, options);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -176,6 +229,7 @@ async function renderApp(scans: Deferred<SessionListResult>[]) {
   await flushMicrotasks();
   await flushFrame();
   await flushFrame();
+  return api;
 }
 
 async function selectWorkspaceB(): Promise<void> {
@@ -227,6 +281,88 @@ describe("App Work discovery ownership", () => {
     });
     expect(container?.textContent).not.toContain("Loading Work…");
     expect(container?.textContent).toContain("No work yet");
+  });
+
+  it("routes a stale cached sidebar button to its adopted runtime", async () => {
+    const scans: Deferred<SessionListResult>[] = [];
+    let staleCachedButton: HTMLButtonElement | undefined;
+    let clickedStaleButton = false;
+    const api = await renderApp(scans, {
+      cachedSessions: [cachedSession],
+      onGetSnapshot: () => {
+        if (clickedStaleButton) return;
+        clickedStaleButton = true;
+        staleCachedButton?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true }),
+        );
+      },
+    });
+    staleCachedButton =
+      container?.querySelector<HTMLButtonElement>(
+        '[aria-label="Session: Cached saved session"]',
+      ) ?? undefined;
+    expect(staleCachedButton).toBeDefined();
+    expect(scans).toHaveLength(2);
+
+    await act(async () => {
+      scans[0]?.resolve(attachedSession);
+      scans[1]?.resolve(emptySessions);
+      for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    });
+
+    expect(api.chat.getSnapshot).toHaveBeenCalledWith({
+      runtimeId: "attached-runtime-session",
+    });
+    expect(
+      container?.querySelector('[data-primary-view="session"]'),
+    ).not.toBeNull();
+    expect(container?.textContent).toContain("Recovered attached transcript");
+    expect(container?.textContent).not.toContain("Untitled new session");
+  });
+
+  it("does not route a stale cached button when its owner no longer has the row", async () => {
+    const scans: Deferred<SessionListResult>[] = [];
+    let staleCachedButton: HTMLButtonElement | undefined;
+    let clickedStaleButton = false;
+    let staleButtonWasConnected = false;
+    const api = await renderApp(scans, {
+      cachedSessions: [cachedSession],
+      onGetSnapshot: () => {
+        if (clickedStaleButton) return;
+        clickedStaleButton = true;
+        staleButtonWasConnected = staleCachedButton?.isConnected === true;
+        staleCachedButton?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true }),
+        );
+      },
+    });
+    staleCachedButton =
+      container?.querySelector<HTMLButtonElement>(
+        '[aria-label="Session: Cached saved session"]',
+      ) ?? undefined;
+
+    await act(async () => {
+      scans[0]?.resolve(emptySessions);
+      scans[1]?.resolve({
+        sessions: [
+          {
+            ...cachedSession,
+            id: "foreign-native-session",
+            attachedRuntimeId: "foreign-workspace-runtime",
+          },
+        ],
+      });
+      for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    });
+
+    expect(clickedStaleButton).toBe(true);
+    expect(staleButtonWasConnected).toBe(true);
+    expect(api.chat.getSnapshot).toHaveBeenCalledWith({
+      runtimeId: "foreign-workspace-runtime",
+    });
+    expect(
+      container?.querySelector('[data-primary-view="work"]'),
+    ).not.toBeNull();
   });
 
   it("does not let a deferred scan update an unmounted renderer", async () => {
