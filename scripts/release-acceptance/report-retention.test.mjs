@@ -75,10 +75,10 @@ test("sequential real-reporter runs retain both stages without modifying earlier
       assert.equal(config.outputDir, `../test-results/${stage}`);
       assert.equal(
         config.reporter[1][1].outputFolder,
-        `playwright-report/${stage}`,
+        `../playwright-report/${stage}`,
       );
       // Match the real repo layout: config/specs under e2e/, cwd at repo root.
-      // outputDir resolves from configDir; HTML outputFolder resolves from cwd.
+      // Both outputDir and HTML outputFolder resolve from configDir.
       // No configuration overrides, application, browser or Pi are involved.
       const configFile = path.join(configDir, "playwright.config.cjs");
       fs.writeFileSync(

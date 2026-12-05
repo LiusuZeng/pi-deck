@@ -18,7 +18,7 @@ export default defineConfig({
     ["list"],
     [
       "html",
-      { open: "never", outputFolder: `playwright-report/${reportStage}` },
+      { open: "never", outputFolder: `../playwright-report/${reportStage}` },
     ],
   ],
   use: {
