@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   assertCurrentContracts,
+  assertExecutionReport,
   commandFor,
   mapPaths,
   parseArgs,
@@ -102,6 +111,122 @@ test("strict arguments reject implicit, option-like, duplicate, and relative inp
     ["plan", "--base", "a", "--candidate", "b", "--evidence", "results"],
   ])
     assert.throws(() => parseArgs(argv));
+});
+
+test("execution evidence checks actual Vitest report identities and selected passing cases", () => {
+  const item = selectedPlan({
+    changed: ["src/main/forkCleanupJournal.ts"],
+    explicitRisks: [],
+  }).tests[0];
+  const report = path.join(
+    mkdtempSync(path.join(tmpdir(), "rehearsal-vitest-")),
+    "report.json",
+  );
+  const [command, args] = commandFor(item, "run", report);
+  const result = spawnSync(command, args, {
+    env: offline,
+    cwd: path.resolve(fileURLToPath(new URL("../..", import.meta.url))),
+    encoding: "utf8",
+    timeout: 45_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const text = readFileSync(report, "utf8");
+  assert.equal(assertExecutionReport(item, text).length, 12);
+  for (const mutate of [
+    (r) => {
+      r.testResults = [];
+    },
+    (r) => {
+      r.success = false;
+    },
+    (r) => {
+      r.testResults[0].assertionResults.pop();
+    },
+    (r) => {
+      r.testResults[0].assertionResults[0].status = "pending";
+    },
+    (r) => {
+      r.testResults[0].assertionResults[0].fullName = "wrong identity";
+    },
+    (r) => {
+      r.testResults[0].assertionResults.push(
+        r.testResults[0].assertionResults[0],
+      );
+    },
+  ]) {
+    const broken = JSON.parse(text);
+    mutate(broken);
+    assert.throws(() => assertExecutionReport(item, JSON.stringify(broken)));
+  }
+  assert.throws(
+    () => assertExecutionReport(item, "not json"),
+    /report was invalid/,
+  );
+});
+
+test("actual browser-free Playwright execution report passes; empty, failed, skipped, retried and mismatched evidence fails", () => {
+  const root = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
+  const fixture = realpathSync(
+    mkdtempSync(path.join(tmpdir(), "rehearsal-playwright-")),
+  );
+  const module = pathToFileURL(
+    path.join(root, "node_modules/@playwright/test/index.mjs"),
+  ).href;
+  writeFileSync(
+    path.join(fixture, "contract.spec.mjs"),
+    `import {test} from ${JSON.stringify(module)}; test('report contract', () => {});\n`,
+  );
+  const config = path.join(fixture, "playwright.config.mjs");
+  writeFileSync(
+    config,
+    `export default {testDir:${JSON.stringify(fixture)},testMatch:'contract.spec.mjs',workers:1,retries:0,reporter:'json',outputDir:${JSON.stringify(path.join(fixture, "results"))}};\n`,
+  );
+  const result = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "node_modules/@playwright/test/cli.js"),
+      "test",
+      "-c",
+      config,
+    ],
+    { env: offline, cwd: fixture, encoding: "utf8", timeout: 45_000 },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const item = {
+    kind: "playwright",
+    file: "e2e/contract.spec.mjs",
+    titles: ["report contract"],
+  };
+  assert.deepEqual(assertExecutionReport(item, result.stdout), [
+    "e2e/contract.spec.mjs :: report contract",
+  ]);
+  for (const mutate of [
+    (r) => {
+      r.suites = [];
+    },
+    (r) => {
+      r.stats.unexpected = 1;
+    },
+    (r) => {
+      r.stats.skipped = 1;
+    },
+    (r) => {
+      r.suites[0].specs[0].file = "wrong.spec.mjs";
+    },
+    (r) => {
+      r.suites[0].specs[0].tests[0].results[0].retry = 1;
+    },
+    (r) => {
+      r.suites[0].specs[0].tests[0].results[0].status = "skipped";
+    },
+    (r) => {
+      r.suites[0].specs.push(r.suites[0].specs[0]);
+    },
+  ]) {
+    const broken = JSON.parse(result.stdout);
+    mutate(broken);
+    assert.throws(() => assertExecutionReport(item, JSON.stringify(broken)));
+  }
 });
 
 test("empty plans fail closed", () => {

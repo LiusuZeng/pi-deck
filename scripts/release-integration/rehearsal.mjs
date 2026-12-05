@@ -327,6 +327,101 @@ export function validateDiscovery(tests, env) {
     assertDiscovery(test, commandResult(commandFor(test, "list"), env)),
   );
 }
+export function assertExecutionReport(test, text) {
+  let report;
+  try {
+    report = JSON.parse(text);
+  } catch {
+    fail(`machine-readable ${test.kind} execution report was invalid`);
+  }
+  const expected = test.titles
+    .map((title) => `${test.file} :: ${title}`)
+    .sort();
+  if (!expected.length) fail("execution report has no expected identities");
+  const actual = [];
+  if (test.kind === "vitest") {
+    if (
+      report.success !== true ||
+      report.numFailedTests !== 0 ||
+      report.numFailedTestSuites !== 0 ||
+      report.numPassedTests !== expected.length ||
+      !Array.isArray(report.testResults) ||
+      report.testResults.length !== 1
+    )
+      fail("Vitest execution report is incomplete or failed");
+    for (const suite of report.testResults) {
+      if (
+        relativeFile(suite.name) !== test.file ||
+        suite.status !== "passed" ||
+        !Array.isArray(suite.assertionResults)
+      )
+        fail("Vitest execution suite identity/status mismatch");
+      for (const result of suite.assertionResults) {
+        const identity = `${test.file} :: ${result.fullName}`;
+        if (!expected.includes(identity)) {
+          // Vitest reports unselected cases as pending when using -t.
+          if (!["pending", "todo"].includes(result.status))
+            fail("unexpected executed Vitest identity");
+          continue;
+        }
+        if (
+          result.status !== "passed" ||
+          !Array.isArray(result.failureMessages) ||
+          result.failureMessages.length
+        )
+          fail("selected Vitest case did not pass");
+        actual.push(identity);
+      }
+    }
+  } else {
+    if (
+      !Array.isArray(report.errors) ||
+      report.errors.length ||
+      report.stats?.expected !== expected.length ||
+      report.stats.unexpected !== 0 ||
+      report.stats.flaky !== 0 ||
+      report.stats.skipped !== 0 ||
+      !Array.isArray(report.suites)
+    )
+      fail("Playwright execution report is incomplete or failed");
+    const visit = (suites) => {
+      for (const suite of suites) {
+        if (!Array.isArray(suite.specs))
+          fail("Playwright execution suite is malformed");
+        for (const spec of suite.specs) {
+          const file = path.posix.join("e2e", spec.file.replaceAll("\\", "/"));
+          if (
+            spec.ok !== true ||
+            !Array.isArray(spec.tests) ||
+            spec.tests.length !== 1
+          )
+            fail("Playwright execution specification is incomplete");
+          const testResult = spec.tests[0];
+          const results = testResult.results;
+          if (
+            testResult.expectedStatus !== "passed" ||
+            testResult.status !== "expected" ||
+            !Array.isArray(results) ||
+            results.length !== 1 ||
+            results[0].status !== "passed" ||
+            results[0].retry !== 0 ||
+            !Array.isArray(results[0].errors) ||
+            results[0].errors.length
+          )
+            fail("selected Playwright case did not pass exactly once");
+          actual.push(`${file} :: ${spec.title}`);
+        }
+        if (suite.suites) visit(suite.suites);
+      }
+    };
+    visit(report.suites);
+  }
+  if (JSON.stringify(actual.sort()) !== JSON.stringify(expected))
+    fail(
+      `execution report did not return exactly expected identities for ${test.file}`,
+    );
+  return actual;
+}
 function recordCommand(record, evidence, label, result) {
   const number = String(record.commands.length + 1).padStart(2, "0");
   const receipt = {
@@ -420,7 +515,11 @@ function assertUnchanged(identity) {
       "HEAD/tree or relevant tracked, dirty, or untracked source inputs changed during rehearsal",
     );
 }
-export function execute(prepared, evidenceBase) {
+export function execute(
+  prepared,
+  evidenceBase,
+  { discoveryOnly = false } = {},
+) {
   if (prepared.identity.candidate !== prepared.identity.head)
     fail(
       "execute requires --candidate to resolve to current HEAD; it will not run another ref",
@@ -435,51 +534,73 @@ export function execute(prepared, evidenceBase) {
     kind: "diagnostic-pre-freeze-rehearsal-not-release-evidence",
     source: prepared.identity,
     plan: prepared.plan,
+    mode: discoveryOnly ? "list" : "execute",
+    startedAt: new Date().toISOString(),
     commands: [],
   };
   safeWrite(
     path.join(evidence, "record.json"),
     JSON.stringify(record, null, 2),
   );
-  record.discovery = [];
-  for (const test of prepared.plan.tests) {
-    assertUnchanged(prepared.identity);
-    const label = `discovery-${test.kind}-${sha(`${test.file}:${test.titles.join("|")}`).slice(0, 12)}`;
-    const result = commandResult(commandFor(test, "list"), env);
-    const receipt = recordCommand(record, evidence, label, result);
-    receipt.report = `${label}.json`;
-    safeWrite(path.join(evidence, receipt.report), result.stdout);
-    record.discovery.push(...assertDiscovery(test, result));
-    safeWrite(
-      path.join(evidence, "record.json"),
-      JSON.stringify(record, null, 2),
-    );
-    assertUnchanged(prepared.identity);
-  }
-  if (prepared.plan.tests.some((test) => test.kind === "playwright"))
-    for (const [label, command] of [
-      ["build", npmCommand("run", "build")],
-      ["check-built", npmCommand("run", "check:built")],
-    ]) {
-      const result = commandResult(command, env);
-      recordCommand(record, evidence, label, result);
-      assertResult(result, label);
+  try {
+    record.discovery = [];
+    for (const test of prepared.plan.tests) {
+      assertUnchanged(prepared.identity);
+      const label = `discovery-${test.kind}-${sha(`${test.file}:${test.titles.join("|")}`).slice(0, 12)}`;
+      const result = commandResult(commandFor(test, "list"), env);
+      const receipt = recordCommand(record, evidence, label, result);
+      receipt.report = `${label}.json`;
+      safeWrite(path.join(evidence, receipt.report), result.stdout);
+      record.discovery.push(...assertDiscovery(test, result));
+      safeWrite(
+        path.join(evidence, "record.json"),
+        JSON.stringify(record, null, 2),
+      );
       assertUnchanged(prepared.identity);
     }
-  for (const test of prepared.plan.tests) {
-    assertUnchanged(prepared.identity);
-    const label = `${test.kind}-${sha(`${test.file}:${test.titles.join("|")}`).slice(0, 12)}`;
-    const report = path.join(evidence, `${label}.json`);
-    const result = commandResult(commandFor(test, "run", report), env);
-    const receipt = recordCommand(record, evidence, label, result);
-    if (test.kind === "playwright") safeWrite(report, result.stdout);
-    receipt.report = path.basename(report);
+    if (
+      !discoveryOnly &&
+      prepared.plan.tests.some((test) => test.kind === "playwright")
+    )
+      for (const [label, command] of [
+        ["build", npmCommand("run", "build")],
+        ["check-built", npmCommand("run", "check:built")],
+      ]) {
+        const result = commandResult(command, env);
+        recordCommand(record, evidence, label, result);
+        assertResult(result, label);
+        assertUnchanged(prepared.identity);
+      }
+    for (const test of discoveryOnly ? [] : prepared.plan.tests) {
+      assertUnchanged(prepared.identity);
+      const label = `${test.kind}-${sha(`${test.file}:${test.titles.join("|")}`).slice(0, 12)}`;
+      const report = path.join(evidence, `${label}.json`);
+      const result = commandResult(commandFor(test, "run", report), env);
+      const receipt = recordCommand(record, evidence, label, result);
+      if (test.kind === "playwright") safeWrite(report, result.stdout);
+      receipt.report = path.basename(report);
+      safeWrite(
+        path.join(evidence, "record.json"),
+        JSON.stringify(record, null, 2),
+      );
+      assertResult(result, label);
+      receipt.executed = assertExecutionReport(
+        test,
+        readFileSync(report, "utf8"),
+      );
+      assertUnchanged(prepared.identity);
+    }
+    record.outcome = discoveryOnly ? "discovery-passed" : "passed";
+  } catch (error) {
+    record.outcome = "failed";
+    record.failure = error.message;
+    record.finishedAt = new Date().toISOString();
     safeWrite(
       path.join(evidence, "record.json"),
       JSON.stringify(record, null, 2),
     );
-    assertResult(result, label);
-    assertUnchanged(prepared.identity);
+    console.error(`failed diagnostic evidence preserved at ${evidence}`);
+    throw error;
   }
   record.finishedAt = new Date().toISOString();
   safeWrite(
@@ -503,7 +624,10 @@ function main() {
       `${test.risk}: ${test.kind} ${test.file} :: ${test.titles.join(" | ")}`,
     );
   console.log(`unmapped=${prepared.plan.unmapped.join(",") || "(none)"}`);
-  if (options.command === "execute") execute(prepared, options.evidence);
+  if (["list", "execute"].includes(options.command))
+    execute(prepared, options.evidence, {
+      discoveryOnly: options.command === "list",
+    });
 }
 if (
   process.argv[1] &&
