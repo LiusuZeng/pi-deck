@@ -323,6 +323,178 @@ describe("AgentWorkflowHome", () => {
     ).toBe(true);
   });
 
+  it("keeps a zero-input unknown outcome locked until runs are inspected", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "unknown" as const,
+      message: "Connection lost.",
+    });
+    const onShowRuns = vi.fn();
+    const props = render({
+      onStart: start,
+      onShowRuns,
+      workspaceId: "workspace-a",
+    });
+
+    await act(async () => button("Start run").click());
+
+    expect(start).toHaveBeenCalledOnce();
+    expect(container?.querySelector('[role="alert"]')?.textContent).toContain(
+      "Connection lost.",
+    );
+    expect(container?.textContent).toContain(
+      "The start may have been accepted. Inspect runs before trying again.",
+    );
+    expect(button("Start run").disabled).toBe(true);
+    expect(button("Inspect runs")).toBeDefined();
+
+    act(() => button("Inspect runs").click());
+    act(() => button("Start run").click());
+    expect(onShowRuns).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+        }),
+      ),
+    );
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(button("Start run").disabled).toBe(false);
+  });
+
+  it("keeps every zero-input unknown workflow locked", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "unknown" as const,
+      message: "Connection lost.",
+    });
+    render({
+      workflows: [workflow, semanticWorkflow],
+      view: "workflows",
+      onStart: start,
+    });
+    const startButtons = () =>
+      [...container!.querySelectorAll<HTMLButtonElement>("button")].filter(
+        (item) => item.textContent?.trim() === "Start run",
+      );
+
+    await act(async () => startButtons()[0].click());
+    expect(startButtons()[0].disabled).toBe(true);
+    expect(startButtons()[1].disabled).toBe(false);
+
+    await act(async () => startButtons()[1].click());
+    act(() => startButtons()[0].click());
+
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(startButtons().every((item) => item.disabled)).toBe(true);
+  });
+
+  it("keeps ordinary zero-input successes retryable without uncertainty UI", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "started" as const,
+      id: run.id,
+      run,
+    });
+    render({ onStart: start });
+
+    await act(async () => button("Start run").click());
+
+    expect(button("Start run").disabled).toBe(false);
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+
+    await act(async () => button("Start run").click());
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps zero-input not-accepted outcomes retryable and scoped", async () => {
+    const start = vi.fn().mockResolvedValue({
+      status: "notAccepted" as const,
+      message: "Workflow is unavailable.",
+    });
+    const props = render({ onStart: start, workspaceId: "workspace-a" });
+
+    await act(async () => button("Start run").click());
+
+    expect(container?.querySelector('[role="alert"]')?.textContent).toContain(
+      "Workflow is unavailable.",
+    );
+    expect(button("Start run").disabled).toBe(false);
+    expect(container?.textContent).not.toContain("Inspect runs");
+    await act(async () => button("Start run").click());
+    expect(start).toHaveBeenCalledTimes(2);
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+        }),
+      ),
+    );
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workflows: [{ ...workflow, revision: 2 }],
+        }),
+      ),
+    );
+    expect(container?.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("ignores zero-input unknown outcomes after workspace or revision changes", async () => {
+    let resolveStart!: (outcome: any) => void;
+    const start = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    const props = render({
+      onStart: start,
+      workspaceId: "workspace-a",
+    });
+    act(() => button("Start run").click());
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...props,
+          workspaceId: "workspace-b",
+        }),
+      ),
+    );
+    await act(async () => {
+      resolveStart({ status: "unknown", message: "Connection lost." });
+      await Promise.resolve();
+    });
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(button("Start run").disabled).toBe(false);
+
+    await act(async () => root?.unmount());
+    container?.remove();
+    const revisionStart = vi.fn(
+      () => new Promise<any>((resolve) => (resolveStart = resolve)),
+    );
+    const revisionProps = render({ onStart: revisionStart });
+    act(() => button("Start run").click());
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, {
+          ...revisionProps,
+          workflows: [{ ...workflow, revision: 2 }],
+        }),
+      ),
+    );
+    await act(async () => {
+      resolveStart({ status: "unknown", message: "Connection lost." });
+      await Promise.resolve();
+    });
+    expect(container?.textContent).not.toContain("Inspect runs");
+    expect(button("Start run").disabled).toBe(false);
+  });
+
   it("single-flights repeated Enter submits and clicks while a start is pending", async () => {
     const inputWorkflow = {
       ...workflow,
