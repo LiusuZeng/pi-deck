@@ -4839,7 +4839,9 @@ test("icon controls retain names, neutral styles, and fit a 900×600 viewport", 
         ),
       )
       .toBe(true);
-    await page.screenshot({ path: "test-results/ui-controls-900x600.png" });
+    await page.screenshot({
+      path: test.info().outputPath("ui-controls-900x600.png"),
+    });
   } finally {
     await app.close();
     fs.rmSync(userDataDir, { recursive: true, force: true });
@@ -4982,7 +4984,7 @@ test("appearance preference switches themes and persists across relaunch", async
       )
       .toEqual({ background: "#171a1f", source: "dark" });
     await launched.page.screenshot({
-      path: "test-results/ui-controls-dark-900x600.png",
+      path: test.info().outputPath("ui-controls-dark-900x600.png"),
     });
 
     await darkTrigger.click();
