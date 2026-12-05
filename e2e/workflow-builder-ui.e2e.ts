@@ -119,7 +119,7 @@ test("timed workflow status never overlaps Save or Cancel at supported widths", 
   }
 });
 
-test("dirty workflow confirmation is a visible top-layer modal at minimum geometry", async () => {
+test("workflow confirmations are native, modal, and visible at supported geometry", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-builder-modal-"));
   const env = {
     PI_DECK_BACKEND: "real",
@@ -130,27 +130,121 @@ test("dirty workflow confirmation is a visible top-layer modal at minimum geomet
     PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
   };
   const { app, page } = await launch(env);
-  try {
-    await page.setViewportSize({ width: 900, height: 600 });
-    await page.getByRole("button", { name: "Agent Workflows" }).click();
-    await page.getByRole("button", { name: /New workflow/i }).click();
-    await page.getByLabel("Workflow name").fill("Needs confirmation");
-    const cancel = page.getByRole("button", { name: "Cancel", exact: true });
-    await cancel.click();
-    const dialog = page.getByRole("alertdialog", {
-      name: "Discard unsaved changes?",
-    });
+  const assertGeometryAndBackdrop = async (
+    dialog: ReturnType<Page["getByRole"]>,
+    width: number,
+    height: number,
+    blocked: ReturnType<Page["getByRole"]>,
+  ) => {
     await expect(dialog).toBeVisible();
-    await expect(
-      page.getByRole("button", { name: "Keep editing" }),
-    ).toBeFocused();
+    expect(
+      await dialog.evaluate(
+        (element) =>
+          element instanceof HTMLDialogElement &&
+          element.open &&
+          element.matches(":modal"),
+      ),
+    ).toBe(true);
     const box = await dialog.boundingBox();
     expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
     expect(box!.y).toBeGreaterThanOrEqual(0);
-    expect(box!.y + box!.height).toBeLessThanOrEqual(600);
-    await page.keyboard.press("Escape");
-    await expect(dialog).toBeHidden();
-    await expect(cancel).toBeFocused();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(height);
+    const blockedBox = await blocked.boundingBox();
+    expect(blockedBox).not.toBeNull();
+    expect(
+      await page.evaluate(
+        ({ x, y }) => {
+          const target = document.elementFromPoint(x, y);
+          return !document
+            .querySelector(".workflow-heading-actions")
+            ?.contains(target);
+        },
+        {
+          x: blockedBox!.x + blockedBox!.width / 2,
+          y: blockedBox!.y + blockedBox!.height / 2,
+        },
+      ),
+    ).toBe(true);
+    await page.mouse.click(
+      blockedBox!.x + blockedBox!.width / 2,
+      blockedBox!.y + blockedBox!.height / 2,
+    );
+    await expect(dialog).toBeVisible();
+  };
+  try {
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    for (const { width, height } of [
+      { width: 900, height: 600 },
+      { width: 1200, height: 800 },
+    ]) {
+      await page.setViewportSize({ width, height });
+      await page.getByRole("button", { name: /New workflow/i }).click();
+      await page
+        .getByLabel("Workflow name")
+        .fill(`Needs confirmation ${width}`);
+
+      // A body-portalled model menu is open before the confirmation. Opening
+      // the native modal closes/blocks that portal rather than leaving it over
+      // the decision surface.
+      await page.getByText("Advanced execution settings").click();
+      await page.getByLabel(/Model and thinking\. Current model/).click();
+      const modelPortal = page.getByLabel("Model and thinking options");
+      await expect(modelPortal).toBeVisible();
+      const cancel = page.getByRole("button", { name: "Cancel", exact: true });
+      await cancel.click();
+      const dirtyDialog = page.getByRole("alertdialog", {
+        name: "Discard unsaved changes?",
+      });
+      await assertGeometryAndBackdrop(dirtyDialog, width, height, cancel);
+      await expect(
+        page.getByRole("button", { name: "Keep editing" }),
+      ).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await expect(
+        page.getByRole("button", { name: "Discard changes" }),
+      ).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(
+        page.getByRole("button", { name: "Keep editing" }),
+      ).toBeFocused();
+      await expect(modelPortal).toBeHidden();
+      await page.keyboard.press("Escape");
+      await expect(dirtyDialog).toBeHidden();
+      await expect(cancel).toBeFocused();
+
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await page.getByRole("button", { name: "Discard changes" }).click();
+      await page.getByRole("button", { name: /New workflow/i }).click();
+      await page.getByRole("tab", { name: "JSON" }).click();
+      const json = page.getByLabel("Workflow JSON draft");
+      const newerJson = {
+        ...(await json.evaluate((element) =>
+          JSON.parse((element as HTMLTextAreaElement).value),
+        )),
+        name: `Unapplied JSON ${width}`,
+      };
+      await json.fill(JSON.stringify(newerJson, null, 2));
+      await page.getByRole("tab", { name: "BUILD" }).click();
+      const name = page.getByLabel("Workflow name");
+      await name.fill(`Blocked Build ${width}`);
+      const jsonDialog = page.getByRole("alertdialog", {
+        name: "Resolve JSON draft before editing Build",
+      });
+      await assertGeometryAndBackdrop(jsonDialog, width, height, name);
+      await expect(
+        page.getByRole("button", { name: "Keep editing JSON" }),
+      ).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(jsonDialog).toBeHidden();
+      await expect(name).toBeFocused();
+      await page.getByRole("tab", { name: "JSON" }).click();
+      await expect(json).toHaveValue(/Unapplied JSON/);
+
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await page.getByRole("button", { name: "Discard changes" }).click();
+    }
   } finally {
     await app.close();
     fs.rmSync(root, { recursive: true, force: true });

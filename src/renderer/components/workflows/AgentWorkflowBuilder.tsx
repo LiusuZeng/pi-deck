@@ -205,6 +205,8 @@ export function AgentWorkflowBuilder(props: {
         deciderId: string;
         deciderName: string;
         definition: string;
+        revision: number;
+        scopeWorkspaceId: string | null;
       }
     | undefined
   >();
@@ -546,6 +548,8 @@ export function AgentWorkflowBuilder(props: {
           deciderId: decider.id,
           deciderName: workflowNodeLabel(definition, decider),
           definition: definitionJson(definition),
+          revision: draftRevisionRef.current,
+          scopeWorkspaceId,
         });
         return;
       }
@@ -1786,6 +1790,8 @@ export function AgentWorkflowBuilder(props: {
                     >)
                   : undefined;
               if (
+                draftRevisionRef.current === modeChange.revision &&
+                scopeWorkspaceId === modeChange.scopeWorkspaceId &&
                 definitionJson(definition) === modeChange.definition &&
                 loopOwner?.config.mode === "loop" &&
                 (

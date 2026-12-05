@@ -6,6 +6,7 @@ import {
   AgentWorkflowBuilder,
   type AgentWorkflowBuilderDraft,
 } from "./AgentWorkflowBuilder.js";
+import { WorkflowConfirmationDialog } from "./WorkflowConfirmationDialog.js";
 import {
   addRole,
   defaultAgentWorkflowDefinition,
@@ -190,6 +191,88 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     expect(document.activeElement).toBe(cancel);
   });
 
+  it("keeps overlapping confirmation ownership inert and ARIA references unique", () => {
+    const renderDialogs = (first: boolean, second: boolean) =>
+      act(() =>
+        root?.render(
+          createElement(
+            "div",
+            undefined,
+            first
+              ? createElement(
+                  WorkflowConfirmationDialog,
+                  {
+                    title: "First decision",
+                    description: "First description",
+                    opener: null,
+                    onCancel: () => undefined,
+                  },
+                  createElement(
+                    "button",
+                    { "data-workflow-confirmation-default": true },
+                    "Keep first",
+                  ),
+                )
+              : null,
+            second
+              ? createElement(
+                  WorkflowConfirmationDialog,
+                  {
+                    title: "Second decision",
+                    description: "Second description",
+                    opener: null,
+                    onCancel: () => undefined,
+                  },
+                  createElement(
+                    "button",
+                    { "data-workflow-confirmation-default": true },
+                    "Keep second",
+                  ),
+                )
+              : null,
+          ),
+        ),
+      );
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    renderDialogs(true, true);
+
+    const dialogs = Array.from(
+      document.querySelectorAll<HTMLDialogElement>("[role=alertdialog]"),
+    );
+    expect(dialogs).toHaveLength(2);
+    const titleIds = dialogs.map((dialog) =>
+      dialog.getAttribute("aria-labelledby"),
+    );
+    const descriptionIds = dialogs.map((dialog) =>
+      dialog.getAttribute("aria-describedby"),
+    );
+    expect(new Set(titleIds).size).toBe(2);
+    expect(new Set(descriptionIds).size).toBe(2);
+    for (const dialog of dialogs) {
+      expect(
+        document.getElementById(dialog.getAttribute("aria-labelledby")!),
+      ).toBe(dialog.querySelector("h3"));
+      expect(
+        document.getElementById(dialog.getAttribute("aria-describedby")!),
+      ).toBe(dialog.querySelector("div"));
+    }
+    expect(container.hasAttribute("inert")).toBe(true);
+
+    // A stale first decision may unmount while its replacement is open. Its
+    // cleanup must not reopen the background or steal focus from the second.
+    renderDialogs(false, true);
+    const remaining =
+      document.querySelector<HTMLDialogElement>("[role=alertdialog]")!;
+    expect(container.hasAttribute("inert")).toBe(true);
+    expect(document.activeElement).toBe(
+      remaining.querySelector("[data-workflow-confirmation-default]"),
+    );
+    renderDialogs(false, false);
+    expect(container.hasAttribute("inert")).toBe(false);
+  });
+
   it("holds Loop mode and its authored decider unchanged until Fan-out is confirmed", () => {
     let retained: AgentWorkflowBuilderDraft | undefined;
     const withOrchestrator = addRole(
@@ -248,6 +331,59 @@ describe("AgentWorkflowBuilder UUID identities", () => {
       retained!.definition.nodes.some((node) => node.id === decider.id),
     ).toBe(false);
     expect(validateBuildDraft(retained!.definition).repairable).toBe(true);
+  });
+
+  it("invalidates a stale Loop confirmation after its draft revision or target changes", () => {
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    const withOrchestrator = addRole(
+      defaultAgentWorkflowDefinition(),
+      "orchestrator",
+    ).definition;
+    const orchestrator = withOrchestrator.nodes.find(
+      (node) => node.role === "orchestrator",
+    )!;
+    const loop = setOrchestratorMode(withOrchestrator, orchestrator.id, "loop");
+    const decider = loop.nodes.find((node) => node.role === "decider")!;
+    render(vi.fn(), {
+      initialDefinition: loop,
+      workspaceChoices: [{ id: "workspace-b", name: "Beta" }],
+      onDraftChange: (draft: AgentWorkflowBuilderDraft) => {
+        retained = draft;
+      },
+    });
+    const card = container!.querySelector<HTMLButtonElement>(
+      `[data-workflow-node-id="${orchestrator.id}"]`,
+    )!;
+    act(() => card.click());
+    const mode = [...container!.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("Mode"))!
+      .querySelector<HTMLSelectElement>("select")!;
+    setValue(mode, "fanout");
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    // A programmatic state replacement models navigation/draft restoration
+    // racing this confirmation: neither a new scope/revision nor an edited
+    // node may receive the captured decider deletion.
+    setValue(
+      container!.querySelector<HTMLSelectElement>(
+        '[aria-label="Workflow scope"]',
+      )!,
+      "workspace-b",
+    );
+    setValue(
+      container!.querySelector<HTMLInputElement>("label.workflow-field input")!,
+      "Revised while confirmation was open",
+    );
+    click("Switch to Fan-out");
+
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(retained!.scopeWorkspaceId).toBe("workspace-b");
+    expect(retained!.definition.name).toBe(
+      "Revised while confirmation was open",
+    );
+    expect(
+      retained!.definition.nodes.some((node) => node.id === decider.id),
+    ).toBe(true);
   });
 
   it("lists active workspace scopes, excludes archived choices supplied by App, and saves the selected ID", async () => {
