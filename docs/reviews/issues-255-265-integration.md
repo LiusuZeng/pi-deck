@@ -43,3 +43,11 @@ The required merge gate is protected **Verify desktop app** on the final PR comm
 A new real IPC Save regression passed on the fixed branch. Its attempted run on an isolated release-baseline worktree failed during Electron launch, before assertions; that attempt is **not** red-before evidence. Prior audit characterization and new desired-behavior tests must not be conflated.
 
 Authenticated-provider acceptance was not run for this backlog and is not claimed. These fixes and deterministic checks are not blanket release approval.
+
+## CI-discovered fan-out correction
+
+[CI 47478673084](https://github.com/LiusuZeng/pi-deck/actions/runs/47478673084) passed 1,582 unit tests and 185 Electron tests but failed the existing bounded fan-out completion test: the run remained running. The trace, screenshot and error context were downloaded and inspected; the trace establishes the stalled envelope, not a particular orphaned occurrence.
+
+Independent source diagnosis and controlled regressions demonstrated un-serialized close/exit capacity wakeups racing a sibling terminal transition. Production revision CAS correctly rejects the stale write, but the retired runtime can then leave durable running work without a progress owner. A delayed close also lacked a serialized wake.
+
+Corrections `9ee48ec08f0ea7f1132ba76b96e11b50fc775d6f` and `e7dfae2cf9fcaa955609419ed28f88f8ef14cb7e` queue capacity wakes behind the per-run mutation tail and preserve terminal-only wake intent through shutdown retry. Rollback cleanup does not gain automatic replay, and a stopped run remains stopped. New controlled tests failed before the fixes and passed afterwards; the original failing Electron test passed locally with its original assertions and deadline unchanged. Full protected CI must pass on the resulting PR head before merge.
