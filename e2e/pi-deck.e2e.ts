@@ -8597,9 +8597,11 @@ test("real mode does not fall back to fake/local UI and can send from active run
   });
   try {
     await expectHealthyPreload(page);
+    // New Session intentionally clears the transient bootstrap message. Observe
+    // completed real-mode discovery before that navigation, not in a race with it.
+    await expect(page.getByText(/Real Pi mode active\. Found/i)).toBeVisible();
     await enterSessionDetail(page);
     await expect(page.getByTestId("workspace-tree")).toBeVisible();
-    await expect(page.getByText(/Real Pi mode active/i)).toBeVisible();
     await expect(page.getByText("Local projects")).toHaveCount(0);
     await expect(page.getByText(/backend fake RPC active/i)).toHaveCount(0);
     await expect(page.getByText(/claude/i)).toHaveCount(0);
