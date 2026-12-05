@@ -915,13 +915,14 @@ test("a successful managed fan-out retry completes its orchestrator and run", as
           scopeWorkspaceId: null,
           workflow,
         });
-        return (
-          await window.piDeck.workflows.canonicalStartRun({
-            workflowId: workflow.id,
-            workspaceId: active.activeWorkspace.id,
-            inputs: {},
-          })
-        ).id;
+        const started = await window.piDeck.workflows.canonicalStartRun({
+          workflowId: workflow.id,
+          workspaceId: active.activeWorkspace.id,
+          inputs: {},
+        });
+        if (started.status !== "started")
+          throw new Error(`Expected canonical start, got ${started.status}`);
+        return started.id;
       },
       { ids, orchestrationInput },
     );
@@ -1108,13 +1109,14 @@ test("retrying a cancelled managed child resumes it with its context snapshot", 
           scopeWorkspaceId: null,
           workflow,
         });
-        return (
-          await window.piDeck.workflows.canonicalStartRun({
-            workflowId: workflow.id,
-            workspaceId: active.activeWorkspace.id,
-            inputs: {},
-          })
-        ).id;
+        const started = await window.piDeck.workflows.canonicalStartRun({
+          workflowId: workflow.id,
+          workspaceId: active.activeWorkspace.id,
+          inputs: {},
+        });
+        if (started.status !== "started")
+          throw new Error(`Expected canonical start, got ${started.status}`);
+        return started.id;
       },
       { ids, orchestrationInput },
     );
@@ -1310,12 +1312,14 @@ test("duplicate node names retain ID relationships, fanout ownership, bindings, 
         scopeWorkspaceId: null,
         workflow,
       });
-      const run = await window.piDeck.workflows.canonicalStartRun({
+      const started = await window.piDeck.workflows.canonicalStartRun({
         workflowId: workflow.id,
         workspaceId: active.activeWorkspace.id,
         inputs: {},
       });
-      return { runId: run.id, workspaceId: active.activeWorkspace.id };
+      if (started.status !== "started")
+        throw new Error(`Expected canonical start, got ${started.status}`);
+      return { runId: started.id, workspaceId: active.activeWorkspace.id };
     }, identityWorkflowIds);
 
     await expect
@@ -1599,12 +1603,14 @@ test("fake backend bounds fan-out concurrency and persists its complete graph", 
         scopeWorkspaceId: null,
         workflow,
       });
-      const run = await window.piDeck.workflows.canonicalStartRun({
+      const started = await window.piDeck.workflows.canonicalStartRun({
         workflowId: workflow.id,
         workspaceId: active.activeWorkspace.id,
         inputs: {},
       });
-      return run.id;
+      if (started.status !== "started")
+        throw new Error(`Expected canonical start, got ${started.status}`);
+      return started.id;
     }, ids);
     await expect
       .poll(
@@ -1770,13 +1776,14 @@ test("fake backend persists loop iterations and strict decider outcomes", async 
         scopeWorkspaceId: null,
         workflow,
       });
-      return (
-        await window.piDeck.workflows.canonicalStartRun({
-          workflowId: workflow.id,
-          workspaceId: active.activeWorkspace.id,
-          inputs: {},
-        })
-      ).id;
+      const started = await window.piDeck.workflows.canonicalStartRun({
+        workflowId: workflow.id,
+        workspaceId: active.activeWorkspace.id,
+        inputs: {},
+      });
+      if (started.status !== "started")
+        throw new Error(`Expected canonical start, got ${started.status}`);
+      return started.id;
     }, ids);
     await expect
       .poll(
@@ -1891,13 +1898,14 @@ test("restart recovery never resurrects a fake in-flight canonical occurrence", 
         scopeWorkspaceId: null,
         workflow,
       });
-      return (
-        await window.piDeck.workflows.canonicalStartRun({
-          workflowId: workflow.id,
-          workspaceId: active.activeWorkspace.id,
-          inputs: {},
-        })
-      ).id;
+      const started = await window.piDeck.workflows.canonicalStartRun({
+        workflowId: workflow.id,
+        workspaceId: active.activeWorkspace.id,
+        inputs: {},
+      });
+      if (started.status !== "started")
+        throw new Error(`Expected canonical start, got ${started.status}`);
+      return started.id;
     }, ids);
     await expect
       .poll(
@@ -2162,12 +2170,14 @@ test("workflow-owned runtime rejects renderer destructive IPC while running", as
         scopeWorkspaceId: null,
         workflow,
       });
-      const run = await window.piDeck.workflows.canonicalStartRun({
+      const started = await window.piDeck.workflows.canonicalStartRun({
         workflowId: workflow.id,
         workspaceId: active.activeWorkspace.id,
         inputs: {},
       });
-      return { runId: run.id, workspaceId: active.activeWorkspace.id };
+      if (started.status !== "started")
+        throw new Error(`Expected canonical start, got ${started.status}`);
+      return { runId: started.id, workspaceId: active.activeWorkspace.id };
     });
 
     await expect
@@ -2322,6 +2332,394 @@ test("the known empty v2 workflow store boots through the node-ID migration", as
     expect(fs.readFileSync(path.join(piDeckHome, backup as string))).toEqual(
       fixture.bytes,
     );
+  } finally {
+    await app?.close().catch(() => undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("real context bridge retains a typed pre-persistence rejection for one explicit retry", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-e2e-run-input-not-accepted-"),
+  );
+  let app: ElectronApplication | undefined;
+  try {
+    const launched = await launch({
+      PI_DECK_BACKEND: "fake",
+      PI_DECK_HOME: path.join(root, "pideck-home"),
+      PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+    });
+    app = launched.app;
+    const { page } = launched;
+    const workflowId = "91000000-0000-4000-8000-000000000001";
+    const workspaceId = await page.evaluate(async (workflowId) => {
+      const active = await window.piDeck.workspaces.getActive();
+      if (!active.activeWorkspace) throw new Error("No active workspace");
+      await window.piDeck.workflows.createWorkflow({
+        workspaceId: active.activeWorkspace.id,
+        scopeWorkspaceId: null,
+        workflow: {
+          format: "pi-deck.agent-workflow",
+          schemaVersion: 2,
+          id: workflowId,
+          revision: 1,
+          name: "Typed rejection workflow",
+          inputs: [
+            { id: "topic", label: "Topic", type: "text", required: true },
+          ],
+          entryNodeId: "91000000-0000-4000-8000-000000000002",
+          nodes: [
+            {
+              id: "91000000-0000-4000-8000-000000000002",
+              name: "Worker",
+              role: "worker",
+              config: { instructions: "Use the supplied topic." },
+            },
+          ],
+          relationships: [],
+        },
+      });
+      return active.activeWorkspace.id;
+    }, workflowId);
+
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    await page.getByRole("button", { name: "Start run" }).click();
+    const dialog = page.getByRole("dialog", { name: "Run inputs" });
+    const input = dialog.locator('input[name="topic"]');
+    await input.fill("retain this value");
+    // Change the main-process definition after the renderer has captured the
+    // form. The second required field proves rejection before persistence.
+    await page.evaluate(
+      async ({ workspaceId, workflowId }) => {
+        const current = (
+          await window.piDeck.workflows.listWorkflows({
+            workspaceId,
+          })
+        ).find((item) => item.workflow.id === workflowId)?.workflow;
+        if (!current) throw new Error("Missing workflow");
+        await window.piDeck.workflows.updateWorkflow({
+          workspaceId,
+          scopeWorkspaceId: null,
+          workflow: {
+            ...current,
+            revision: 2,
+            inputs: [
+              ...current.inputs,
+              { id: "server", label: "Server", type: "text", required: true },
+            ],
+          },
+        });
+      },
+      { workspaceId, workflowId },
+    );
+    await dialog.getByRole("button", { name: "Start run" }).click();
+    await expect(dialog.getByRole("alert")).toContainText(
+      "Workflow input is required: server",
+    );
+    await expect(input).toHaveValue("retain this value");
+    await expect(
+      dialog.getByRole("button", { name: "Inspect runs" }),
+    ).toHaveCount(0);
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (workspaceId) =>
+            window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+          workspaceId,
+        ),
+      )
+      .toHaveLength(0);
+
+    await page.evaluate(
+      async ({ workspaceId, workflowId }) => {
+        const current = (
+          await window.piDeck.workflows.listWorkflows({
+            workspaceId,
+          })
+        ).find((item) => item.workflow.id === workflowId)?.workflow;
+        if (!current) throw new Error("Missing workflow");
+        await window.piDeck.workflows.updateWorkflow({
+          workspaceId,
+          scopeWorkspaceId: null,
+          workflow: {
+            ...current,
+            revision: 3,
+            inputs: current.inputs.filter((input) => input.id !== "server"),
+          },
+        });
+      },
+      { workspaceId, workflowId },
+    );
+    await dialog.getByRole("button", { name: "Start run" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (workspaceId) =>
+            window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+          workspaceId,
+        ),
+      )
+      .toHaveLength(1);
+  } finally {
+    await app?.close().catch(() => undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("real context bridge presents generic start failures as unknown with Inspect runs", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-e2e-run-input-unknown-"),
+  );
+  let app: ElectronApplication | undefined;
+  try {
+    const launched = await launch({
+      PI_DECK_BACKEND: "fake",
+      PI_DECK_HOME: path.join(root, "pideck-home"),
+      PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+    });
+    app = launched.app;
+    const { page } = launched;
+    const workspaceId = await page.evaluate(async () => {
+      const active = await window.piDeck.workspaces.getActive();
+      if (!active.activeWorkspace) throw new Error("No active workspace");
+      await window.piDeck.workflows.createWorkflow({
+        workspaceId: active.activeWorkspace.id,
+        scopeWorkspaceId: null,
+        workflow: {
+          format: "pi-deck.agent-workflow",
+          schemaVersion: 2,
+          id: "92000000-0000-4000-8000-000000000001",
+          revision: 1,
+          name: "Unknown outcome workflow",
+          inputs: [
+            { id: "topic", label: "Topic", type: "text", required: true },
+          ],
+          entryNodeId: "92000000-0000-4000-8000-000000000002",
+          nodes: [
+            {
+              id: "92000000-0000-4000-8000-000000000002",
+              name: "Worker",
+              role: "worker",
+              config: { instructions: "Use the supplied topic." },
+            },
+          ],
+          relationships: [],
+        },
+      });
+      return active.activeWorkspace.id;
+    });
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    await page.getByRole("button", { name: "Start run" }).click();
+    const dialog = page.getByRole("dialog", { name: "Run inputs" });
+    await dialog.locator('input[name="topic"]').fill("deliver via bridge");
+    // Make the captured definition inaccessible from this workspace. The
+    // request remains valid, so main emits a generic IPC envelope which must
+    // cross the real context bridge as an unknown (not retry-safe) receipt.
+    const otherWorkspaceId = await page.evaluate(async () => {
+      const active = await window.piDeck.workspaces.getActive();
+      if (!active.activeWorkspace) throw new Error("No active workspace");
+      const created = await window.piDeck.workspaces.create({
+        name: "Other workflow scope",
+      });
+      const other = created.workspaces.find(
+        (workspace) => workspace.id !== active.activeWorkspace?.id,
+      );
+      if (!other) throw new Error("Missing second workspace");
+      const current = (
+        await window.piDeck.workflows.listWorkflows({
+          workspaceId: active.activeWorkspace.id,
+        })
+      ).find(
+        (item) => item.workflow.id === "92000000-0000-4000-8000-000000000001",
+      )?.workflow;
+      if (!current) throw new Error("Missing workflow");
+      await window.piDeck.workflows.updateWorkflow({
+        workspaceId: active.activeWorkspace.id,
+        scopeWorkspaceId: other.id,
+        workflow: { ...current, revision: 2 },
+      });
+      return other.id;
+    });
+    await dialog.getByRole("button", { name: "Start run" }).click();
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    await expect(
+      dialog.getByText("Inspect runs before trying again."),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Inspect runs" }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Start run" }),
+    ).toBeDisabled();
+    const runsBeforeInspection = await page.evaluate(
+      (workspaceId) =>
+        window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+      workspaceId,
+    );
+    expect(runsBeforeInspection).toEqual([]);
+    // Restore the exact captured context before navigation. A matching
+    // workspace/revision may reopen the suspended uncertain form; a changed
+    // one must be discarded instead.
+    await page.evaluate(
+      async ({ otherWorkspaceId, workspaceId }) => {
+        const current = (
+          await window.piDeck.workflows.listWorkflows({
+            workspaceId: otherWorkspaceId,
+          })
+        ).find(
+          (item) => item.workflow.id === "92000000-0000-4000-8000-000000000001",
+        )?.workflow;
+        if (!current) throw new Error("Missing scoped workflow");
+        await window.piDeck.workflows.updateWorkflow({
+          workspaceId: otherWorkspaceId,
+          scopeWorkspaceId: null,
+          workflow: { ...current, revision: 1 },
+        });
+        const restored = await window.piDeck.workflows.listWorkflows({
+          workspaceId,
+        });
+        if (
+          !restored.some(
+            (item) =>
+              item.workflow.id === "92000000-0000-4000-8000-000000000001" &&
+              item.workflow.revision === 1,
+          )
+        )
+          throw new Error("Workflow context was not restored");
+      },
+      { otherWorkspaceId, workspaceId },
+    );
+
+    await dialog.getByRole("button", { name: "Inspect runs" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Runs", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "No runs yet" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Back to overview" }).click();
+    const reopenedDialog = page.getByRole("dialog", { name: "Run inputs" });
+    await expect(reopenedDialog).toBeVisible();
+    await expect(reopenedDialog.locator('input[name="topic"]')).toHaveValue(
+      "deliver via bridge",
+    );
+    await expect(
+      reopenedDialog.getByText("Inspect runs before trying again."),
+    ).toBeVisible();
+    await expect(
+      reopenedDialog.getByRole("button", { name: "Start run" }),
+    ).toBeDisabled();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (workspaceId) =>
+            window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+          workspaceId,
+        ),
+      )
+      .toEqual(runsBeforeInspection);
+    await reopenedDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(reopenedDialog).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Start run", exact: true }),
+    ).toBeFocused();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (workspaceId) =>
+            window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+          workspaceId,
+        ),
+      )
+      .toEqual(runsBeforeInspection);
+  } finally {
+    await app?.close().catch(() => undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Run inputs submit once with native Enter through the context bridge", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-e2e-run-input-enter-"),
+  );
+  let app: ElectronApplication | undefined;
+  try {
+    const launched = await launch({
+      PI_DECK_BACKEND: "fake",
+      PI_DECK_HOME: path.join(root, "pideck-home"),
+      PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+    });
+    app = launched.app;
+    const { page } = launched;
+    const workspaceId = await page.evaluate(async () => {
+      const active = await window.piDeck.workspaces.getActive();
+      if (!active.activeWorkspace) throw new Error("No active workspace");
+      await window.piDeck.workflows.createWorkflow({
+        workspaceId: active.activeWorkspace.id,
+        scopeWorkspaceId: null,
+        workflow: {
+          format: "pi-deck.agent-workflow",
+          schemaVersion: 2,
+          id: "90000000-0000-4000-8000-000000000001",
+          revision: 1,
+          name: "Enter workflow",
+          inputs: [
+            { id: "topic", label: "Topic", type: "text", required: true },
+          ],
+          entryNodeId: "90000000-0000-4000-8000-000000000002",
+          nodes: [
+            {
+              id: "90000000-0000-4000-8000-000000000002",
+              name: "Worker",
+              role: "worker",
+              config: { instructions: "Use the supplied topic." },
+            },
+          ],
+          relationships: [],
+        },
+      });
+      return active.activeWorkspace.id;
+    });
+    const before = await page.evaluate(
+      async (workspaceId) =>
+        window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+      workspaceId,
+    );
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    await page.getByRole("button", { name: "Start run" }).click();
+    const input = page.locator('input[name="topic"]');
+    await input.fill("native Enter");
+    // This is a native Electron key path, not a synthetic submit event.
+    await input.press("Enter");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(
+      page.locator('[aria-label="Live workflow execution graph"]'),
+    ).toBeVisible();
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          async ({ workspaceId, beforeIds }) =>
+            (
+              await window.piDeck.workflows.canonicalListRuns({ workspaceId })
+            ).filter((run) => !beforeIds.includes(run.id)),
+          { workspaceId, beforeIds: before.map((run) => run.id) },
+        ),
+      )
+      .toHaveLength(1);
+    const created = await page.evaluate(
+      async ({ workspaceId, beforeIds }) =>
+        (
+          await window.piDeck.workflows.canonicalListRuns({ workspaceId })
+        ).filter((run) => !beforeIds.includes(run.id)),
+      { workspaceId, beforeIds: before.map((run) => run.id) },
+    );
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({
+      definition: { id: "90000000-0000-4000-8000-000000000001" },
+      inputs: { topic: "native Enter" },
+    });
   } finally {
     await app?.close().catch(() => undefined);
     fs.rmSync(root, { recursive: true, force: true });

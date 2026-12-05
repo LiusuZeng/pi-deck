@@ -52,7 +52,13 @@ const settings = {
   sessionSounds: { needsAttention: true, completed: true },
 };
 
-function installApi(createWorkflow: () => Promise<unknown>): void {
+function installApi(
+  createWorkflow: (request?: unknown) => Promise<unknown>,
+  updateWorkflow: (request?: unknown) => Promise<unknown> = async () => {
+    throw new Error("unexpected update");
+  },
+  listWorkflows: () => Promise<unknown> = async () => [],
+): void {
   const api = {
     app: {
       getBootstrapState: vi.fn().mockResolvedValue({
@@ -77,10 +83,11 @@ function installApi(createWorkflow: () => Promise<unknown>): void {
     chat: { onEvent: vi.fn(() => () => undefined) },
     multitask: { onState: vi.fn(() => () => undefined) },
     workflows: {
-      listWorkflows: vi.fn().mockResolvedValue([]),
+      listWorkflows: vi.fn(listWorkflows),
       canonicalListRuns: vi.fn().mockResolvedValue([]),
       listRuns: vi.fn().mockResolvedValue({ runs: [] }),
       createWorkflow: vi.fn(createWorkflow),
+      updateWorkflow: vi.fn(updateWorkflow),
       onCanonicalEvent: vi.fn(() => () => undefined),
       onGraphEvent: vi.fn(() => () => undefined),
       onEvent: vi.fn(() => () => undefined),
@@ -151,7 +158,29 @@ describe("App workflow builder editor sessions", () => {
     Reflect.deleteProperty(window, "piDeck");
   });
 
-  async function openNewEditor(createWorkflow: () => Promise<unknown>) {
+  function setInputValue(
+    input: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ): void {
+    act(() => {
+      const prototype =
+        input instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(
+        input,
+        value,
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  async function openNewEditor(
+    createWorkflow: (request?: unknown) => Promise<unknown>,
+    updateWorkflow?: (request?: unknown) => Promise<unknown>,
+    listWorkflows?: () => Promise<unknown>,
+  ) {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
       value: () => ({
@@ -160,7 +189,7 @@ describe("App workflow builder editor sessions", () => {
         removeEventListener: () => undefined,
       }),
     });
-    installApi(createWorkflow);
+    installApi(createWorkflow, updateWorkflow, listWorkflows);
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -186,29 +215,273 @@ describe("App workflow builder editor sessions", () => {
     await waitFor(container, "label.workflow-field input");
   }
 
+  it("submits one persisted create for same-turn repeated Save activation", async () => {
+    const pending = deferred<unknown>();
+    const listed: unknown[] = [];
+    const persisted: Array<{ id: string; name: string }> = [];
+    const persistedScopes: Array<string | null> = [];
+    await openNewEditor(
+      (request) => {
+        const savedRequest = request as {
+          workflow: { id: string; name: string };
+          scopeWorkspaceId: string | null;
+        };
+        persisted.push(savedRequest.workflow);
+        persistedScopes.push(savedRequest.scopeWorkspaceId);
+        return pending.promise;
+      },
+      undefined,
+      async () => listed,
+    );
+    const name = container!.querySelectorAll<HTMLInputElement>(
+      "label.workflow-field input",
+    )[0]!;
+    setInputValue(name, "One persisted workflow");
+    const scope = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Workflow scope"]',
+    )!;
+    act(() => {
+      scope.value = workspace.id;
+      scope.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const save = await waitForButton(container!, "Save workflow");
+    act(() => {
+      save.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      save.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(persisted).toHaveLength(1);
+
+    const workflow = defaultAgentWorkflowDefinition();
+    workflow.id = persisted[0]!.id;
+    workflow.name = "Durable server identity";
+    await act(async () => {
+      listed.push({ workflow, scopeWorkspaceId: workspace.id });
+      pending.resolve({ workflow, scopeWorkspaceId: workspace.id });
+      await flush();
+    });
+
+    // This asserts the App-visible persisted outcome, not merely a callback:
+    // one workflow reaches the returned list and no duplicate error/builder
+    // reset replaces the successful route.
+    expect(persisted.map((item) => item.name)).toEqual([
+      "One persisted workflow",
+    ]);
+    expect(persistedScopes).toEqual([workspace.id]);
+    // The visible list uses the response identity and includes it only because
+    // the exact workspace scope is active; it is not merely an onSave count.
+    await waitFor(container!, "h3");
+    expect(
+      [...container!.querySelectorAll("h3")].some(
+        (heading) => heading.textContent === "Durable server identity",
+      ),
+    ).toBe(true);
+    expect(container!.textContent).not.toContain("already exists");
+  });
+
+  it("remounts a pending editor and promotes its newer Build and JSON draft to an update", async () => {
+    const createPending = deferred<unknown>();
+    const creates: Array<{
+      workflow: ReturnType<typeof defaultAgentWorkflowDefinition>;
+      scopeWorkspaceId: string | null;
+    }> = [];
+    const updates: Array<{
+      workflow: ReturnType<typeof defaultAgentWorkflowDefinition>;
+      scopeWorkspaceId: string | null;
+    }> = [];
+    await openNewEditor(
+      (request) => {
+        creates.push(request as (typeof creates)[number]);
+        return createPending.promise;
+      },
+      async (request) => {
+        updates.push(request as (typeof updates)[number]);
+        const saved = request as (typeof updates)[number];
+        return {
+          workflow: saved.workflow,
+          scopeWorkspaceId: saved.scopeWorkspaceId,
+        };
+      },
+    );
+    const name = container!.querySelector<HTMLInputElement>(
+      "label.workflow-field input",
+    )!;
+    setInputValue(name, "Persisted name");
+    const scope = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Workflow scope"]',
+    )!;
+    act(() => {
+      scope.value = workspace.id;
+      scope.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    click(container!, "Save workflow");
+    expect(creates).toHaveLength(1);
+
+    // Leave and return through App, which really unmounts/remounts the lazy
+    // builder. The App-owned operation remains latched across that remount.
+    act(() =>
+      document
+        .querySelector<HTMLButtonElement>(".activity-inbox-button")!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true })),
+    );
+    click(container!, "Agent Workflows");
+    await waitFor(container!, "label.workflow-field input");
+    expect((await waitForButton(container!, "Saving…")).disabled).toBe(true);
+    setInputValue(
+      container!.querySelector<HTMLInputElement>("label.workflow-field input")!,
+      "Newer Build name",
+    );
+    click(container!, "JSON");
+    const json = (await waitFor(
+      container!,
+      '[aria-label="Workflow JSON draft"]',
+    )) as HTMLTextAreaElement;
+    const newerJson = {
+      ...JSON.parse(json.value),
+      name: "Newer unapplied JSON name",
+    };
+    setInputValue(json, JSON.stringify(newerJson, null, 2));
+
+    const saved = creates[0]!.workflow;
+    await act(async () => {
+      createPending.resolve({
+        workflow: saved,
+        scopeWorkspaceId: workspace.id,
+      });
+      await flush();
+    });
+    // The stale completion cannot steal the remounted editor route. Its
+    // persisted result is still exactly the original identity/scope, while
+    // the visibly retained draft is the newer JSON document.
+    expect(creates).toHaveLength(1);
+    expect(saved.name).toBe("Persisted name");
+    expect(creates[0]!.scopeWorkspaceId).toBe(workspace.id);
+    expect(container!.textContent).toContain("Newer unapplied JSON name");
+    expect(json.value).toContain("Newer unapplied JSON name");
+
+    click(container!, "Save workflow");
+    await act(async () => flush());
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.workflow.id).toBe(saved.id);
+    expect(updates[0]!.workflow.name).toBe("Newer unapplied JSON name");
+    expect(updates[0]!.scopeWorkspaceId).toBe(workspace.id);
+  });
+
+  it("keeps the accepted create baseline after remount and newer edits", async () => {
+    const createPending = deferred<unknown>();
+    const creates: Array<{
+      workflow: ReturnType<typeof defaultAgentWorkflowDefinition>;
+      scopeWorkspaceId: string | null;
+    }> = [];
+    await openNewEditor((request) => {
+      creates.push(request as (typeof creates)[number]);
+      return createPending.promise;
+    });
+    const name = container!.querySelector<HTMLInputElement>(
+      "label.workflow-field input",
+    )!;
+    const anonymousName = name.value;
+    setInputValue(name, "Persisted name");
+    const scope = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Workflow scope"]',
+    )!;
+    act(() => {
+      scope.value = workspace.id;
+      scope.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    click(container!, "Save workflow");
+
+    // The retained editor remounts while create is pending, then receives
+    // newer Build and unapplied JSON edits before the response is accepted.
+    act(() =>
+      document
+        .querySelector<HTMLButtonElement>(".activity-inbox-button")!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true })),
+    );
+    click(container!, "Agent Workflows");
+    await waitFor(container!, "label.workflow-field input");
+    setInputValue(
+      container!.querySelector<HTMLInputElement>("label.workflow-field input")!,
+      "Newer Build name",
+    );
+    click(container!, "JSON");
+    const json = (await waitFor(
+      container!,
+      '[aria-label="Workflow JSON draft"]',
+    )) as HTMLTextAreaElement;
+    setInputValue(
+      json,
+      JSON.stringify(
+        { ...JSON.parse(json.value), name: "Newer unapplied JSON name" },
+        null,
+        2,
+      ),
+    );
+
+    const saved = creates[0]!.workflow;
+    await act(async () => {
+      createPending.resolve({
+        workflow: saved,
+        scopeWorkspaceId: workspace.id,
+      });
+      await flush();
+    });
+    expect(json.value).toContain("Newer unapplied JSON name");
+
+    // Revert every local dimension to the anonymous pre-create baseline. The
+    // dirty check must now compare against the accepted saved result, rather
+    // than the old remount refs, and therefore require confirmation.
+    setInputValue(
+      json,
+      JSON.stringify({ ...saved, name: anonymousName }, null, 2),
+    );
+    click(container!, "Apply");
+    click(container!, "BUILD");
+    const revertedScope = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Workflow scope"]',
+    )!;
+    act(() => {
+      revertedScope.value = "";
+      revertedScope.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(
+      container!.querySelector<HTMLInputElement>("label.workflow-field input")!
+        .value,
+    ).toBe(anonymousName);
+    click(container!, "Cancel");
+    expect(
+      document.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Discard unsaved Build and JSON changes");
+  });
+
   for (const outcome of ["success", "failure"] as const) {
     it(`keeps a reopened editor when a deferred save ${
       outcome === "success" ? "succeeds" : "fails"
     }`, async () => {
       const pending = deferred<unknown>();
       await openNewEditor(() => pending.promise);
-
+      setInputValue(
+        container!.querySelector<HTMLInputElement>(
+          "label.workflow-field input",
+        )!,
+        "First editor save",
+      );
       click(container!, "Save workflow");
       click(container!, "Cancel");
       await act(async () => flush());
-      if (
-        [...container!.querySelectorAll("button")].some(
-          (button) => button.textContent?.trim() === "Discard changes",
-        )
-      ) {
-        click(container!, "Discard changes");
-      }
+      const discard = [...document.querySelectorAll("button")].find(
+        (button) => button.textContent?.trim() === "Discard changes",
+      );
+      if (discard)
+        act(() =>
+          discard.dispatchEvent(new MouseEvent("click", { bubbles: true })),
+        );
       await waitForButton(container!, "New workflow");
       click(container!, "New workflow");
-      const reopenedName = await waitFor(
+      const reopenedName = (await waitFor(
         container!,
         "label.workflow-field input",
-      );
+      )) as HTMLInputElement;
+      setInputValue(reopenedName, "Independent new editor");
 
       if (outcome === "success") {
         const workflow = defaultAgentWorkflowDefinition();
@@ -229,6 +502,7 @@ describe("App workflow builder editor sessions", () => {
       expect(container!.querySelector("label.workflow-field input")).toBe(
         reopenedName,
       );
+      expect(reopenedName.value).toBe("Independent new editor");
       expect(container!.textContent).not.toContain("disk full");
     });
   }

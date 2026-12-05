@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -98,39 +98,62 @@ export class SavedAnswerService {
       throw new Error("Saved answers must contain 1 byte to 2 MiB of text.");
     }
 
-    const sourceDirectory = await this.requireManualInputDirectory();
+    const contentSha256 = createHash("sha256")
+      .update(input.content)
+      .digest("hex");
     const attempt = await this.store.createAttempt({
       attemptId: input.requestId,
       workspaceId: input.workspaceId,
       source: input.source,
+      contentSha256,
       ...(input.target === undefined ? {} : { target: input.target }),
     });
-    const sourcePath = path.join(sourceDirectory, `${attempt.attemptId}.md`);
-    const recovered = await this.store.recoverAttempt(attempt.attemptId);
-    if (recovered !== undefined) {
-      await fs.rm(sourcePath, { force: true });
-      return this.summaryWithMetadata(
-        await this.store.describeCurrent(recovered.outputId, input.workspaceId),
-      );
-    }
+    // The source filename is deliberately request-stable so an interrupted
+    // pre-commit invocation can verify identical replay text. Its whole
+    // lifecycle must therefore be fenced across service/store instances.
+    return this.store.withAttemptLock(attempt.attemptId, async () => {
+      const sourceDirectory = await this.requireManualInputDirectory();
+      const sourcePath = path.join(sourceDirectory, `${attempt.attemptId}.md`);
+      const recovered = await this.store.recoverAttempt(attempt.attemptId);
+      if (recovered !== undefined) {
+        await this.cleanupManualSource(sourcePath, sourceDirectory);
+        return this.summaryWithMetadata(
+          await this.store.describeRevision(
+            recovered.outputId,
+            input.workspaceId,
+            recovered.revisionId,
+          ),
+        );
+      }
+      // Older attempts predate the manual-text identity. A recovery above can
+      // still prove their already committed historical revision, but absent
+      // that evidence a retry must not bind freshly supplied text to them.
+      if (attempt.contentSha256 === undefined) {
+        throw new Error(
+          "Legacy saved-answer request has no content identity and no recoverable publication evidence.",
+        );
+      }
 
-    await this.writeIdempotentSource(sourcePath, input.content);
-    try {
-      const receipt = await this.store.publish({
-        attemptId: attempt.attemptId,
-        title,
-        primaryFile: "answer.md",
-        files: [{ sourcePath, relativePath: "answer.md" }],
-        origin: "manual-save",
-      });
-      return this.summaryWithMetadata(
-        await this.store.describeCurrent(receipt.outputId, input.workspaceId),
-      );
-    } finally {
-      await this.requireManualInputDirectory();
-      await fs.rm(sourcePath, { force: true });
-      await this.syncDirectory(sourceDirectory);
-    }
+      await this.writeIdempotentSource(sourcePath, input.content);
+      try {
+        const receipt = await this.store.publish({
+          attemptId: attempt.attemptId,
+          title,
+          primaryFile: "answer.md",
+          files: [{ sourcePath, relativePath: "answer.md" }],
+          origin: "manual-save",
+        });
+        return this.summaryWithMetadata(
+          await this.store.describeRevision(
+            receipt.outputId,
+            input.workspaceId,
+            receipt.revisionId,
+          ),
+        );
+      } finally {
+        await this.cleanupManualSource(sourcePath, sourceDirectory);
+      }
+    });
   }
 
   public async list(
@@ -364,6 +387,21 @@ export class SavedAnswerService {
       throw new Error("Saved answer staging directory is not trusted.");
     }
     return directory;
+  }
+
+  /**
+   * Removes only the request's staging source after publication. If removal or
+   * its directory sync fails, the durable receipt and all package/candidate
+   * bytes remain untouched; the error is surfaced and an identical retry
+   * reacquires the request lock and retries this cleanup before acknowledgement.
+   */
+  private async cleanupManualSource(
+    sourcePath: string,
+    sourceDirectory: string,
+  ): Promise<void> {
+    await this.requireManualInputDirectory();
+    await fs.rm(sourcePath, { force: true });
+    await this.syncDirectory(sourceDirectory);
   }
 
   private async writeIdempotentSource(

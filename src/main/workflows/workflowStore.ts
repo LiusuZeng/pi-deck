@@ -19,6 +19,7 @@ import {
   type WorkflowRunEnvelope,
 } from "../../shared/agentWorkflowSchemas.js";
 import {
+  analyzeV1Template,
   migrateV1Template,
   migrateV2NodeIds,
   preserveLegacyRun,
@@ -77,6 +78,15 @@ type LegacyV2WorkflowStoreFile = Omit<
 > &
   LegacyV2MigrationFile;
 type WorkflowStoreFile = z.infer<typeof agentWorkflowStoreSchema>;
+export type WorkflowStoreFileSystem = Pick<
+  typeof fs,
+  "link" | "mkdir" | "readFile" | "rename" | "rm" | "writeFile"
+> & {
+  open(
+    file: string,
+    flags: string,
+  ): Promise<{ sync(): Promise<void>; close(): Promise<void> }>;
+};
 const emptyStore = (): WorkflowStoreFile => ({
   version: 3,
   workflows: [],
@@ -98,6 +108,7 @@ export class WorkflowStore {
     private readonly piDeckHome: string,
     private readonly diagnostics?: DiagnosticsRecorder,
     private readonly now: () => number = () => Date.now(),
+    private readonly fileSystem: WorkflowStoreFileSystem = fs,
   ) {
     this.storeFile = path.join(piDeckHome, "workflows.json");
   }
@@ -368,19 +379,31 @@ export class WorkflowStore {
   }
 
   private async load(): Promise<void> {
-    await fs.mkdir(this.piDeckHome, { recursive: true, mode: 0o700 });
+    await this.fileSystem.mkdir(this.piDeckHome, {
+      recursive: true,
+      mode: 0o700,
+    });
     try {
-      const raw = await fs.readFile(this.storeFile, "utf8");
+      const raw = await this.fileSystem.readFile(this.storeFile, "utf8");
       const parsed: unknown = JSON.parse(raw);
       const version = z
         .object({ version: z.number() })
         .passthrough()
         .parse(parsed).version;
       if (version === 1) {
+        // Parsing a malformed source retains the established corruption path.
+        // Once a structurally valid v1 document is recognized, however, every
+        // conversion/backup/replacement failure is a migration failure, never
+        // a reason to replace the user's source with an empty store.
         const v1 = v1StoreSchema.parse(parsed);
-        await this.writeRawBackupAtomically(raw, "v1-backup");
-        this.state = migrateV1(v1);
-        await this.persist();
+        try {
+          const candidate = migrateV1(v1);
+          await this.writeRawBackupAtomically(raw, "v1-backup");
+          const confirmed = await this.persistMigrationCandidate(candidate);
+          this.state = confirmed;
+        } catch (error) {
+          throw new WorkflowStoreMigrationError("v1", error);
+        }
       } else if (version === 2) {
         await this.migrateV2NodeIds(
           raw,
@@ -418,7 +441,7 @@ export class WorkflowStore {
           `Pi Deck workflow metadata was invalid and defaults were applied: ${errorToMessage(error)}`,
         );
         try {
-          await fs.rename(this.storeFile, backup);
+          await this.fileSystem.rename(this.storeFile, backup);
         } catch {
           /* best effort */
         }
@@ -442,10 +465,70 @@ export class WorkflowStore {
         version: 3,
       });
       await this.writeRawBackupAtomically(raw, "v2-node-id-backup");
-      this.state = next;
-      await this.persist();
+      this.state = await this.persistMigrationCandidate(next);
     } catch (error) {
-      throw new WorkflowStoreMigrationError(error);
+      throw new WorkflowStoreMigrationError("v2", error);
+    }
+  }
+  /** Replace only a private, schema-validated candidate and confirm the rename. */
+  private async persistMigrationCandidate(
+    candidate: WorkflowStoreFile,
+  ): Promise<WorkflowStoreFile> {
+    const temp = `${this.storeFile}.tmp-${process.pid}-${this.now()}-${Math.random().toString(36).slice(2)}`;
+    // A failed rename can still have replaced the source. Treat it as an
+    // ambiguous commit until a reread establishes what survived on disk.
+    let publication: "not-started" | "uncertain" | "published" = "not-started";
+    try {
+      await this.fileSystem.writeFile(
+        temp,
+        `${JSON.stringify(candidate, null, 2)}\n`,
+        { mode: 0o600, flag: "wx" },
+      );
+      await this.syncFile(temp);
+      publication = "uncertain";
+      await this.fileSystem.rename(temp, this.storeFile);
+      publication = "published";
+      // Sync the published name, not only the temporary inode, before the
+      // directory entry that makes it authoritative.
+      await this.syncFile(this.storeFile);
+      await this.syncParentDirectory();
+      return agentWorkflowStoreSchema.parse(
+        JSON.parse(await this.fileSystem.readFile(this.storeFile, "utf8")),
+      );
+    } catch (error) {
+      if (publication === "not-started")
+        await this.fileSystem.rm(temp, { force: true }).catch(() => undefined);
+      // Rename, file-sync, directory-sync, and validation failures can occur
+      // after publication. Observe, but do not infer rollback or publish the
+      // private candidate in memory; a restart reads the authoritative file.
+      const outcome = await this.readMigrationOutcome();
+      throw new MigrationPersistenceError(
+        publication === "not-started"
+          ? "before candidate publication"
+          : "during or after candidate publication",
+        outcome,
+        error,
+      );
+    }
+  }
+  private async syncFile(file: string): Promise<void> {
+    const handle = await this.fileSystem.open(file, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+  private async syncParentDirectory(): Promise<void> {
+    await this.syncFile(path.dirname(this.storeFile));
+  }
+  private async readMigrationOutcome(): Promise<string | undefined> {
+    try {
+      const raw = await this.fileSystem.readFile(this.storeFile, "utf8");
+      const version = JSON.parse(raw) as { version?: unknown };
+      return `version ${String(version.version)}`;
+    } catch {
+      return undefined;
     }
   }
   private async writeRawBackupAtomically(
@@ -455,12 +538,17 @@ export class WorkflowStore {
     const backup = `${this.storeFile}.${kind}-${this.now()}`;
     const temp = `${backup}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
     try {
-      await fs.writeFile(temp, raw, { mode: 0o600, flag: "wx" });
+      await this.fileSystem.writeFile(temp, raw, { mode: 0o600, flag: "wx" });
+      await this.syncFile(temp);
       // link creates the final backup name without replacing an existing backup.
-      await fs.link(temp, backup);
-      await fs.rm(temp);
+      await this.fileSystem.link(temp, backup);
+      // Sync the final hard-link name as well as its temporary source, then
+      // persist the directory entry before the migration can replace source.
+      await this.syncFile(backup);
+      await this.syncParentDirectory();
+      await this.fileSystem.rm(temp);
     } catch (error) {
-      await fs.rm(temp, { force: true }).catch(() => undefined);
+      await this.fileSystem.rm(temp, { force: true }).catch(() => undefined);
       throw error;
     }
   }
@@ -474,16 +562,21 @@ export class WorkflowStore {
       .catch(() => undefined)
       .then(async () => {
         const temp = `${this.storeFile}.tmp-${process.pid}-${this.now()}-${Math.random().toString(36).slice(2)}`;
-        await fs.writeFile(temp, `${JSON.stringify(snapshot, null, 2)}\n`, {
-          mode: 0o600,
-        });
-        await fs.rename(temp, this.storeFile);
+        await this.fileSystem.writeFile(
+          temp,
+          `${JSON.stringify(snapshot, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        await this.fileSystem.rename(temp, this.storeFile);
       });
     return this.persistQueue;
   }
 }
 
 export function migrateV1(file: V1Store): WorkflowStoreFile {
+  // Analyze every template before allocating IDs/converting any neighbor so a
+  // single unsupported definition rejects the whole atomic source document.
+  file.templates.forEach(analyzeV1Template);
   const v2 = {
     version: 2 as const,
     workflows: file.templates.map(migrateV1Template),
@@ -509,10 +602,25 @@ export class UnsupportedWorkflowStoreVersionError extends Error {
     this.name = "UnsupportedWorkflowStoreVersionError";
   }
 }
-class WorkflowStoreMigrationError extends Error {
-  constructor(error: unknown) {
+class MigrationPersistenceError extends Error {
+  constructor(
+    phase:
+      | "before candidate publication"
+      | "during or after candidate publication",
+    outcome: string | undefined,
+    error: unknown,
+  ) {
     super(
-      `Could not migrate v2 workflow node identities: ${errorToMessage(error)}`,
+      `Migration persistence failed ${phase}; on-disk outcome ${outcome ?? "could not be confirmed"}. Reopen Pi Deck before retrying: ${errorToMessage(error)}`,
+    );
+    this.name = "MigrationPersistenceError";
+  }
+}
+
+export class WorkflowStoreMigrationError extends Error {
+  constructor(version: "v1" | "v2", error: unknown) {
+    super(
+      `Could not migrate ${version} workflow metadata safely; no empty replacement was written. ${errorToMessage(error)}`,
     );
     this.name = "WorkflowStoreMigrationError";
   }
@@ -524,7 +632,15 @@ function workflowToLegacyTemplate(
   // Canonical role workflows may exceed the compatibility runtime. Do not
   // misrepresent them as compatibility templates.
   if (
-    workflow.nodes.some((node) => node.role !== "worker" || node.managedBy) ||
+    workflow.nodes.some(
+      (node) =>
+        node.role !== "worker" ||
+        node.managedBy ||
+        node.inputBindings ||
+        node.config.input !== undefined ||
+        node.config.expectedOutput !== undefined ||
+        !legacyExecutionSettings(node.execution),
+    ) ||
     workflow.relationships.some((edge) => edge.when || !("nodeId" in edge.to))
   )
     return undefined;
@@ -551,6 +667,7 @@ function workflowToLegacyTemplate(
           includeParentTranscript: false,
         },
         startPolicy: "auto",
+        ...legacyExecutionSettings(node.execution),
       };
     }),
     transitions: workflow.relationships.map((edge) => ({
@@ -563,6 +680,48 @@ function workflowToLegacyTemplate(
     updatedAtMs: now,
   });
   return result.success ? result.data : undefined;
+}
+
+/** Return only execution settings that retain the v1 compatibility semantics. */
+function legacyExecutionSettings(
+  execution:
+    | {
+        model?: string | undefined;
+        thinking?: string | undefined;
+        maxAttempts?: number | undefined;
+      }
+    | undefined,
+):
+  | {
+      modelOverride?: { provider?: string; modelId: string };
+      thinkingOverride?: string;
+    }
+  | undefined {
+  if (execution?.maxAttempts !== undefined) return undefined;
+  const modelOverride = legacyModelOverride(execution?.model);
+  if (modelOverride === undefined && execution?.model !== undefined)
+    return undefined;
+  if (execution?.thinking === "inherit") return undefined;
+  return {
+    ...(modelOverride === undefined ? {} : { modelOverride }),
+    ...(execution?.thinking === undefined
+      ? {}
+      : { thinkingOverride: execution.thinking }),
+  };
+}
+
+/** Inverse of the v1 model encoding accepted by `analyzeV1Template`. */
+function legacyModelOverride(
+  value: string | undefined,
+): { provider?: string; modelId: string } | undefined {
+  if (value === undefined || value === "inherit") return undefined;
+  const separator = value.indexOf("/");
+  if (separator === -1) return { modelId: value };
+  if (separator === 0 || separator === value.length - 1) return undefined;
+  return {
+    provider: value.slice(0, separator),
+    modelId: value.slice(separator + 1),
+  };
 }
 function clone<T>(value: T): T {
   return structuredClone(value);

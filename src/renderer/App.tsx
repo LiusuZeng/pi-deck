@@ -43,6 +43,7 @@ import type {
   MultitaskTaskSummary,
   ParallelWorkerSettings,
   SavedAnswerDetail,
+  WorkflowShutdownStatus,
 } from "../shared/types.js";
 import type { AgentWorkflowBuilderDraft } from "./components/workflows/AgentWorkflowBuilder.js";
 import type {
@@ -362,6 +363,25 @@ function upsertCanonicalWorkflowRun(
   return [run, ...current.filter((item) => item.id !== run.id)];
 }
 
+type WorkflowShutdownScheduler = "legacy" | "canonical";
+
+function workflowShutdownStatusKey(
+  scheduler: WorkflowShutdownScheduler,
+  runId: string,
+): string {
+  return `${scheduler}:${runId}`;
+}
+
+function workflowActionErrorMessage(error: unknown, fallback: string): string {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return message.trim() || fallback;
+}
+
 type CanonicalWorkflowMutationAction = "Retry" | "Stop" | "Answer";
 type WorkflowMutationStateUpdater<T> = (update: (current: T) => T) => void;
 
@@ -406,16 +426,31 @@ function completeWorkflowBuilderSave(
   workspaceId: string,
   editorSessionId: string,
   savedDraft: AgentWorkflowBuilderDraft,
+  savedWorkflow: WorkflowDefinition,
+  savedScopeWorkspaceId: string | null,
 ): WorkflowBuilderEditors {
   const editor = editors[workspaceId];
-  // Do not let an old IPC completion erase text entered after Save captured its
-  // payload. The builder increments this revision for every retained change.
-  // Revision/text coincidence is not identity: a cancelled editor may have
-  // been replaced by another new editor at revision zero.
-  if (!isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft))
-    return editors;
-  const { [workspaceId]: _savedEditor, ...remaining } = editors;
-  return remaining;
+  if (!editor || editor.sessionId !== editorSessionId) return editors;
+  // An exact saved snapshot can retire normally. If the user kept editing
+  // while persistence was pending, preserve that newer draft but attach the
+  // newly allocated identity and durable baseline before unlatching Save.
+  if (isCurrentWorkflowBuilderSave(editor, editorSessionId, savedDraft)) {
+    const { [workspaceId]: _savedEditor, ...remaining } = editors;
+    return remaining;
+  }
+  if (!editor.draft) return editors;
+  return {
+    ...editors,
+    [workspaceId]: {
+      ...editor,
+      definition: savedWorkflow,
+      draft: {
+        ...editor.draft,
+        baselineDefinition: savedWorkflow,
+        baselineScopeWorkspaceId: savedScopeWorkspaceId,
+      },
+    },
+  };
 }
 
 function retainWorkflowBuilderSaveFailure(
@@ -1144,6 +1179,30 @@ interface ComposerDraftState {
 
 type ComposerDraftsBySession = Record<string, ComposerDraftState | undefined>;
 
+interface AttachmentSelectionIdentity {
+  id: string;
+  selectedPathToken: string;
+}
+
+interface SessionDeletionConfirmation {
+  sessionId: string;
+  sessionFile: string;
+  workspaceId: string;
+  projectId?: string;
+  composerRevision: number;
+  draftText: string;
+  attachmentSelections: readonly AttachmentSelectionIdentity[];
+  /** The one-use renderer owner that supplied the disclosed attachments. */
+  attachmentOwnerId?: string;
+  runtimeBacked: boolean;
+  runtimeBusy: boolean;
+}
+
+interface BulkDeletionConfirmation {
+  workspaceId: string;
+  sessions: readonly SessionDeletionConfirmation[];
+}
+
 interface PendingTaskSubmission {
   text: string;
   attachments: AttachmentDraft[];
@@ -1166,12 +1225,16 @@ type WorkspaceDialogState =
   | { kind: "rename"; workspaceId: string }
   | { kind: "archive"; workspaceId: string }
   | { kind: "unassigned" }
-  | { kind: "move"; sessionId: string }
+  | { kind: "move"; sessionId: string; workspaceId: string }
   | { kind: "renameSession"; sessionId: string }
   | { kind: "remove"; sessionId: string }
-  | { kind: "delete"; sessionId: string }
+  | {
+      kind: "delete";
+      sessionId: string;
+      confirmation: SessionDeletionConfirmation;
+    }
   | { kind: "fork"; sessionId: string }
-  | { kind: "deleteAll" }
+  | { kind: "deleteAll"; confirmation: BulkDeletionConfirmation }
   | undefined;
 
 interface ModelOption {
@@ -1593,6 +1656,9 @@ export function App(): ReactElement {
   const [workflowOccurrenceRuns, setWorkflowOccurrenceRuns] = useState<
     WorkflowRunEnvelope[]
   >([]);
+  const [workflowShutdownStatuses, setWorkflowShutdownStatuses] = useState<
+    Record<string, WorkflowShutdownStatus>
+  >({});
   const [workflowGraphSnapshot, setWorkflowGraphSnapshot] = useState<
     WorkflowGraphSnapshot | undefined
   >();
@@ -1604,6 +1670,22 @@ export function App(): ReactElement {
   // editors per workspace so returning to one cannot revive another's edits.
   const [workflowBuilderEditors, setWorkflowBuilderEditors] =
     useState<WorkflowBuilderEditors>({});
+  const workflowBuilderEditorsRef = useRef<WorkflowBuilderEditors>({});
+  // This registry deliberately is not retained with the draft. It is acquired
+  // before navigation or IPC so a remount of the same editor cannot submit a
+  // second request in the same event turn.
+  const workflowBuilderSaveOperations = useRef(new Map<string, symbol>());
+  const [workflowBuilderSavePending, setWorkflowBuilderSavePending] = useState<
+    Record<string, true>
+  >({});
+  const replaceWorkflowBuilderEditors = useCallback(
+    (update: (current: WorkflowBuilderEditors) => WorkflowBuilderEditors) => {
+      const next = update(workflowBuilderEditorsRef.current);
+      workflowBuilderEditorsRef.current = next;
+      setWorkflowBuilderEditors(next);
+    },
+    [],
+  );
   const workflowBuilderEditorSessionSequence = useRef(0);
   const workflowBuilderEditor = workflowBuilderEditors[currentWorkspace.id];
   const [workflowOccurrenceRunId, setWorkflowOccurrenceRunId] = useState<
@@ -1647,6 +1729,7 @@ export function App(): ReactElement {
   const attachedRecoveryEvents = useRef(new Map<string, ChatRuntimeEvent[]>());
   const rendererDisposedRef = useRef(false);
   const sessionsRef = useRef<SessionViewModel[]>([]);
+  const workspacesRef = useRef<WorkspaceRef[]>([]);
   const composerDraftsRef = useRef<ComposerDraftsBySession>({});
   const composerDraftPersistenceRef = useRef<
     ComposerDraftPersistence | undefined
@@ -1718,6 +1801,7 @@ export function App(): ReactElement {
     void handleCopySelectedDiagnostics();
   });
   sessionsRef.current = sessions;
+  workspacesRef.current = workspaces;
   composerDraftsRef.current = composerDrafts;
 
   useEffect(() => {
@@ -1913,6 +1997,18 @@ export function App(): ReactElement {
     const revision = ++nextComposerRevisionRef.current;
     composerRevisionBySessionRef.current.set(sessionId, revision);
     return revision;
+  }
+
+  /** Read the same authoritative refs used by destructive IPC and cleanup. */
+  function deletionConfirmationForSession(
+    session: SessionViewModel,
+  ): SessionDeletionConfirmation {
+    return sessionDeletionConfirmation(
+      session,
+      composerDraftsRef.current,
+      composerRevision(session.id),
+      attachmentOwnersBySession.current.get(session.id),
+    );
   }
 
   function clearAcceptedComposerDraft(
@@ -3028,13 +3124,87 @@ export function App(): ReactElement {
   }, [composerDraftPersistenceReady]);
 
   useEffect(() => {
+    const generation = navigationGeneration.current;
     return window.piDeck.workflows.onCanonicalEvent((event) => {
+      if (event.type === "workflow_shutdown_status_changed") {
+        if (!isNavigationCurrent(generation)) return;
+        if (
+          event.workspaceId !== currentWorkspace.id ||
+          workflowView !== "occurrenceRun" ||
+          workflowOccurrenceRunId !== event.runId
+        )
+          return;
+        setWorkflowShutdownStatuses((current) => ({
+          ...current,
+          [workflowShutdownStatusKey("canonical", event.runId)]: {
+            runId: event.runId,
+            status: event.status,
+            pendingRuntimeCount: event.pendingRuntimeCount,
+          },
+        }));
+        return;
+      }
       const run = event.run;
       setWorkflowOccurrenceRuns((current) =>
         upsertCanonicalWorkflowRun(current, run),
       );
     });
-  }, []);
+  }, [currentWorkspace.id, workflowOccurrenceRunId, workflowView]);
+
+  useEffect(() => {
+    const selected =
+      workflowView === "occurrenceRun" && workflowOccurrenceRunId
+        ? {
+            scheduler: "canonical" as const,
+            runId: workflowOccurrenceRunId,
+            getStatus: window.piDeck.workflows.canonicalGetShutdownStatus,
+          }
+        : workflowView === "legacyRun" && legacyWorkflowRunId
+          ? {
+              scheduler: "legacy" as const,
+              runId: legacyWorkflowRunId,
+              getStatus: window.piDeck.workflows.getShutdownStatus,
+            }
+          : undefined;
+    if (selected === undefined || typeof selected.getStatus !== "function")
+      return;
+    const runId = selected.runId;
+    const scheduler = selected.scheduler;
+    const workspaceId = currentWorkspace.id;
+    const generation = navigationGeneration.current;
+    let disposed = false;
+    void selected
+      .getStatus({ runId })
+      .then((status) => {
+        if (
+          disposed ||
+          !isNavigationCurrent(generation) ||
+          currentWorkspaceRef.current.id !== workspaceId ||
+          (scheduler === "canonical"
+            ? workflowView !== "occurrenceRun" ||
+              workflowOccurrenceRunId !== runId
+            : workflowView !== "legacyRun" || legacyWorkflowRunId !== runId)
+        )
+          return;
+        setWorkflowShutdownStatuses((current) => ({
+          ...current,
+          [workflowShutdownStatusKey(scheduler, runId)]: status,
+        }));
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+    };
+  }, [
+    currentWorkspace.id,
+    legacyWorkflowRunId,
+    workflowOccurrenceRunId,
+    workflowOccurrenceRuns.find((run) => run.id === workflowOccurrenceRunId)
+      ?.updatedAtMs,
+    legacyWorkflowRuns.find((run) => run.id === legacyWorkflowRunId)
+      ?.updatedAtMs,
+    workflowView,
+  ]);
 
   useEffect(() => {
     if (workflowView !== "occurrenceRun" || !workflowOccurrenceRunId) {
@@ -3088,6 +3258,7 @@ export function App(): ReactElement {
     if (workflowView === undefined) return;
     let disposed = false;
     const workspaceId = currentWorkspace.id;
+    const generation = navigationGeneration.current;
     const refresh = async (): Promise<void> => {
       setWorkflowLoading(true);
       try {
@@ -3155,7 +3326,25 @@ export function App(): ReactElement {
       }
     };
     void refresh();
-    const unsubscribe = window.piDeck.workflows.onEvent(() => {
+    const unsubscribe = window.piDeck.workflows.onEvent((event) => {
+      if (event.type === "workflow_shutdown_status_changed") {
+        if (
+          !isNavigationCurrent(generation) ||
+          event.workspaceId !== workspaceId ||
+          workflowView !== "legacyRun" ||
+          legacyWorkflowRunId !== event.runId
+        )
+          return;
+        setWorkflowShutdownStatuses((current) => ({
+          ...current,
+          [workflowShutdownStatusKey("legacy", event.runId)]: {
+            runId: event.runId,
+            status: event.status,
+            pendingRuntimeCount: event.pendingRuntimeCount,
+          },
+        }));
+        return;
+      }
       // Legacy scheduler events carry IDs only; reload the compatibility
       // snapshots so active retries and human gates remain actionable.
       void refresh();
@@ -3176,6 +3365,7 @@ export function App(): ReactElement {
     setWorkflowScopes({});
     setWorkflowOccurrenceRuns([]);
     setLegacyWorkflowRuns([]);
+    setWorkflowShutdownStatuses({});
     setWorkflowOccurrenceRunId(undefined);
     setLegacyWorkflowRunId(undefined);
     // Retain workspace-owned builder sessions across navigation. The active
@@ -3860,35 +4050,109 @@ export function App(): ReactElement {
   }
 
   /**
-   * Complete a deletion only for rows main has confirmed absent. The untouched
-   * candidate rows retain both their composer state and main-process owners.
+   * Complete only the exact rows and composer generations that main confirmed
+   * absent. A result is authoritative about a file, not about a newer row or
+   * draft which happened to reuse its runtime id while IPC was in flight.
    */
   function finalizeSavedSessionDeletion(
-    candidates: readonly SessionViewModel[],
-    removed: readonly SessionViewModel[],
+    candidates: readonly SessionDeletionConfirmation[],
+    deletedSessionFiles: readonly string[],
   ): void {
-    const removedIds = new Set(removed.map((session) => session.id));
-    if (removedIds.size === 0) {
-      for (const session of candidates) {
-        unblockAttachmentOwner(session.id);
-      }
-      return;
-    }
-
-    discardComposerAttachmentOwners([...removedIds]);
-    for (const session of candidates) {
-      if (!removedIds.has(session.id)) {
-        unblockAttachmentOwner(session.id);
-      }
-    }
-
-    // Preserve updates that arrived while the deletion IPC was in flight and
-    // only remove rows known to have been torn down.
-    const remainingSessions = removeSessionsByIds(
-      sessionsRef.current,
-      removedIds,
+    const deletedFiles = new Set(deletedSessionFiles);
+    const removed = candidates.filter((candidate) =>
+      deletedFiles.has(candidate.sessionFile),
     );
-    setSessions((items) => removeSessionsByIds(items, removedIds));
+    const removedIds = new Set(removed.map((candidate) => candidate.sessionId));
+
+    for (const candidate of candidates) {
+      // The blocker protects only this transaction; keep a newer owner usable
+      // even if the old file was deleted.
+      unblockAttachmentOwner(candidate.sessionId);
+    }
+    if (removed.length === 0) return;
+
+    const cleanup = removed.filter((candidate) => {
+      const current = sessionsRef.current.find(
+        (session) =>
+          session.id === candidate.sessionId &&
+          session.sessionFile === candidate.sessionFile,
+      );
+      return (
+        current !== undefined &&
+        sessionDeletionCleanupMatches(
+          candidate,
+          current,
+          composerDraftsRef.current,
+          composerRevision(candidate.sessionId),
+          attachmentOwnersBySession.current.get(candidate.sessionId),
+        )
+      );
+    });
+    const cleanupIds = new Set(cleanup.map((candidate) => candidate.sessionId));
+    const cleanupSessions = sessionsRef.current.filter(
+      (session) =>
+        cleanupIds.has(session.id) &&
+        cleanup.some(
+          (candidate) =>
+            candidate.sessionId === session.id &&
+            candidate.sessionFile === session.sessionFile,
+        ),
+    );
+    if (cleanupSessions.length > 0) {
+      reportComposerDraftPersistenceResult(
+        composerDraftPersistenceRef.current!.discardSessions(cleanupSessions),
+      );
+    }
+    const ownerIds = cleanup.flatMap((candidate) => {
+      const ownerId = attachmentOwnersBySession.current.get(
+        candidate.sessionId,
+      );
+      if (ownerId !== candidate.attachmentOwnerId) return [];
+      attachmentReselectionSessionIdsRef.current.delete(candidate.sessionId);
+      attachmentOwnersBySession.current.delete(candidate.sessionId);
+      return ownerId === undefined ? [] : [ownerId];
+    });
+    if (cleanupIds.size > 0) {
+      setComposerDrafts((items) => {
+        let next = items;
+        for (const candidate of cleanup) {
+          // Do not clear text or attachments entered after the acknowledged
+          // snapshot. That newer generation is intentionally retained.
+          if (
+            composerRevision(candidate.sessionId) === candidate.composerRevision
+          ) {
+            next = clearComposerDraftsForSessions(next, [candidate.sessionId]);
+          }
+        }
+        return next;
+      });
+    }
+    for (const ownerId of ownerIds) {
+      void releaseAttachmentOwner(window.piDeck.attachments, ownerId).catch(
+        () => undefined,
+      );
+    }
+
+    // Remove only a row which still names the file main removed. Never clean
+    // by id alone: an incoming canonical row can legitimately reuse that id.
+    const remainingSessions = sessionsRef.current.filter(
+      (session) =>
+        !removed.some(
+          (candidate) =>
+            candidate.sessionId === session.id &&
+            candidate.sessionFile === session.sessionFile,
+        ),
+    );
+    setSessions((items) =>
+      items.filter(
+        (session) =>
+          !removed.some(
+            (candidate) =>
+              candidate.sessionId === session.id &&
+              candidate.sessionFile === session.sessionFile,
+          ),
+      ),
+    );
     if (removedIds.has(selectedSessionIdRef.current)) {
       const nextSession =
         remainingSessions.find((session) => session.runtimeBacked) ??
@@ -4217,13 +4481,33 @@ export function App(): ReactElement {
     scopeWorkspaceId: string | null,
     saveDraft: AgentWorkflowBuilderDraft,
   ): Promise<void> {
-    const generation = beginNavigation();
     const workspaceId = currentWorkspaceRef.current.id;
-    const editorAtSave = workflowBuilderEditors[workspaceId];
-    // The callback belongs to a specific Create/Edit opening. A stale mounted
-    // callback can still start an IPC request, but it cannot mutate a newer
-    // editor when that request settles.
-    if (editorAtSave?.sessionId !== editorSessionId) return;
+    const editorAtSave = workflowBuilderEditorsRef.current[workspaceId];
+    // Acquire App-owned identity before navigation fencing or IPC. A mounted
+    // retained editor can call twice before React has painted a disabled Save.
+    if (
+      editorAtSave?.sessionId !== editorSessionId ||
+      workflowBuilderSaveOperations.current.has(editorSessionId)
+    )
+      return;
+    const operation = Symbol(editorSessionId);
+    workflowBuilderSaveOperations.current.set(editorSessionId, operation);
+    setWorkflowBuilderSavePending((current) => ({
+      ...current,
+      [editorSessionId]: true,
+    }));
+    const generation = beginNavigation();
+    const release = () => {
+      if (
+        workflowBuilderSaveOperations.current.get(editorSessionId) !== operation
+      )
+        return;
+      workflowBuilderSaveOperations.current.delete(editorSessionId);
+      setWorkflowBuilderSavePending((current) => {
+        const { [editorSessionId]: _completed, ...remaining } = current;
+        return remaining;
+      });
+    };
     try {
       const saved = editorAtSave?.definition
         ? await window.piDeck.workflows.updateWorkflow({
@@ -4254,14 +4538,20 @@ export function App(): ReactElement {
       // Clear only the exact snapshot accepted by persistence. This runs even
       // after workspace navigation, while the route/message remain owned by
       // the newer workspace.
-      setWorkflowBuilderEditors((current) =>
+      replaceWorkflowBuilderEditors((current) =>
         completeWorkflowBuilderSave(
           current,
           workspaceId,
           editorSessionId,
           saveDraft,
+          saved.workflow,
+          saved.scopeWorkspaceId,
         ),
       );
+      // The draft/baseline transition above is queued before the matching
+      // operation is released, so returning to a retained editor cannot issue
+      // a create with the old anonymous identity.
+      release();
       if (isNavigationCurrent(generation)) {
         showWorkflowSurface("workflows", generation);
         setWorkflowError(undefined);
@@ -4271,7 +4561,7 @@ export function App(): ReactElement {
       const message = error instanceof Error ? error.message : String(error);
       // This update deliberately does not depend on the current workspace:
       // the request can fail after navigation unmounted its builder.
-      setWorkflowBuilderEditors((current) =>
+      replaceWorkflowBuilderEditors((current) =>
         retainWorkflowBuilderSaveFailure(
           current,
           workspaceId,
@@ -4280,6 +4570,7 @@ export function App(): ReactElement {
           message,
         ),
       );
+      release();
       if (isNavigationCurrent(generation)) setWorkflowError(message);
       throw error;
     }
@@ -4289,7 +4580,7 @@ export function App(): ReactElement {
     (draft: AgentWorkflowBuilderDraft): void => {
       const editorSessionId = workflowBuilderEditor?.sessionId;
       if (editorSessionId === undefined) return;
-      setWorkflowBuilderEditors((current) =>
+      replaceWorkflowBuilderEditors((current) =>
         retainWorkflowBuilderDraft(
           current,
           currentWorkspace.id,
@@ -4308,12 +4599,120 @@ export function App(): ReactElement {
     ]);
   };
 
+  async function refreshLegacyWorkflowShutdownStatus(
+    runId: string,
+  ): Promise<void> {
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
+    const status = await window.piDeck.workflows.getShutdownStatus({ runId });
+    if (
+      !isNavigationCurrent(generation) ||
+      currentWorkspaceRef.current.id !== workspaceId ||
+      workflowView !== "legacyRun" ||
+      legacyWorkflowRunId !== runId
+    )
+      return;
+    setWorkflowShutdownStatuses((current) => ({
+      ...current,
+      [workflowShutdownStatusKey("legacy", runId)]: status,
+    }));
+  }
+
+  async function refreshCanonicalWorkflowShutdownStatus(
+    runId: string,
+  ): Promise<void> {
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
+    const status = await window.piDeck.workflows.canonicalGetShutdownStatus({
+      runId,
+    });
+    if (
+      !isNavigationCurrent(generation) ||
+      currentWorkspaceRef.current.id !== workspaceId ||
+      workflowView !== "occurrenceRun" ||
+      workflowOccurrenceRunId !== runId
+    )
+      return;
+    setWorkflowShutdownStatuses((current) => ({
+      ...current,
+      [workflowShutdownStatusKey("canonical", runId)]: status,
+    }));
+  }
+
+  async function handleRetryLegacyWorkflowShutdown(): Promise<void> {
+    const runId = legacyWorkflowRunId;
+    if (!runId) return;
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
+    try {
+      const status = await window.piDeck.workflows.retryShutdown({ runId });
+      if (
+        !isNavigationCurrent(generation) ||
+        currentWorkspaceRef.current.id !== workspaceId ||
+        workflowView !== "legacyRun" ||
+        legacyWorkflowRunId !== runId
+      )
+        return;
+      setWorkflowShutdownStatuses((current) => ({
+        ...current,
+        [workflowShutdownStatusKey("legacy", runId)]: status,
+      }));
+      setWorkflowError(undefined);
+    } catch (error) {
+      if (
+        isNavigationCurrent(generation) &&
+        currentWorkspaceRef.current.id === workspaceId &&
+        workflowView === "legacyRun" &&
+        legacyWorkflowRunId === runId
+      )
+        setWorkflowError(
+          `Retry shutdown failed: ${workflowActionErrorMessage(error, "The shutdown request was rejected.")}`,
+        );
+    }
+  }
+
   async function handleStopLegacyWorkflow(): Promise<void> {
     if (!legacyWorkflowRunId) return;
     updateLegacyWorkflowRun(
       await window.piDeck.workflows.stopRun({ runId: legacyWorkflowRunId }),
     );
+    await refreshLegacyWorkflowShutdownStatus(legacyWorkflowRunId);
   }
+
+  async function handleRetryCanonicalWorkflowShutdown(): Promise<void> {
+    const runId = workflowOccurrenceRunId;
+    if (!runId) return;
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
+    try {
+      const status = await window.piDeck.workflows.canonicalRetryShutdown({
+        runId,
+      });
+      if (
+        !isNavigationCurrent(generation) ||
+        currentWorkspaceRef.current.id !== workspaceId ||
+        workflowView !== "occurrenceRun" ||
+        workflowOccurrenceRunId !== runId
+      )
+        return;
+      setWorkflowShutdownStatuses((current) => ({
+        ...current,
+        [workflowShutdownStatusKey("canonical", runId)]: status,
+      }));
+      setWorkflowError(undefined);
+    } catch (error) {
+      if (
+        isNavigationCurrent(generation) &&
+        currentWorkspaceRef.current.id === workspaceId &&
+        workflowView === "occurrenceRun" &&
+        workflowOccurrenceRunId === runId
+      )
+        setWorkflowError(
+          `Retry shutdown failed: ${workflowActionErrorMessage(error, "The shutdown request was rejected.")}`,
+        );
+    }
+  }
+
   async function handleRetryLegacyWorkflowStep(
     step: WorkflowStepRun,
   ): Promise<void> {
@@ -4467,20 +4866,26 @@ export function App(): ReactElement {
   async function handleStartAgentWorkflow(
     workflow: WorkflowDefinition,
     inputs: Record<string, string>,
-  ): Promise<void> {
-    const generation = beginNavigation();
-    const run = await window.piDeck.workflows.canonicalStartRun({
+  ) {
+    const workspaceId = currentWorkspaceRef.current.id;
+    const outcome = await window.piDeck.workflows.canonicalStartRun({
       workflowId: workflow.id,
-      workspaceId: currentWorkspaceRef.current.id,
+      workspaceId,
       inputs,
     });
+    if (outcome.status !== "started") return outcome;
+
+    const generation = beginNavigation();
+    const run = outcome.run;
     setWorkflowOccurrenceRuns((current) => [
       run,
       ...current.filter((item) => item.id !== run.id),
     ]);
-    if (!isNavigationCurrent(generation)) return;
+    if (!isNavigationCurrent(generation)) return outcome;
     setWorkflowOccurrenceRunId(run.id);
+    setLegacyWorkflowRunId(undefined);
     showWorkflowSurface("occurrenceRun", generation);
+    return outcome;
   }
 
   async function handleSelectSession(sessionId: string): Promise<void> {
@@ -6652,10 +7057,36 @@ export function App(): ReactElement {
       );
       return false;
     }
+    const ownerId = attachmentOwnersBySession.current.get(session.id);
+    const sessionFile = session.sessionFile;
+    const workspaceId = session.workspaceId;
     intentionallyClosingRuntimeIds.current.add(session.id);
     try {
       await window.piDeck.chat.closeSession({ runtimeId: session.id });
-      discardComposerAttachmentOwner(session.id);
+      // Closing crosses an async IPC boundary. Do not clear an owner/draft
+      // created after the close began, and do not proceed with membership work
+      // for a row whose canonical identity changed underneath the dialog.
+      const current = sessionsRef.current.find(
+        (item) => item.id === session.id && item.sessionFile === sessionFile,
+      );
+      if (
+        current === undefined ||
+        current.workspaceId !== workspaceId ||
+        isSessionBusy(current) ||
+        hasComposerDraft(composerDraftsRef.current, session.id) ||
+        attachmentOwnersBySession.current.get(session.id) !== ownerId
+      ) {
+        setComposerError(
+          "Session details changed while its runtime was closing. Review the session before changing its workspace membership.",
+        );
+        return false;
+      }
+      if (ownerId !== undefined) {
+        attachmentOwnersBySession.current.delete(session.id);
+        void releaseAttachmentOwner(window.piDeck.attachments, ownerId).catch(
+          () => undefined,
+        );
+      }
       setSessions((items) => closeRuntimeInSessionState(items, session.id));
       return true;
     } catch (error) {
@@ -6671,25 +7102,73 @@ export function App(): ReactElement {
     sessionId: string,
     toWorkspaceId: string,
   ): Promise<void> {
+    // The dialog can outlive both navigation and a workspace refresh. Re-read
+    // its target and destination before closing a runtime: a stale click must
+    // never turn an idempotent backend repair into an unintended teardown.
     const session = sessionsRef.current.find((item) => item.id === sessionId);
+    const expectedWorkspaceId =
+      workspaceDialog?.kind === "move" &&
+      workspaceDialog.sessionId === sessionId
+        ? workspaceDialog.workspaceId
+        : undefined;
+    const destination = workspacesRef.current.find(
+      (item) => item.id === toWorkspaceId,
+    );
     if (
       session === undefined ||
       !isSessionDeletable(session, isRealBackendMode) ||
-      typeof session.sessionFile !== "string"
+      typeof session.sessionFile !== "string" ||
+      expectedWorkspaceId === undefined ||
+      session.workspaceId !== expectedWorkspaceId
     ) {
+      setUiMessage(
+        "This session is no longer available in its original workspace. Refresh and review the move.",
+      );
       return;
     }
+    if (session.workspaceId === toWorkspaceId) {
+      setUiMessage("Session is already in this workspace.");
+      return;
+    }
+    if (destination === undefined) {
+      setUiMessage(
+        "The destination workspace is no longer available. Choose another workspace.",
+      );
+      return;
+    }
+    const sessionFile = session.sessionFile;
+    const sourceWorkspaceId = session.workspaceId;
     setWorkspaceDialogBusy(true);
     try {
       if (!(await closeIdleRuntimeForMembershipMutation(session))) return;
-      await window.piDeck.workspaces.moveSession({
-        sessionFile: session.sessionFile,
+      // Closing awaits IPC; check the canonical saved row again before the
+      // membership mutation so an intervening move/removal cannot be applied
+      // to a different owner.
+      const current = sessionsRef.current.find(
+        (item) => item.id === sessionId && item.sessionFile === sessionFile,
+      );
+      if (
+        current === undefined ||
+        current.workspaceId !== sourceWorkspaceId ||
+        !workspacesRef.current.some((item) => item.id === toWorkspaceId)
+      ) {
+        setUiMessage(
+          "Session ownership or destination changed. Review the move again.",
+        );
+        return;
+      }
+      const result = await window.piDeck.workspaces.moveSession({
+        sessionFile,
         toWorkspaceId,
       });
       setSessions((items) =>
         items.map((item) =>
-          item.id === sessionId
-            ? { ...item, workspaceId: toWorkspaceId }
+          item.id === sessionId && item.sessionFile === sessionFile
+            ? {
+                ...item,
+                sessionFile: result.sessionFile,
+                workspaceId: result.workspaceId,
+              }
             : item,
         ),
       );
@@ -7138,48 +7617,91 @@ export function App(): ReactElement {
   }
 
   async function handleDeleteAllSessions(confirmed = false): Promise<void> {
-    const workspaceId = currentWorkspace.id;
-    const savedSessions = savedSessionsForProject(sessions, workspaceId);
+    const workspaceId = currentWorkspaceRef.current.id;
+    const savedSessions = savedSessionsForProject(
+      sessionsRef.current,
+      workspaceId,
+    );
     if (savedSessions.length === 0) {
-      setUiMessage("No inactive saved sessions to delete.");
+      setUiMessage("No offline saved sessions to delete.");
       return;
     }
+    const freshConfirmation = (): BulkDeletionConfirmation =>
+      bulkDeletionConfirmation(
+        workspaceId,
+        savedSessionsForProject(sessionsRef.current, workspaceId),
+        composerDraftsRef.current,
+        composerRevisionBySessionRef.current,
+        attachmentOwnersBySession.current,
+      );
     if (!confirmed) {
-      setWorkspaceDialog({ kind: "deleteAll" });
+      setWorkspaceDialog({
+        kind: "deleteAll",
+        confirmation: freshConfirmation(),
+      });
       return;
     }
+    const confirmation =
+      workspaceDialog?.kind === "deleteAll"
+        ? workspaceDialog.confirmation
+        : undefined;
+    // Capture one fresh ref snapshot. This exact token drives acknowledgement,
+    // IPC arguments, attachment blocking, and result cleanup; no render-time
+    // rows or awaits may slip between those boundaries.
+    const candidates = savedSessionsForProject(
+      sessionsRef.current,
+      workspaceId,
+    );
+    if (
+      confirmation === undefined ||
+      !bulkDeletionConfirmationMatches(
+        confirmation,
+        workspaceId,
+        candidates,
+        composerDraftsRef.current,
+        composerRevisionBySessionRef.current,
+        attachmentOwnersBySession.current,
+      )
+    ) {
+      setWorkspaceDialog({
+        kind: "deleteAll",
+        confirmation: freshConfirmation(),
+      });
+      setUiMessage(
+        "Deletion details changed. Review the updated confirmation before deleting.",
+      );
+      return;
+    }
+    const candidateConfirmations = candidates.map(
+      deletionConfirmationForSession,
+    );
+    const projectId = projectIdForWorkspace(currentWorkspaceRef.current);
 
     await runBusyDialogTransaction(
       workspaceDialogBusyRef,
       setWorkspaceDialogBusy,
       async () => {
-        for (const session of savedSessions) {
-          blockAttachmentOwner(session.id);
+        for (const candidate of candidateConfirmations) {
+          blockAttachmentOwner(candidate.sessionId);
         }
         try {
           const result = await window.piDeck.chat.deleteAllSessions({
             workspaceId,
-            projectId: projectIdForWorkspace(currentWorkspace),
+            projectId,
           });
-          // Counts are not enough when Pi skips individual files. Main returns
-          // the exact canonical files it removed, so drafts on skipped rows stay
-          // intact instead of being blanket-discarded.
+          // The returned canonical file set, rather than an approximate count,
+          // is the only authority for row/draft/owner cleanup.
           finalizeSavedSessionDeletion(
-            savedSessions,
-            savedSessionsForDeletedFiles(
-              savedSessions,
-              result.deletedSessionFiles,
-            ),
+            candidateConfirmations,
+            result.deletedSessionFiles,
           );
           setWorkspaceDialog(undefined);
           setUiMessage(
-            `Deleted ${result.deletedCount} saved session${result.deletedCount === 1 ? "" : "s"}.${result.skippedCount > 0 ? ` Skipped ${result.skippedCount} attached or unavailable session${result.skippedCount === 1 ? "" : "s"}.` : ""}`,
+            `Deleted ${result.deletedCount} saved session${result.deletedCount === 1 ? "" : "s"}.${result.skippedCount > 0 ? ` Skipped ${result.skippedCount} busy or unavailable session${result.skippedCount === 1 ? "" : "s"}.` : ""}`,
           );
         } catch (error) {
-          // Main returns successful prefixes as an exact result. A rejected
-          // bulk request has no confirmed removals, so preserve every draft.
-          for (const session of savedSessions) {
-            unblockAttachmentOwner(session.id);
+          for (const candidate of candidateConfirmations) {
+            unblockAttachmentOwner(candidate.sessionId);
           }
           setUiMessage(
             `Failed to delete saved sessions: ${error instanceof Error ? error.message : String(error)}. Drafts were retained; refresh before retrying.`,
@@ -7234,7 +7756,7 @@ export function App(): ReactElement {
     sessionId: string,
     confirmed = false,
   ): Promise<void> {
-    const session = sessions.find((item) => item.id === sessionId);
+    const session = sessionsRef.current.find((item) => item.id === sessionId);
     if (
       session === undefined ||
       typeof session.sessionFile !== "string" ||
@@ -7244,32 +7766,74 @@ export function App(): ReactElement {
       return;
     }
     if (!confirmed) {
-      setWorkspaceDialog({ kind: "delete", sessionId });
+      setWorkspaceDialog({
+        kind: "delete",
+        sessionId,
+        confirmation: deletionConfirmationForSession(session),
+      });
       return;
     }
-    const sessionFile = session.sessionFile;
+    const confirmation =
+      workspaceDialog?.kind === "delete" &&
+      workspaceDialog.sessionId === sessionId
+        ? workspaceDialog.confirmation
+        : undefined;
+    // Use only the current ref snapshot after acknowledgement. It is then the
+    // sole source for IPC, runtime teardown bookkeeping, and exact cleanup.
+    const candidate = sessionsRef.current.find((item) => item.id === sessionId);
+    if (
+      candidate === undefined ||
+      confirmation === undefined ||
+      !sessionDeletionConfirmationMatches(
+        confirmation,
+        candidate,
+        composerDraftsRef.current,
+        composerRevision(candidate.id),
+        attachmentOwnersBySession.current.get(candidate.id),
+      )
+    ) {
+      if (
+        candidate !== undefined &&
+        typeof candidate.sessionFile === "string"
+      ) {
+        setWorkspaceDialog({
+          kind: "delete",
+          sessionId,
+          confirmation: deletionConfirmationForSession(candidate),
+        });
+      } else {
+        setWorkspaceDialog(undefined);
+      }
+      setUiMessage(
+        "Deletion details changed. Review the updated confirmation before deleting.",
+      );
+      return;
+    }
+    const candidateConfirmation = deletionConfirmationForSession(candidate);
 
     await runBusyDialogTransaction(
       workspaceDialogBusyRef,
       setWorkspaceDialogBusy,
       async () => {
-        blockAttachmentOwner(session.id);
-        if (session.runtimeBacked) {
+        blockAttachmentOwner(candidateConfirmation.sessionId);
+        if (candidateConfirmation.runtimeBacked) {
           // Main must close an attached Pi worker before moving its live
           // session file. Suppress that expected exit during the transaction.
-          intentionallyClosingRuntimeIds.current.add(session.id);
+          intentionallyClosingRuntimeIds.current.add(
+            candidateConfirmation.sessionId,
+          );
         }
         try {
           const result = await window.piDeck.chat.deleteSession({
-            workspaceId: session.workspaceId,
-            ...(session.projectId !== undefined
-              ? { projectId: session.projectId }
+            workspaceId: candidateConfirmation.workspaceId,
+            ...(candidateConfirmation.projectId !== undefined
+              ? { projectId: candidateConfirmation.projectId }
               : {}),
-            sessionFile,
+            sessionFile: candidateConfirmation.sessionFile,
           });
           finalizeSavedSessionDeletion(
-            [session],
-            savedSessionsForDeletedFiles([session], [result.sessionFile]),
+            [candidateConfirmation],
+            [result.sessionFile],
           );
           setWorkspaceDialog(undefined);
           setUiMessage("Deleted Pi session.");
@@ -7277,12 +7841,14 @@ export function App(): ReactElement {
           const message =
             error instanceof Error ? error.message : String(error);
           let runtimeDetached = false;
-          if (session.runtimeBacked) {
+          if (candidateConfirmation.runtimeBacked) {
             try {
               await window.piDeck.chat.getRuntimeStatus({
-                runtimeId: session.id,
+                runtimeId: candidateConfirmation.sessionId,
               });
-              intentionallyClosingRuntimeIds.current.delete(session.id);
+              intentionallyClosingRuntimeIds.current.delete(
+                candidateConfirmation.sessionId,
+              );
             } catch (statusError) {
               runtimeDetached = isDetachedRuntimeError(
                 statusError instanceof Error
@@ -7290,7 +7856,9 @@ export function App(): ReactElement {
                   : String(statusError),
               );
               if (!runtimeDetached) {
-                intentionallyClosingRuntimeIds.current.delete(session.id);
+                intentionallyClosingRuntimeIds.current.delete(
+                  candidateConfirmation.sessionId,
+                );
               }
             }
           }
@@ -7300,10 +7868,13 @@ export function App(): ReactElement {
             // Keep the same row/id so a later resume can atomically transfer its
             // typed draft and still-live attachment tokens to the new runtime.
             setSessions((items) =>
-              closeRuntimeInSessionState(items, session.id),
+              closeRuntimeInSessionState(
+                items,
+                candidateConfirmation.sessionId,
+              ),
             );
           }
-          unblockAttachmentOwner(session.id);
+          unblockAttachmentOwner(candidateConfirmation.sessionId);
           setUiMessage(
             runtimeDetached
               ? `Failed to delete session after closing its runtime: ${message}. The saved file and draft were retained; click the session to resume.`
@@ -8198,9 +8769,18 @@ export function App(): ReactElement {
           onNewWorkspace={() => void handleNewWorkspace()}
           onForkSession={(sessionId) => void handleForkSession(sessionId)}
           onDeleteSession={(sessionId) => void handleDeleteSession(sessionId)}
-          onMoveSession={(sessionId) =>
-            setWorkspaceDialog({ kind: "move", sessionId })
-          }
+          onMoveSession={(sessionId) => {
+            const session = sessionsRef.current.find(
+              (item) => item.id === sessionId,
+            );
+            if (session !== undefined) {
+              setWorkspaceDialog({
+                kind: "move",
+                sessionId,
+                workspaceId: session.workspaceId,
+              });
+            }
+          }}
           onRenameSession={(sessionId) =>
             setWorkspaceDialog({ kind: "renameSession", sessionId })
           }
@@ -8333,6 +8913,12 @@ export function App(): ReactElement {
                     ? {}
                     : { initialDraft: workflowBuilderEditor.draft })}
                   onDraftChange={handleWorkflowBuilderDraftChange}
+                  saving={
+                    workflowBuilderEditor !== undefined &&
+                    workflowBuilderSavePending[
+                      workflowBuilderEditor.sessionId
+                    ] === true
+                  }
                   modelChoices={workflowModelChoices}
                   initialScopeWorkspaceId={
                     workflowBuilderEditor?.definition === undefined
@@ -8352,7 +8938,7 @@ export function App(): ReactElement {
                   }
                   onCancel={() => {
                     const editorSessionId = workflowBuilderEditor!.sessionId;
-                    setWorkflowBuilderEditors((current) =>
+                    replaceWorkflowBuilderEditors((current) =>
                       withoutWorkflowBuilderEditor(
                         current,
                         currentWorkspace.id,
@@ -8376,16 +8962,31 @@ export function App(): ReactElement {
                     setWorkflowOccurrenceRunId(undefined);
                     showWorkflowSurface("runs");
                   }}
+                  shutdownStatus={
+                    workflowShutdownStatuses[
+                      workflowShutdownStatusKey(
+                        "canonical",
+                        selectedWorkflowOccurrenceRun.id,
+                      )
+                    ]
+                  }
+                  onRetryShutdown={handleRetryCanonicalWorkflowShutdown}
                   onStop={() =>
                     executeCanonicalWorkflowMutation({
                       requestRef: workflowMutationRequest,
                       action: "Stop",
-                      mutate: () =>
-                        window.piDeck.workflows.canonicalStopRun({
-                          runId: selectedWorkflowOccurrenceRun.id,
-                          expectedRevision:
-                            selectedWorkflowOccurrenceRun.revision,
-                        }),
+                      mutate: async () => {
+                        const result =
+                          await window.piDeck.workflows.canonicalStopRun({
+                            runId: selectedWorkflowOccurrenceRun.id,
+                            expectedRevision:
+                              selectedWorkflowOccurrenceRun.revision,
+                          });
+                        await refreshCanonicalWorkflowShutdownStatus(
+                          selectedWorkflowOccurrenceRun.id,
+                        );
+                        return result;
+                      },
                       refresh: () =>
                         window.piDeck.workflows.canonicalGetRun({
                           runId: selectedWorkflowOccurrenceRun.id,
@@ -8445,6 +9046,15 @@ export function App(): ReactElement {
                     setLegacyWorkflowRunId(undefined);
                     showWorkflowSurface("runs");
                   }}
+                  shutdownStatus={
+                    workflowShutdownStatuses[
+                      workflowShutdownStatusKey(
+                        "legacy",
+                        selectedLegacyWorkflowRun.id,
+                      )
+                    ]
+                  }
+                  onRetryShutdown={handleRetryLegacyWorkflowShutdown}
                   onStop={handleStopLegacyWorkflow}
                   onRetryStep={handleRetryLegacyWorkflowStep}
                   onRetryCondition={handleRetryLegacyWorkflowCondition}
@@ -8470,16 +9080,20 @@ export function App(): ReactElement {
                   onShowRuns={() => showWorkflowSurface("runs")}
                   onBack={() => showWorkflowSurface("agentHome")}
                   onOpenRun={(run) => {
+                    const generation = beginNavigation();
                     setWorkflowOccurrenceRunId(run.id);
-                    showWorkflowSurface("occurrenceRun");
+                    setLegacyWorkflowRunId(undefined);
+                    showWorkflowSurface("occurrenceRun", generation);
                   }}
                   onOpenLegacyRun={(run) => {
+                    const generation = beginNavigation();
                     setLegacyWorkflowRunId(run.id);
-                    showWorkflowSurface("legacyRun");
+                    setWorkflowOccurrenceRunId(undefined);
+                    showWorkflowSurface("legacyRun", generation);
                   }}
                   onCreate={() => {
                     const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
-                    setWorkflowBuilderEditors((current) => ({
+                    replaceWorkflowBuilderEditors((current) => ({
                       ...current,
                       [currentWorkspace.id]: { sessionId },
                     }));
@@ -8487,7 +9101,7 @@ export function App(): ReactElement {
                   }}
                   onEdit={(workflow) => {
                     const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;
-                    setWorkflowBuilderEditors((current) => ({
+                    replaceWorkflowBuilderEditors((current) => ({
                       ...current,
                       [currentWorkspace.id]: {
                         sessionId,
@@ -8496,6 +9110,7 @@ export function App(): ReactElement {
                     }));
                     showWorkflowSurface("builder");
                   }}
+                  workspaceId={currentWorkspace.id}
                   onStart={handleStartAgentWorkflow}
                 />
               ) : null}
@@ -9063,6 +9678,186 @@ function hasComposerDraft(
   );
 }
 
+function sameAttachmentSelections(
+  left: readonly AttachmentSelectionIdentity[],
+  right: readonly AttachmentSelectionIdentity[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (attachment, index) =>
+        attachment.id === right[index]?.id &&
+        attachment.selectedPathToken === right[index]?.selectedPathToken,
+    )
+  );
+}
+
+function sessionDeletionConfirmation(
+  session: SessionViewModel,
+  drafts: ComposerDraftsBySession,
+  composerRevision: number,
+  attachmentOwnerId?: string,
+): SessionDeletionConfirmation {
+  const draft = composerDraftForSession(drafts, session.id);
+  return {
+    sessionId: session.id,
+    sessionFile: session.sessionFile!,
+    workspaceId: session.workspaceId,
+    ...(session.projectId === undefined
+      ? {}
+      : { projectId: session.projectId }),
+    composerRevision,
+    draftText: draft.text,
+    attachmentSelections: draft.attachments.map((attachment) => ({
+      id: attachment.id,
+      selectedPathToken: attachment.selectedPathToken,
+    })),
+    ...(attachmentOwnerId === undefined ? {} : { attachmentOwnerId }),
+    runtimeBacked: session.runtimeBacked,
+    runtimeBusy: isSessionBusy(session),
+  };
+}
+
+function sessionDeletionConfirmationMatches(
+  confirmation: SessionDeletionConfirmation,
+  session: SessionViewModel,
+  drafts: ComposerDraftsBySession,
+  composerRevision: number,
+  attachmentOwnerId?: string,
+): boolean {
+  if (typeof session.sessionFile !== "string") return false;
+  const current = sessionDeletionConfirmation(
+    session,
+    drafts,
+    composerRevision,
+    attachmentOwnerId,
+  );
+  return (
+    confirmation.sessionId === current.sessionId &&
+    confirmation.sessionFile === current.sessionFile &&
+    confirmation.workspaceId === current.workspaceId &&
+    confirmation.projectId === current.projectId &&
+    confirmation.composerRevision === current.composerRevision &&
+    confirmation.draftText === current.draftText &&
+    confirmation.attachmentOwnerId === current.attachmentOwnerId &&
+    confirmation.runtimeBacked === current.runtimeBacked &&
+    confirmation.runtimeBusy === current.runtimeBusy &&
+    sameAttachmentSelections(
+      confirmation.attachmentSelections,
+      current.attachmentSelections,
+    )
+  );
+}
+
+/**
+ * A delete transaction itself can detach a runtime before its result returns.
+ * Runtime state is therefore part of acknowledgement, but not result cleanup;
+ * identity and composer/owner generations remain exact in both phases.
+ */
+function sessionDeletionCleanupMatches(
+  confirmation: SessionDeletionConfirmation,
+  session: SessionViewModel,
+  drafts: ComposerDraftsBySession,
+  composerRevision: number,
+  attachmentOwnerId?: string,
+): boolean {
+  if (typeof session.sessionFile !== "string") return false;
+  const current = sessionDeletionConfirmation(
+    session,
+    drafts,
+    composerRevision,
+    attachmentOwnerId,
+  );
+  return (
+    confirmation.sessionId === current.sessionId &&
+    confirmation.sessionFile === current.sessionFile &&
+    confirmation.workspaceId === current.workspaceId &&
+    confirmation.projectId === current.projectId &&
+    confirmation.composerRevision === current.composerRevision &&
+    confirmation.draftText === current.draftText &&
+    confirmation.attachmentOwnerId === current.attachmentOwnerId &&
+    sameAttachmentSelections(
+      confirmation.attachmentSelections,
+      current.attachmentSelections,
+    )
+  );
+}
+
+function bulkDeletionConfirmation(
+  workspaceId: string,
+  sessions: readonly SessionViewModel[],
+  drafts: ComposerDraftsBySession,
+  revisions: ReadonlyMap<string, number>,
+  attachmentOwners?: ReadonlyMap<string, string>,
+): BulkDeletionConfirmation {
+  return {
+    workspaceId,
+    sessions: sessions.map((session) =>
+      sessionDeletionConfirmation(
+        session,
+        drafts,
+        revisions.get(session.id) ?? 0,
+        attachmentOwners?.get(session.id),
+      ),
+    ),
+  };
+}
+
+function bulkDeletionConfirmationMatches(
+  confirmation: BulkDeletionConfirmation,
+  workspaceId: string,
+  sessions: readonly SessionViewModel[],
+  drafts: ComposerDraftsBySession,
+  revisions: ReadonlyMap<string, number>,
+  attachmentOwners?: ReadonlyMap<string, string>,
+): boolean {
+  if (
+    confirmation.workspaceId !== workspaceId ||
+    confirmation.sessions.length !== sessions.length
+  ) {
+    return false;
+  }
+  return confirmation.sessions.every((token, index) =>
+    sessionDeletionConfirmationMatches(
+      token,
+      sessions[index]!,
+      drafts,
+      revisions.get(sessions[index]!.id) ?? 0,
+      attachmentOwners?.get(sessions[index]!.id),
+    ),
+  );
+}
+
+function deletionConfirmLabel(
+  confirmation: SessionDeletionConfirmation,
+): string {
+  if (
+    confirmation.draftText.trim().length > 0 ||
+    confirmation.attachmentSelections.length > 0
+  ) {
+    return "Discard draft and delete";
+  }
+  return confirmation.runtimeBacked ? "Stop and delete" : "Delete session";
+}
+
+function deletionConsequences(
+  confirmation: SessionDeletionConfirmation,
+): string[] {
+  const consequences: string[] = [];
+  if (confirmation.draftText.trim().length > 0)
+    consequences.push("unsent draft text");
+  if (confirmation.attachmentSelections.length > 0)
+    consequences.push("selected attachments");
+  if (confirmation.runtimeBacked) {
+    consequences.push(
+      confirmation.runtimeBusy
+        ? "active Pi work will be stopped"
+        : "the attached Pi runtime will be stopped",
+    );
+  }
+  return consequences;
+}
+
 function validateComposerInput(input: {
   attachments: AttachmentDraft[];
   supportsImages: boolean;
@@ -9228,9 +10023,21 @@ function savedSessionsForProject(
   sessions: SessionViewModel[],
   projectId: string,
 ): SessionViewModel[] {
+  // Bulk deletion is deliberately limited to offline saved rows. Main skips
+  // every attached/resuming/busy/workflow-owned file; single deletion remains
+  // the explicit path that may close an attached runtime.
   return sessions.filter(
     (session) =>
       session.resumeBacked === true &&
+      !session.runtimeBacked &&
+      session.isResuming !== true &&
+      !isSessionBusy(session) &&
+      typeof session.sessionFile === "string" &&
+      !sessions.some(
+        (candidate) =>
+          candidate.runtimeBacked &&
+          candidate.sessionFile === session.sessionFile,
+      ) &&
       sessionBelongsToProject(session, projectId),
   );
 }
@@ -9253,7 +10060,7 @@ function removeSavedSessionsForProject(
 ): SessionViewModel[] {
   return sessions.filter(
     (session) =>
-      session.resumeBacked !== true ||
+      (session.resumeBacked !== true && session.runtimeBacked !== true) ||
       !sessionBelongsToProject(session, projectId),
   );
 }
@@ -12221,6 +13028,18 @@ function WorkspaceManagementDialog(props: {
     canManageWorkspaceMembership(session) &&
     (session === undefined ||
       !hasComposerDraft(props.composerDrafts, session.id));
+  const moveTargetAvailable =
+    props.dialog.kind !== "move" || session === undefined
+      ? false
+      : props.dialog.workspaceId === session.workspaceId &&
+        props.workspaces.some(
+          (workspace) => workspace.id === session.workspaceId,
+        );
+  const destinationAvailable = props.workspaces.some(
+    (workspace) =>
+      workspace.id === destinationWorkspaceId &&
+      workspace.id !== session?.workspaceId,
+  );
   const archiveBlockedReason = archiveWorkspaceBlockReason(
     props.sessions,
     props.composerDrafts,
@@ -12229,6 +13048,12 @@ function WorkspaceManagementDialog(props: {
     props.pendingTaskSubmissions,
     props.multitask,
   );
+  const bulkDeletion =
+    props.dialog.kind === "deleteAll" ? props.dialog.confirmation.sessions : [];
+  const bulkDraftCount = bulkDeletion.filter(
+    (item) =>
+      item.draftText.trim().length > 0 || item.attachmentSelections.length > 0,
+  ).length;
   const testId =
     props.dialog.kind === "create"
       ? "workspace-create-dialog"
@@ -12494,7 +13319,12 @@ function WorkspaceManagementDialog(props: {
               Move “{session?.title ?? "this session"}” without changing its Pi
               JSONL file.
             </p>
-            {!membershipMutable ? (
+            {!moveTargetAvailable ? (
+              <p className="workspace-modal-warning">
+                This session is no longer in an available workspace. Refresh and
+                choose it again before moving.
+              </p>
+            ) : !membershipMutable ? (
               <p className="workspace-modal-warning">
                 Finish the active turn and clear any unsent draft before moving
                 this session.
@@ -12504,7 +13334,12 @@ function WorkspaceManagementDialog(props: {
               Destination workspace
               <select
                 aria-label="Destination workspace"
-                disabled={props.busy || !membershipMutable}
+                disabled={
+                  props.busy ||
+                  !membershipMutable ||
+                  !moveTargetAvailable ||
+                  (destinationWorkspaceId.length > 0 && !destinationAvailable)
+                }
                 value={destinationWorkspaceId}
                 onChange={(event) =>
                   setDestinationWorkspaceId(event.target.value)
@@ -12512,9 +13347,7 @@ function WorkspaceManagementDialog(props: {
               >
                 <option value="">Choose workspace…</option>
                 {props.workspaces
-                  .filter(
-                    (workspace) => workspace.id !== props.currentWorkspace.id,
-                  )
+                  .filter((workspace) => workspace.id !== session?.workspaceId)
                   .map((workspace) => (
                     <option key={workspace.id} value={workspace.id}>
                       {workspace.name}
@@ -12530,7 +13363,8 @@ function WorkspaceManagementDialog(props: {
                 disabled={
                   props.busy ||
                   !membershipMutable ||
-                  destinationWorkspaceId.length === 0
+                  !moveTargetAvailable ||
+                  !destinationAvailable
                 }
                 variant="solid"
                 onClick={() =>
@@ -12579,9 +13413,9 @@ function WorkspaceManagementDialog(props: {
         {props.dialog.kind === "delete" ? (
           <DialogConfirmation
             busy={props.busy}
-            confirmLabel="Delete session"
+            confirmLabel={deletionConfirmLabel(props.dialog.confirmation)}
             danger
-            note="This deletes the Pi session file (moved to Trash when possible), unlike Remove from workspace."
+            note={`Delete “${session?.title ?? "this session"}” and its Pi session file (moved to Trash when possible), unlike Remove from workspace.${deletionConsequences(props.dialog.confirmation).length > 0 ? ` This also ${deletionConsequences(props.dialog.confirmation).join(", ")}; Trash cannot restore unsent text or undo tool side effects.` : ""}`}
             onClose={props.onClose}
             onConfirm={() => session && props.onDelete(session.id)}
           />
@@ -12591,7 +13425,7 @@ function WorkspaceManagementDialog(props: {
             busy={props.busy}
             confirmLabel="Delete saved sessions"
             danger
-            note="This deletes inactive Pi session files in this workspace (moved to Trash when possible)."
+            note={`Delete up to ${bulkDeletion.length} offline saved Pi session${bulkDeletion.length === 1 ? "" : "s"} acknowledged in this workspace (moved to Trash when possible).${bulkDraftCount > 0 ? ` Unsent draft text or selected attachments for up to ${bulkDraftCount} offline session${bulkDraftCount === 1 ? "" : "s"} may be discarded only when main confirms their canonical files were deleted.` : ""} Main skips attached, resuming, busy, and workflow-owned sessions. Other unavailable or newly busy candidates may be skipped; only main's returned canonical file set clears drafts and attachments.`}
             onClose={props.onClose}
             onConfirm={props.onDeleteAll}
           />
@@ -15843,19 +16677,21 @@ function statusLabel(status: SessionStatus): string {
 }
 
 function loadSidebarVisiblePreference(): boolean {
-  return localStorage.getItem("piDeck.sidebarVisible") !== "false";
+  return globalThis.localStorage?.getItem("piDeck.sidebarVisible") !== "false";
 }
 
 function saveSidebarVisiblePreference(value: boolean): void {
-  localStorage.setItem("piDeck.sidebarVisible", String(value));
+  globalThis.localStorage?.setItem("piDeck.sidebarVisible", String(value));
 }
 
 function loadUsageStatsVisiblePreference(): boolean {
-  return localStorage.getItem("piDeck.usageStatsVisible") === "true";
+  return (
+    globalThis.localStorage?.getItem("piDeck.usageStatsVisible") === "true"
+  );
 }
 
 function saveUsageStatsVisiblePreference(value: boolean): void {
-  localStorage.setItem("piDeck.usageStatsVisible", String(value));
+  globalThis.localStorage?.setItem("piDeck.usageStatsVisible", String(value));
 }
 
 function formatMessageTime(timestamp: number | undefined): string {
@@ -16099,6 +16935,13 @@ export const __rendererTestHooks = {
   closeRuntimeInSessionState,
   savedSessionsForProject,
   savedSessionsForDeletedFiles,
+  sessionDeletionConfirmation,
+  sessionDeletionConfirmationMatches,
+  sessionDeletionCleanupMatches,
+  bulkDeletionConfirmation,
+  bulkDeletionConfirmationMatches,
+  deletionConfirmLabel,
+  deletionConsequences,
   removeSavedSessionsForProject,
   replaceWorkspaceSavedRows,
   replaceWorkspaceTreeSavedRows,

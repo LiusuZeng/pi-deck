@@ -12,6 +12,8 @@ export interface WorkflowRuntimeOwnershipMetadata {
   itemId: string;
   itemKind: "step" | "condition" | "occurrence";
   workspaceId: string;
+  /** Scheduler allocation identity used to reject late events after reuse. */
+  ownerToken?: string;
   sessionFile?: string;
 }
 
