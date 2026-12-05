@@ -9,7 +9,7 @@ import {
   configureArchiveFixture,
   validateUnarmedArchiveFixture,
 } from "./sm016-archive-fixture.mjs";
-import { runWithFlow } from "./parallel-runtime.mjs";
+import { runWithFlow, validateSetupProof } from "./parallel-runtime.mjs";
 import * as identity from "./sm016-process-identity.mjs";
 import * as profileAdmission from "./profile-admission.mjs";
 

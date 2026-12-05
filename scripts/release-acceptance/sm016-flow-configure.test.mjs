@@ -17,6 +17,10 @@ function syntheticProfile(root) {
   return profile;
 }
 
+test("SM-016 postflight invokes the real proof validator rather than an undefined binding", async () => {
+  await assert.rejects(makeFlow().postflight({}), /SM016_SETUP_PROOF_INVALID/);
+});
+
 test("SM-016 makeFlow.configure creates admitProfile's required run directory", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sm016-flow-configure-"));
   try {

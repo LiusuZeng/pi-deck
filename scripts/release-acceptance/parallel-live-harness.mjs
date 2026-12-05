@@ -281,8 +281,8 @@ const flow = {
     return { archiveFixture, admitted: admittedProfile, setupProof };
   },
   async postflight(context) {
-    const flowRepo = context.repo ?? repo;
-    const flowSetupProofPath = context.setupProofPath ?? setupProofPath;
+    const flowRepo = context.repo;
+    const flowSetupProofPath = context.setupProofPath;
     for (const gate of gates) clearInterval(gate.timer);
     assert.deepEqual(
       distributionHashes(path.join(flowRepo, "dist")),
