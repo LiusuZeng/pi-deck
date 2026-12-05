@@ -29,7 +29,7 @@ test("Vitest and node:test suites remain separate mandatory CI gates", () => {
   );
   assert.equal(
     scripts["test:release-tooling:unit"],
-    "node --test scripts/release-acceptance/*.test.mjs scripts/release-acceptance/*.test.cjs && node scripts/release-acceptance/sm016-process-identity-self-test.mjs && node scripts/release-acceptance/sm016-observer-self-test.mjs",
+    "node --test scripts/release-acceptance/*.test.mjs scripts/release-acceptance/*.test.cjs scripts/release-integration/*.test.mjs && node scripts/release-acceptance/sm016-process-identity-self-test.mjs && node scripts/release-acceptance/sm016-observer-self-test.mjs",
   );
   assert.ok(!scripts["verify:ci"].includes("test:acceptance:parallel"));
 
@@ -59,5 +59,6 @@ test("Vitest and node:test suites remain separate mandatory CI gates", () => {
   assert.deepEqual(Array.from(config.exclude), [
     "default-exclusion",
     "scripts/release-acceptance/**",
+    "scripts/release-integration/**",
   ]);
 });
