@@ -128,6 +128,7 @@ import type {
   ChatPromptDeliveryResult,
   ChatRespondToExtensionUiRequest,
   ChatRuntimeEvent,
+  CanonicalWorkflowStartResult,
   MultitaskModeRequest,
   MultitaskModeUpdateRequest,
   MultitaskSettingsRequest,
@@ -200,6 +201,34 @@ async function invokeValidated<TRequest, TResponse>(options: {
  * schema-validated uncertain-receipt outcome instead, while ordinary failures
  * keep the established rejection contract.
  */
+async function invokeCanonicalWorkflowStart(
+  request: unknown,
+): Promise<CanonicalWorkflowStartResult> {
+  try {
+    const rawResponse: unknown = await ipcRenderer.invoke(
+      ipcChannels.canonicalWorkflowStartRun,
+      request,
+    );
+    const response = apiResponseSchema(workflowRunEnvelopeSchema).parse(
+      rawResponse,
+    );
+    if (response.ok)
+      return { status: "started", id: response.data.id, run: response.data };
+    if (response.error.code === "WORKFLOW_START_NOT_ACCEPTED") {
+      return { status: "notAccepted", message: response.error.message };
+    }
+    return { status: "unknown", message: response.error.message };
+  } catch (error) {
+    return {
+      status: "unknown",
+      message:
+        error instanceof Error
+          ? error.message
+          : "Unable to confirm whether the workflow started.",
+    };
+  }
+}
+
 async function invokeDeliveryAwareChatCommand(
   channel: string,
   request: unknown,
@@ -662,11 +691,9 @@ const api: PiDeckApi = Object.freeze({
       workspaceId: string;
       inputs?: Record<string, string>;
     }) =>
-      invokeValidated({
-        channel: ipcChannels.canonicalWorkflowStartRun,
-        request: canonicalWorkflowStartRunRequestSchema.parse(request),
-        responseSchema: workflowRunEnvelopeSchema,
-      }),
+      invokeCanonicalWorkflowStart(
+        canonicalWorkflowStartRunRequestSchema.parse(request),
+      ),
     canonicalStopRun: (request: { runId: string; expectedRevision: number }) =>
       invokeValidated({
         channel: ipcChannels.canonicalWorkflowStopRun,

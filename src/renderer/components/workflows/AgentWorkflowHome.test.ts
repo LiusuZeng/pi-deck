@@ -264,6 +264,98 @@ describe("AgentWorkflowHome", () => {
     );
   });
 
+  it("retains form values for definite and unknown start outcomes, and submits Enter once", async () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    const start = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "notAccepted",
+        message: "Target is unavailable.",
+      })
+      .mockResolvedValueOnce({
+        status: "unknown",
+        message: "Connection lost.",
+      });
+    render({ workflows: [inputWorkflow], onStart: start, onShowRuns: vi.fn() });
+    act(() => button("Start run").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set?.call(input, "IMPORTANT RUN INPUT");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const form = container!.querySelector("form")!;
+    await act(async () =>
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      ),
+    );
+    expect(start).toHaveBeenCalledWith(inputWorkflow, {
+      target: "IMPORTANT RUN INPUT",
+    });
+    expect(input.value).toBe("IMPORTANT RUN INPUT");
+    expect(container?.textContent).toContain("Target is unavailable.");
+
+    await act(async () =>
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      ),
+    );
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(input.value).toBe("IMPORTANT RUN INPUT");
+    expect(container?.textContent).toContain("Inspect runs");
+    expect(
+      form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled,
+    ).toBe(true);
+  });
+
+  it("keeps composition Enter out of the form submit path", () => {
+    const inputWorkflow = {
+      ...workflow,
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    const start = vi.fn();
+    render({ workflows: [inputWorkflow], onStart: start });
+    act(() => button("Start run").click());
+    const input = container!.querySelector<HTMLInputElement>(
+      'input[name="target"]',
+    )!;
+    act(() => {
+      input.dispatchEvent(
+        new CompositionEvent("compositionstart", { bubbles: true }),
+      );
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it("shows semantic branch and loop routes without implying a linear execution path", () => {
     render({ workflows: [semanticWorkflow], runs: [] });
     const preview = container!.querySelector(".agent-workflow-flow-preview");

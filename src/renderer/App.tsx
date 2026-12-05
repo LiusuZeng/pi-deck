@@ -4866,21 +4866,26 @@ export function App(): ReactElement {
   async function handleStartAgentWorkflow(
     workflow: WorkflowDefinition,
     inputs: Record<string, string>,
-  ): Promise<void> {
-    const generation = beginNavigation();
-    const run = await window.piDeck.workflows.canonicalStartRun({
+  ) {
+    const workspaceId = currentWorkspaceRef.current.id;
+    const outcome = await window.piDeck.workflows.canonicalStartRun({
       workflowId: workflow.id,
-      workspaceId: currentWorkspaceRef.current.id,
+      workspaceId,
       inputs,
     });
+    if (outcome.status !== "started") return outcome;
+
+    const generation = beginNavigation();
+    const run = outcome.run;
     setWorkflowOccurrenceRuns((current) => [
       run,
       ...current.filter((item) => item.id !== run.id),
     ]);
-    if (!isNavigationCurrent(generation)) return;
+    if (!isNavigationCurrent(generation)) return outcome;
     setWorkflowOccurrenceRunId(run.id);
     setLegacyWorkflowRunId(undefined);
     showWorkflowSurface("occurrenceRun", generation);
+    return outcome;
   }
 
   async function handleSelectSession(sessionId: string): Promise<void> {
@@ -9105,6 +9110,7 @@ export function App(): ReactElement {
                     }));
                     showWorkflowSurface("builder");
                   }}
+                  workspaceId={currentWorkspace.id}
                   onStart={handleStartAgentWorkflow}
                 />
               ) : null}

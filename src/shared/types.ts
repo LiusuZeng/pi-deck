@@ -124,6 +124,17 @@ export type CanonicalWorkflowRun = z.infer<typeof workflowRunEnvelopeSchema>;
 export type CanonicalWorkflowStartRunRequest = z.infer<
   typeof canonicalWorkflowStartRunRequestSchema
 >;
+/** Clone-safe receipt for a canonical start request. */
+export type CanonicalWorkflowStartResult =
+  | {
+      status: "started";
+      /** Identity is duplicated for callers that only need to route to the run. */
+      id: string;
+      run: CanonicalWorkflowRun;
+    }
+  | { status: "notAccepted"; message: string }
+  | { status: "unknown"; message: string }
+  | { status: "notSubmitted"; message: string };
 export type CanonicalWorkflowGetRunRequest = z.infer<
   typeof canonicalWorkflowGetRunRequestSchema
 >;
@@ -500,7 +511,7 @@ export interface PiDeckApi {
     onGraphEvent(listener: (event: WorkflowGraphEvent) => void): () => void;
     canonicalStartRun(
       request: CanonicalWorkflowStartRunRequest,
-    ): Promise<CanonicalWorkflowRun>;
+    ): Promise<CanonicalWorkflowStartResult>;
     canonicalStopRun(
       request: CanonicalWorkflowStopRunRequest,
     ): Promise<CanonicalWorkflowRun>;

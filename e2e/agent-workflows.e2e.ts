@@ -2327,3 +2327,58 @@ test("the known empty v2 workflow store boots through the node-ID migration", as
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Run inputs submit once with native Enter through the context bridge", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-e2e-run-input-enter-"),
+  );
+  let app: ElectronApplication | undefined;
+  try {
+    const launched = await launch({
+      PI_DECK_BACKEND: "fake",
+      PI_DECK_HOME: path.join(root, "pideck-home"),
+      PI_DECK_USER_DATA_DIR: path.join(root, "user-data"),
+    });
+    app = launched.app;
+    const { page } = launched;
+    await page.evaluate(async () => {
+      const active = await window.piDeck.workspaces.getActive();
+      if (!active.activeWorkspace) throw new Error("No active workspace");
+      await window.piDeck.workflows.createWorkflow({
+        workspaceId: active.activeWorkspace.id,
+        scopeWorkspaceId: null,
+        workflow: {
+          format: "pi-deck.agent-workflow",
+          schemaVersion: 2,
+          id: "90000000-0000-4000-8000-000000000001",
+          revision: 1,
+          name: "Enter workflow",
+          inputs: [
+            { id: "topic", label: "Topic", type: "text", required: true },
+          ],
+          entryNodeId: "90000000-0000-4000-8000-000000000002",
+          nodes: [
+            {
+              id: "90000000-0000-4000-8000-000000000002",
+              name: "Worker",
+              role: "worker",
+              config: { instructions: "Use the supplied topic." },
+            },
+          ],
+          relationships: [],
+        },
+      });
+    });
+    await page.getByRole("button", { name: "Agent Workflows" }).click();
+    await page.getByRole("button", { name: "Start run" }).click();
+    await page.locator('input[name="topic"]').fill("native Enter");
+    await page.locator('input[name="topic"]').press("Enter");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(
+      page.locator('[aria-label="Live workflow execution graph"]'),
+    ).toBeVisible();
+  } finally {
+    await app?.close().catch(() => undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

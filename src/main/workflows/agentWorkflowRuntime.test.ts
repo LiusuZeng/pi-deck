@@ -3,6 +3,7 @@ import {
   answerWorkflowHumanOccurrence,
   completeWorkflowOccurrence,
   createWorkflowRoleRun,
+  WorkflowStartNotAcceptedError,
   failWorkflowOccurrence,
   readyWorkflowOccurrences,
   retryWorkflowOccurrence,
@@ -96,6 +97,23 @@ describe("agentWorkflow occurrence runtime", () => {
 
     expect(() => createWorkflowRoleRun(definition, "workspace")).toThrow(
       "Timeout seconds is not supported. Remove timeoutSeconds before saving or importing this workflow.",
+    );
+  });
+
+  it("marks input rejection as known before any run can be persisted", () => {
+    const definition = {
+      ...fanoutDefinition("all"),
+      inputs: [
+        {
+          id: "target",
+          label: "Target",
+          type: "text" as const,
+          required: true,
+        },
+      ],
+    };
+    expect(() => createWorkflowRoleRun(definition, "workspace", {})).toThrow(
+      WorkflowStartNotAcceptedError,
     );
   });
 
