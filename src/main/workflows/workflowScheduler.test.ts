@@ -2326,6 +2326,59 @@ describe("WorkflowOccurrenceScheduler fan-out wakeups", () => {
     );
   });
 
+  it("does not wake queued work when an allocation rollback worker exits", async () => {
+    const unexpectedStart = deferred();
+    const fixture = setupSchedulerFanoutFixture(
+      schedulerFanoutDefinition(
+        [schedulerFanoutIds.a, schedulerFanoutIds.b, schedulerFanoutIds.c],
+        2,
+        false,
+        "any",
+      ),
+      {
+        omitSessionFile: (runtimeId) => runtimeId === "runtime-2",
+        closeSession: async (runtimeId) =>
+          runtimeId === "runtime-2"
+            ? {
+                shutdownConfirmed: false,
+                error: new Error("Rollback shutdown is unconfirmed"),
+              }
+            : { shutdownConfirmed: true },
+        onPrompt: (runtimeId) => {
+          if (runtimeId === "runtime-3") unexpectedStart.resolve();
+        },
+      },
+    );
+    await fixture.scheduler.schedule(fixture.initial);
+    expect(fixture.created).toHaveLength(2);
+    expect(fixture.prompted).toEqual(["runtime-1"]);
+    const owner = fixture.owners.get("runtime-2");
+    if (owner === undefined) throw new Error("Missing rollback worker owner");
+
+    await fixture.scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "runtime-2",
+      workflowOwner: owner,
+    });
+
+    expect(
+      fixture.scheduler.getShutdownStatus(fixture.initial.id),
+    ).toMatchObject({
+      status: "idle",
+      pendingRuntimeCount: 0,
+    });
+    expect(await settlesBeforeTimeout(unexpectedStart.promise, 50)).toBe(false);
+    expect(fixture.created).toHaveLength(2);
+    expect(fixture.prompted).toEqual(["runtime-1"]);
+    expect(fixture.releaseCounts.get("runtime-2")).toBe(1);
+    expect(fixture.current().occurrences).toContainEqual(
+      expect.objectContaining({
+        nodeId: schedulerFanoutIds.c,
+        status: "ready",
+      }),
+    );
+  });
+
   it("serializes a worker_exit wake behind a sibling settlement", async () => {
     const siblingSnapshotStarted = deferred();
     const releaseSiblingSnapshot = deferred();

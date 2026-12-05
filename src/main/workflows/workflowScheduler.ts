@@ -1453,7 +1453,7 @@ export class WorkflowOccurrenceScheduler {
         const closing = this.closing.get(event.runtimeId);
         if (closing !== undefined && eventMatchesOwner(event, closing)) {
           this.confirmWorkerExit(closing);
-          this.requestPump(closing.runId);
+          if (closing.wakeRun) this.requestPump(closing.runId);
         }
       }
       return;
