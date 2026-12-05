@@ -22,11 +22,13 @@ Before final freeze:
   existing/new exposure, audit errors and advisory severity. Record remediation,
   an owner-approved disclosed deferral with tracking issue/rationale, or a hold.
   Passing tests and unchanged dependency versions are not security clearance.
-- Confirm every acceptance command is maintained and its actual launch/setup
-  boundary passes provider-free proof, including SM-016 and Parallel. Check
-  the pinned toolchain, fresh private test locations, explicit provider authority,
-  isolated profile prerequisites, required model capabilities, and publication
-  flags. Preflight is not authenticated acceptance or a credential-validity claim.
+- Run `npm run test:release-tooling` to prove credential-free launcher/fixture
+  setup for the maintained SM-016 and Parallel entry points; see
+  [acceptance tooling](release-acceptance-tooling.md). This does not execute or
+  waive their separate authenticated acceptance flows. Check the pinned toolchain,
+  fresh private test locations, explicit provider authority, isolated profile
+  prerequisites, required model capabilities, and publication flags. Setup proof
+  is not authenticated acceptance or a credential-validity claim.
 - For changed recovery, ownership or timing code, use the
   [focused integration rehearsal](release-integration-rehearsal.md) before PR
   review, or retain equivalent focused CI evidence. Check adjacent contracts:
