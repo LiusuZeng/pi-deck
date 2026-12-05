@@ -7042,7 +7042,9 @@ test("bulk delete dialog qualifies offline-looking workflow candidates and retai
   }
 });
 
-test("bulk deletion retains idle and busy attached drafts while clearing only returned offline files", async () => {
+// Keep the stable identity selected by the mandatory release-integration rehearsal.
+test("bulk deletion reports exact removals and releases only deleted saved-session owners", async () => {
+  // Includes idle/busy attached drafts and cleanup limited to returned offline files.
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "pi-deck-e2e-bulk-delete-owners-"),
   );
