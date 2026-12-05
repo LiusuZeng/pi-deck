@@ -190,6 +190,7 @@ export function validateProviderFreeProof(
   assertExactObject(proof, [
     "acceptanceEvidence",
     "appValidationClaimed",
+    "archiveEntryPointProofs",
     "detachedSession",
     "finishedAt",
     "headlessChecks",
@@ -211,6 +212,7 @@ export function validateProviderFreeProof(
     proof.appValidationClaimed !== false
   )
     throw new Error("RELEASE_PROOF_SCOPE_INVALID");
+  assertArchiveEntryPointProofs(proof.archiveEntryPointProofs);
 
   assertExactObject(proof.repository, [
     "dirty",
@@ -267,6 +269,46 @@ export function validateProviderFreeProof(
   )
     throw new Error("RELEASE_PROOF_TIME_INVALID");
   return proof;
+}
+
+function assertArchiveEntryPointProofs(proofs) {
+  if (!Array.isArray(proofs) || proofs.length !== 3)
+    throw new Error("RELEASE_PROOF_ARCHIVE_SETUP_INVALID");
+  assertArchiveEntryPointProof(proofs[0], "parallel");
+  assertArchiveEntryPointProof(proofs[1], "sm016");
+  assertExactObject(proofs[2], ["flow", "omittedSetupRejected"]);
+  if (proofs[2].flow !== "sm016" || proofs[2].omittedSetupRejected !== true)
+    throw new Error("RELEASE_PROOF_ARCHIVE_SETUP_INVALID");
+}
+
+function assertArchiveEntryPointProof(proof, flow) {
+  assertExactObject(proof, ["configured", "flow", "observation", "omitSetup"]);
+  if (
+    proof.flow !== flow ||
+    proof.omitSetup !== false ||
+    proof.configured !== true
+  )
+    throw new Error("RELEASE_PROOF_ARCHIVE_SETUP_INVALID");
+  assertExactObject(proof.observation, ["archive", "close", "installed"]);
+  if (proof.observation.installed !== true)
+    throw new Error("RELEASE_PROOF_ARCHIVE_SETUP_INVALID");
+  assertArchiveReply(proof.observation.close, "runtimeId", "setup-parent-1");
+  assertArchiveReply(
+    proof.observation.archive,
+    "workspaceId",
+    "setup-workspace",
+  );
+}
+
+function assertArchiveReply(reply, key, value) {
+  assertExactObject(reply, ["data", "ok"]);
+  assertExactObject(reply.data, ["fixture", key]);
+  if (
+    reply.ok !== true ||
+    reply.data.fixture !== "provider-free" ||
+    reply.data[key] !== value
+  )
+    throw new Error("RELEASE_PROOF_ARCHIVE_SETUP_INVALID");
 }
 
 function assertExactObject(value, keys) {
