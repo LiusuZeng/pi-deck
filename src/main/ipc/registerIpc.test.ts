@@ -66,23 +66,45 @@ describe("registerValidatedIpc", () => {
     expect(errors.join("\n")).toContain("IPC settings:update rejected");
   });
 
-  it("preserves the narrowly typed pre-persistence workflow rejection", async () => {
+  it("preserves the typed pre-persistence rejection only for canonical start", async () => {
+    const handler = () => {
+      throw new WorkflowStartNotAcceptedError(
+        "Workflow input is required: target",
+      );
+    };
+    registerValidatedIpc({
+      channel: ipcChannels.canonicalWorkflowStartRun,
+      requestSchema: z.undefined(),
+      responseSchema: z.void(),
+      diagnostics: { recordError: () => undefined },
+      handler,
+    });
     registerValidatedIpc({
       channel: ipcChannels.chatPrompt,
       requestSchema: z.undefined(),
       responseSchema: z.void(),
       diagnostics: { recordError: () => undefined },
-      handler: () => {
-        throw new WorkflowStartNotAcceptedError(
-          "Workflow input is required: target",
-        );
-      },
+      handler,
     });
-    const ipcHandler = electronMock.handlers.get(ipcChannels.chatPrompt);
-    await expect(ipcHandler?.({}, undefined)).resolves.toEqual({
+
+    await expect(
+      electronMock.handlers.get(ipcChannels.canonicalWorkflowStartRun)?.(
+        {},
+        undefined,
+      ),
+    ).resolves.toEqual({
       ok: false,
       error: {
         code: "WORKFLOW_START_NOT_ACCEPTED",
+        message: "Workflow input is required: target",
+      },
+    });
+    await expect(
+      electronMock.handlers.get(ipcChannels.chatPrompt)?.({}, undefined),
+    ).resolves.toEqual({
+      ok: false,
+      error: {
+        code: "INTERNAL_ERROR",
         message: "Workflow input is required: target",
       },
     });

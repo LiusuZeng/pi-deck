@@ -202,11 +202,17 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
     for (const input of workflow.inputs)
       if (input.required && !inputValues[input.id]?.trim()) {
         setStartError(`${input.label} is required.`);
-        queueMicrotask(() =>
-          inputDialogRef.current
-            ?.querySelector<HTMLInputElement>(`input[name="${input.id}"]`)
-            ?.focus(),
-        );
+        queueMicrotask(() => {
+          // Input IDs are user-authored schema data, so never interpolate one
+          // into a CSS selector. Comparing the DOM name is safe for quotes,
+          // brackets, and every other valid input ID.
+          const invalidInput = Array.from(
+            inputDialogRef.current?.querySelectorAll<HTMLInputElement>(
+              "input",
+            ) ?? [],
+          ).find((element) => element.name === input.id);
+          invalidInput?.focus();
+        });
         return;
       }
     void start(workflow, inputValues, dialogId);

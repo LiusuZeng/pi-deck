@@ -183,35 +183,48 @@ describe("preload PiDeck API validation", () => {
     ).toThrow();
   });
 
-  it("returns clone-safe workflow start receipts instead of context-bridge Error fields", async () => {
-    electronMock.ipcRenderer.invoke.mockResolvedValue({
+  it("returns clone-safe workflow start receipts and maps generic IPC faults to unknown", async () => {
+    const request = {
+      workflowId: "00000000-0000-4000-8000-000000000001",
+      workspaceId: "workspace",
+      inputs: {},
+    };
+    electronMock.ipcRenderer.invoke.mockResolvedValueOnce({
       ok: false,
       error: {
         code: "WORKFLOW_START_NOT_ACCEPTED",
         message: "Required input is missing.",
       },
     });
-    await expect(
-      api.workflows.canonicalStartRun({
-        workflowId: "00000000-0000-4000-8000-000000000001",
-        workspaceId: "workspace",
-        inputs: {},
-      }),
-    ).resolves.toEqual({
+    await expect(api.workflows.canonicalStartRun(request)).resolves.toEqual({
       status: "notAccepted",
       message: "Required input is missing.",
     });
 
-    electronMock.ipcRenderer.invoke.mockRejectedValue(
+    electronMock.ipcRenderer.invoke.mockResolvedValueOnce({
+      ok: false,
+      error: { code: "INTERNAL_ERROR", message: "Persistence is uncertain." },
+    });
+    await expect(api.workflows.canonicalStartRun(request)).resolves.toEqual({
+      status: "unknown",
+      message: "Persistence is uncertain.",
+    });
+
+    electronMock.ipcRenderer.invoke.mockResolvedValueOnce({
+      ok: true,
+      data: { id: "not-a-workflow-run" },
+    });
+    await expect(
+      api.workflows.canonicalStartRun(request),
+    ).resolves.toMatchObject({ status: "unknown" });
+
+    electronMock.ipcRenderer.invoke.mockRejectedValueOnce(
       new Error("IPC disconnected"),
     );
-    await expect(
-      api.workflows.canonicalStartRun({
-        workflowId: "00000000-0000-4000-8000-000000000001",
-        workspaceId: "workspace",
-        inputs: {},
-      }),
-    ).resolves.toEqual({ status: "unknown", message: "IPC disconnected" });
+    await expect(api.workflows.canonicalStartRun(request)).resolves.toEqual({
+      status: "unknown",
+      message: "IPC disconnected",
+    });
   });
 
   it("returns committed workflow identity in a started receipt", async () => {

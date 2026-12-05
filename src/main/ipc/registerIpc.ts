@@ -27,7 +27,7 @@ export function registerValidatedIpc<TRequest, TResponse>(options: {
         data,
       });
     } catch (error) {
-      const payload = toIpcErrorPayload(error);
+      const payload = toIpcErrorPayload(options.channel, error);
       options.diagnostics.recordError(
         `IPC ${options.channel} rejected: ${payload.message}`,
       );
@@ -39,7 +39,10 @@ export function registerValidatedIpc<TRequest, TResponse>(options: {
   });
 }
 
-function toIpcErrorPayload(error: unknown): IpcErrorPayload {
+function toIpcErrorPayload(
+  channel: IpcChannel,
+  error: unknown,
+): IpcErrorPayload {
   if (error instanceof ZodError) {
     return {
       code: "VALIDATION_ERROR",
@@ -48,7 +51,10 @@ function toIpcErrorPayload(error: unknown): IpcErrorPayload {
     };
   }
 
-  if (error instanceof WorkflowStartNotAcceptedError) {
+  if (
+    channel === "workflows:canonicalStartRun" &&
+    error instanceof WorkflowStartNotAcceptedError
+  ) {
     return {
       code: error.code,
       message: error.message,
