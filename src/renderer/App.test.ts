@@ -3102,6 +3102,117 @@ describe("renderer saved-session deletion ownership", () => {
   });
 });
 
+describe("renderer destructive session confirmation", () => {
+  function savedSession(id: string, sessionFile: string) {
+    return {
+      ...baseSession(),
+      id,
+      sessionFile,
+      workspaceId: "workspace-a",
+      resumeBacked: true,
+      runtimeBacked: false,
+    } as any;
+  }
+
+  it("binds delete acknowledgement to canonical identity, draft revision, attachments, and runtime state", () => {
+    const session = savedSession("saved-a", "/sessions/a.jsonl");
+    const drafts = {
+      [session.id]: {
+        text: "do not lose this",
+        attachments: [{ id: "image", selectedPathToken: "token-a" }],
+        slashOpen: false,
+      },
+    } as any;
+    const token = __rendererTestHooks.sessionDeletionConfirmation(
+      session,
+      drafts,
+      3,
+    );
+
+    expect(__rendererTestHooks.deletionConsequences(token)).toEqual([
+      "unsent draft text",
+      "selected attachments",
+    ]);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        session,
+        drafts,
+        3,
+      ),
+    ).toBe(true);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        { ...session, workspaceId: "workspace-b" },
+        drafts,
+        3,
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        { ...session, projectId: "project-b" },
+        drafts,
+        3,
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        { ...session, runtimeBacked: true, status: "working" },
+        drafts,
+        3,
+      ),
+    ).toBe(false);
+    expect(
+      __rendererTestHooks.sessionDeletionConfirmationMatches(
+        token,
+        session,
+        {
+          ...drafts,
+          [session.id]: { ...drafts[session.id], text: "new text" },
+        },
+        4,
+      ),
+    ).toBe(false);
+  });
+
+  it("requires a new bulk acknowledgement when an exact candidate changes", () => {
+    const first = savedSession("saved-a", "/sessions/a.jsonl");
+    const second = savedSession("saved-b", "/sessions/b.jsonl");
+    const revisions = new Map([
+      [first.id, 1],
+      [second.id, 2],
+    ]);
+    const token = __rendererTestHooks.bulkDeletionConfirmation(
+      "workspace-a",
+      [first, second],
+      {},
+      revisions,
+    );
+
+    expect(
+      __rendererTestHooks.bulkDeletionConfirmationMatches(
+        token,
+        "workspace-a",
+        [first, second],
+        {},
+        revisions,
+      ),
+    ).toBe(true);
+    expect(
+      __rendererTestHooks.bulkDeletionConfirmationMatches(
+        token,
+        "workspace-a",
+        [first],
+        {},
+        revisions,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("renderer attachment actions", () => {
   it("deduplicates dropped and picked attachments by displayed file identity", () => {
     const existing = [

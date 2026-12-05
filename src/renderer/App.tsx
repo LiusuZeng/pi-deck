@@ -1179,6 +1179,23 @@ interface ComposerDraftState {
 
 type ComposerDraftsBySession = Record<string, ComposerDraftState | undefined>;
 
+interface SessionDeletionConfirmation {
+  sessionId: string;
+  sessionFile: string;
+  workspaceId: string;
+  projectId?: string;
+  composerRevision: number;
+  draftText: string;
+  attachmentSelectionIds: readonly string[];
+  runtimeBacked: boolean;
+  runtimeBusy: boolean;
+}
+
+interface BulkDeletionConfirmation {
+  workspaceId: string;
+  sessions: readonly SessionDeletionConfirmation[];
+}
+
 interface PendingTaskSubmission {
   text: string;
   attachments: AttachmentDraft[];
@@ -1201,12 +1218,16 @@ type WorkspaceDialogState =
   | { kind: "rename"; workspaceId: string }
   | { kind: "archive"; workspaceId: string }
   | { kind: "unassigned" }
-  | { kind: "move"; sessionId: string }
+  | { kind: "move"; sessionId: string; workspaceId: string }
   | { kind: "renameSession"; sessionId: string }
   | { kind: "remove"; sessionId: string }
-  | { kind: "delete"; sessionId: string }
+  | {
+      kind: "delete";
+      sessionId: string;
+      confirmation: SessionDeletionConfirmation;
+    }
   | { kind: "fork"; sessionId: string }
-  | { kind: "deleteAll" }
+  | { kind: "deleteAll"; confirmation: BulkDeletionConfirmation }
   | undefined;
 
 interface ModelOption {
@@ -1701,6 +1722,7 @@ export function App(): ReactElement {
   const attachedRecoveryEvents = useRef(new Map<string, ChatRuntimeEvent[]>());
   const rendererDisposedRef = useRef(false);
   const sessionsRef = useRef<SessionViewModel[]>([]);
+  const workspacesRef = useRef<WorkspaceRef[]>([]);
   const composerDraftsRef = useRef<ComposerDraftsBySession>({});
   const composerDraftPersistenceRef = useRef<
     ComposerDraftPersistence | undefined
@@ -1772,6 +1794,7 @@ export function App(): ReactElement {
     void handleCopySelectedDiagnostics();
   });
   sessionsRef.current = sessions;
+  workspacesRef.current = workspaces;
   composerDraftsRef.current = composerDrafts;
 
   useEffect(() => {
@@ -6955,25 +6978,73 @@ export function App(): ReactElement {
     sessionId: string,
     toWorkspaceId: string,
   ): Promise<void> {
+    // The dialog can outlive both navigation and a workspace refresh. Re-read
+    // its target and destination before closing a runtime: a stale click must
+    // never turn an idempotent backend repair into an unintended teardown.
     const session = sessionsRef.current.find((item) => item.id === sessionId);
+    const expectedWorkspaceId =
+      workspaceDialog?.kind === "move" &&
+      workspaceDialog.sessionId === sessionId
+        ? workspaceDialog.workspaceId
+        : undefined;
+    const destination = workspacesRef.current.find(
+      (item) => item.id === toWorkspaceId,
+    );
     if (
       session === undefined ||
       !isSessionDeletable(session, isRealBackendMode) ||
-      typeof session.sessionFile !== "string"
+      typeof session.sessionFile !== "string" ||
+      expectedWorkspaceId === undefined ||
+      session.workspaceId !== expectedWorkspaceId
     ) {
+      setUiMessage(
+        "This session is no longer available in its original workspace. Refresh and review the move.",
+      );
       return;
     }
+    if (session.workspaceId === toWorkspaceId) {
+      setUiMessage("Session is already in this workspace.");
+      return;
+    }
+    if (destination === undefined) {
+      setUiMessage(
+        "The destination workspace is no longer available. Choose another workspace.",
+      );
+      return;
+    }
+    const sessionFile = session.sessionFile;
+    const sourceWorkspaceId = session.workspaceId;
     setWorkspaceDialogBusy(true);
     try {
       if (!(await closeIdleRuntimeForMembershipMutation(session))) return;
-      await window.piDeck.workspaces.moveSession({
-        sessionFile: session.sessionFile,
+      // Closing awaits IPC; check the canonical saved row again before the
+      // membership mutation so an intervening move/removal cannot be applied
+      // to a different owner.
+      const current = sessionsRef.current.find(
+        (item) => item.id === sessionId && item.sessionFile === sessionFile,
+      );
+      if (
+        current === undefined ||
+        current.workspaceId !== sourceWorkspaceId ||
+        !workspacesRef.current.some((item) => item.id === toWorkspaceId)
+      ) {
+        setUiMessage(
+          "Session ownership or destination changed. Review the move again.",
+        );
+        return;
+      }
+      const result = await window.piDeck.workspaces.moveSession({
+        sessionFile,
         toWorkspaceId,
       });
       setSessions((items) =>
         items.map((item) =>
-          item.id === sessionId
-            ? { ...item, workspaceId: toWorkspaceId }
+          item.id === sessionId && item.sessionFile === sessionFile
+            ? {
+                ...item,
+                sessionFile: result.sessionFile,
+                workspaceId: result.workspaceId,
+              }
             : item,
         ),
       );
@@ -7429,7 +7500,43 @@ export function App(): ReactElement {
       return;
     }
     if (!confirmed) {
-      setWorkspaceDialog({ kind: "deleteAll" });
+      setWorkspaceDialog({
+        kind: "deleteAll",
+        confirmation: bulkDeletionConfirmation(
+          workspaceId,
+          savedSessions,
+          composerDraftsRef.current,
+          composerRevisionBySessionRef.current,
+        ),
+      });
+      return;
+    }
+    const confirmation =
+      workspaceDialog?.kind === "deleteAll"
+        ? workspaceDialog.confirmation
+        : undefined;
+    if (
+      confirmation === undefined ||
+      !bulkDeletionConfirmationMatches(
+        confirmation,
+        workspaceId,
+        savedSessionsForProject(sessionsRef.current, workspaceId),
+        composerDraftsRef.current,
+        composerRevisionBySessionRef.current,
+      )
+    ) {
+      setWorkspaceDialog({
+        kind: "deleteAll",
+        confirmation: bulkDeletionConfirmation(
+          workspaceId,
+          savedSessionsForProject(sessionsRef.current, workspaceId),
+          composerDraftsRef.current,
+          composerRevisionBySessionRef.current,
+        ),
+      });
+      setUiMessage(
+        "Deletion details changed. Review the updated confirmation before deleting.",
+      );
       return;
     }
 
@@ -7528,10 +7635,46 @@ export function App(): ReactElement {
       return;
     }
     if (!confirmed) {
-      setWorkspaceDialog({ kind: "delete", sessionId });
+      setWorkspaceDialog({
+        kind: "delete",
+        sessionId,
+        confirmation: sessionDeletionConfirmation(
+          session,
+          composerDraftsRef.current,
+          composerRevision(session.id),
+        ),
+      });
       return;
     }
-    const sessionFile = session.sessionFile;
+    const confirmation =
+      workspaceDialog?.kind === "delete" &&
+      workspaceDialog.sessionId === sessionId
+        ? workspaceDialog.confirmation
+        : undefined;
+    if (
+      confirmation === undefined ||
+      !sessionDeletionConfirmationMatches(
+        confirmation,
+        session,
+        composerDraftsRef.current,
+        composerRevision(session.id),
+      )
+    ) {
+      setWorkspaceDialog({
+        kind: "delete",
+        sessionId,
+        confirmation: sessionDeletionConfirmation(
+          session,
+          composerDraftsRef.current,
+          composerRevision(session.id),
+        ),
+      });
+      setUiMessage(
+        "Deletion details changed. Review the updated confirmation before deleting.",
+      );
+      return;
+    }
+    const sessionFile = confirmation.sessionFile;
 
     await runBusyDialogTransaction(
       workspaceDialogBusyRef,
@@ -8482,9 +8625,18 @@ export function App(): ReactElement {
           onNewWorkspace={() => void handleNewWorkspace()}
           onForkSession={(sessionId) => void handleForkSession(sessionId)}
           onDeleteSession={(sessionId) => void handleDeleteSession(sessionId)}
-          onMoveSession={(sessionId) =>
-            setWorkspaceDialog({ kind: "move", sessionId })
-          }
+          onMoveSession={(sessionId) => {
+            const session = sessionsRef.current.find(
+              (item) => item.id === sessionId,
+            );
+            if (session !== undefined) {
+              setWorkspaceDialog({
+                kind: "move",
+                sessionId,
+                workspaceId: session.workspaceId,
+              });
+            }
+          }}
           onRenameSession={(sessionId) =>
             setWorkspaceDialog({ kind: "renameSession", sessionId })
           }
@@ -9379,6 +9531,114 @@ function hasComposerDraft(
   return Boolean(
     draft && (draft.text.trim().length > 0 || draft.attachments.length > 0),
   );
+}
+
+function sessionDeletionConfirmation(
+  session: SessionViewModel,
+  drafts: ComposerDraftsBySession,
+  composerRevision: number,
+): SessionDeletionConfirmation {
+  const draft = composerDraftForSession(drafts, session.id);
+  return {
+    sessionId: session.id,
+    sessionFile: session.sessionFile!,
+    workspaceId: session.workspaceId,
+    ...(session.projectId === undefined
+      ? {}
+      : { projectId: session.projectId }),
+    composerRevision,
+    draftText: draft.text,
+    attachmentSelectionIds: draft.attachments.map(
+      (attachment) => `${attachment.id}:${attachment.selectedPathToken}`,
+    ),
+    runtimeBacked: session.runtimeBacked,
+    runtimeBusy: isSessionBusy(session),
+  };
+}
+
+function sessionDeletionConfirmationMatches(
+  confirmation: SessionDeletionConfirmation,
+  session: SessionViewModel,
+  drafts: ComposerDraftsBySession,
+  composerRevision: number,
+): boolean {
+  if (typeof session.sessionFile !== "string") return false;
+  const current = sessionDeletionConfirmation(
+    session,
+    drafts,
+    composerRevision,
+  );
+  return (
+    confirmation.sessionId === current.sessionId &&
+    confirmation.sessionFile === current.sessionFile &&
+    confirmation.workspaceId === current.workspaceId &&
+    confirmation.projectId === current.projectId &&
+    confirmation.composerRevision === current.composerRevision &&
+    confirmation.draftText === current.draftText &&
+    confirmation.runtimeBacked === current.runtimeBacked &&
+    confirmation.runtimeBusy === current.runtimeBusy &&
+    confirmation.attachmentSelectionIds.join("\u0000") ===
+      current.attachmentSelectionIds.join("\u0000")
+  );
+}
+
+function bulkDeletionConfirmation(
+  workspaceId: string,
+  sessions: readonly SessionViewModel[],
+  drafts: ComposerDraftsBySession,
+  revisions: ReadonlyMap<string, number>,
+): BulkDeletionConfirmation {
+  return {
+    workspaceId,
+    sessions: sessions.map((session) =>
+      sessionDeletionConfirmation(
+        session,
+        drafts,
+        revisions.get(session.id) ?? 0,
+      ),
+    ),
+  };
+}
+
+function bulkDeletionConfirmationMatches(
+  confirmation: BulkDeletionConfirmation,
+  workspaceId: string,
+  sessions: readonly SessionViewModel[],
+  drafts: ComposerDraftsBySession,
+  revisions: ReadonlyMap<string, number>,
+): boolean {
+  if (
+    confirmation.workspaceId !== workspaceId ||
+    confirmation.sessions.length !== sessions.length
+  ) {
+    return false;
+  }
+  return confirmation.sessions.every((token, index) =>
+    sessionDeletionConfirmationMatches(
+      token,
+      sessions[index]!,
+      drafts,
+      revisions.get(sessions[index]!.id) ?? 0,
+    ),
+  );
+}
+
+function deletionConsequences(
+  confirmation: SessionDeletionConfirmation,
+): string[] {
+  const consequences: string[] = [];
+  if (confirmation.draftText.trim().length > 0)
+    consequences.push("unsent draft text");
+  if (confirmation.attachmentSelectionIds.length > 0)
+    consequences.push("selected attachments");
+  if (confirmation.runtimeBacked) {
+    consequences.push(
+      confirmation.runtimeBusy
+        ? "active Pi work will be stopped"
+        : "the attached Pi runtime will be stopped",
+    );
+  }
+  return consequences;
 }
 
 function validateComposerInput(input: {
@@ -12539,6 +12799,13 @@ function WorkspaceManagementDialog(props: {
     canManageWorkspaceMembership(session) &&
     (session === undefined ||
       !hasComposerDraft(props.composerDrafts, session.id));
+  const moveTargetAvailable =
+    props.dialog.kind !== "move" || session === undefined
+      ? false
+      : props.dialog.workspaceId === session.workspaceId &&
+        props.workspaces.some(
+          (workspace) => workspace.id === session.workspaceId,
+        );
   const archiveBlockedReason = archiveWorkspaceBlockReason(
     props.sessions,
     props.composerDrafts,
@@ -12812,7 +13079,12 @@ function WorkspaceManagementDialog(props: {
               Move “{session?.title ?? "this session"}” without changing its Pi
               JSONL file.
             </p>
-            {!membershipMutable ? (
+            {!moveTargetAvailable ? (
+              <p className="workspace-modal-warning">
+                This session is no longer in an available workspace. Refresh and
+                choose it again before moving.
+              </p>
+            ) : !membershipMutable ? (
               <p className="workspace-modal-warning">
                 Finish the active turn and clear any unsent draft before moving
                 this session.
@@ -12822,7 +13094,9 @@ function WorkspaceManagementDialog(props: {
               Destination workspace
               <select
                 aria-label="Destination workspace"
-                disabled={props.busy || !membershipMutable}
+                disabled={
+                  props.busy || !membershipMutable || !moveTargetAvailable
+                }
                 value={destinationWorkspaceId}
                 onChange={(event) =>
                   setDestinationWorkspaceId(event.target.value)
@@ -12830,9 +13104,7 @@ function WorkspaceManagementDialog(props: {
               >
                 <option value="">Choose workspace…</option>
                 {props.workspaces
-                  .filter(
-                    (workspace) => workspace.id !== props.currentWorkspace.id,
-                  )
+                  .filter((workspace) => workspace.id !== session?.workspaceId)
                   .map((workspace) => (
                     <option key={workspace.id} value={workspace.id}>
                       {workspace.name}
@@ -12848,6 +13120,7 @@ function WorkspaceManagementDialog(props: {
                 disabled={
                   props.busy ||
                   !membershipMutable ||
+                  !moveTargetAvailable ||
                   destinationWorkspaceId.length === 0
                 }
                 variant="solid"
@@ -12897,9 +13170,13 @@ function WorkspaceManagementDialog(props: {
         {props.dialog.kind === "delete" ? (
           <DialogConfirmation
             busy={props.busy}
-            confirmLabel="Delete session"
+            confirmLabel={
+              deletionConsequences(props.dialog.confirmation).length > 0
+                ? "Discard draft and delete"
+                : "Delete session"
+            }
             danger
-            note="This deletes the Pi session file (moved to Trash when possible), unlike Remove from workspace."
+            note={`Delete “${session?.title ?? "this session"}” and its Pi session file (moved to Trash when possible), unlike Remove from workspace.${deletionConsequences(props.dialog.confirmation).length > 0 ? ` This also discards ${deletionConsequences(props.dialog.confirmation).join(", ")}; Trash cannot restore unsent text or undo tool side effects.` : ""}`}
             onClose={props.onClose}
             onConfirm={() => session && props.onDelete(session.id)}
           />
@@ -12909,7 +13186,7 @@ function WorkspaceManagementDialog(props: {
             busy={props.busy}
             confirmLabel="Delete saved sessions"
             danger
-            note="This deletes inactive Pi session files in this workspace (moved to Trash when possible)."
+            note={`Delete inactive Pi session files in this workspace (moved to Trash when possible). ${props.dialog.confirmation.sessions.filter((item) => deletionConsequences(item).length > 0).length > 0 ? "Eligible unsent drafts and attachments will be discarded; attached or unavailable sessions may be skipped." : "Attached or unavailable sessions may be skipped."}`}
             onClose={props.onClose}
             onConfirm={props.onDeleteAll}
           />
@@ -16419,6 +16696,11 @@ export const __rendererTestHooks = {
   closeRuntimeInSessionState,
   savedSessionsForProject,
   savedSessionsForDeletedFiles,
+  sessionDeletionConfirmation,
+  sessionDeletionConfirmationMatches,
+  bulkDeletionConfirmation,
+  bulkDeletionConfirmationMatches,
+  deletionConsequences,
   removeSavedSessionsForProject,
   replaceWorkspaceSavedRows,
   replaceWorkspaceTreeSavedRows,

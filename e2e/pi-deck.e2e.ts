@@ -1088,7 +1088,10 @@ async function pasteTinyImageAttachment(
 async function confirmDeleteSessionDialog(page: Page): Promise<void> {
   const dialog = page.getByTestId("session-delete-dialog");
   await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: "Delete session" }).click();
+  await expect(dialog).toContainText("unlike Remove from workspace");
+  await dialog
+    .getByRole("button", { name: /Delete session|Discard draft and delete/ })
+    .click();
 }
 
 async function selectPromptDestinationInUi(
