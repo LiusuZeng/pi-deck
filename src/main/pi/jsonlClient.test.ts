@@ -763,6 +763,64 @@ test("fake RPC can record a prompt and disconnect before responding", async () =
   }
 });
 
+for (const outcome of ["release", "abort"] as const) {
+  test(`fake RPC completion barrier holds the turn until ${outcome}`, async () => {
+    const root = mkdtempSync(
+      path.join(tmpdir(), "pi-deck-completion-barrier-"),
+    );
+    const releaseFile = path.join(root, "release");
+    const client = spawnFake([
+      "--stream-delay-ms",
+      "0",
+      "--prompt-completion-release-file",
+      releaseFile,
+    ]);
+    const terminals: RpcEventRecord[] = [];
+    client.on("event", (event: RpcEventRecord) => {
+      if (event.type === "agent_end") terminals.push(event);
+    });
+    try {
+      await client.request("prompt", { text: "held ordinary turn" });
+      // Deliberately outlast this zero-delay stream. No terminal may arrive
+      // until release, and RPC state must remain responsive and active.
+      await assert.rejects(
+        waitForEvent(client, (event) => event.type === "agent_end", 50),
+        /Timed out waiting for RPC event/,
+      );
+      assert.equal(terminals.length, 0);
+      assert.equal(
+        ((await client.request("get_state")) as { isStreaming: boolean })
+          .isStreaming,
+        true,
+      );
+      const ended = waitForEvent(client, (event) => event.type === "agent_end");
+      if (outcome === "abort") await client.request("abort");
+      else writeFileSync(releaseFile, "release\n");
+      assert.equal(
+        (await ended).status,
+        outcome === "abort" ? "aborted" : "completed",
+      );
+      if (outcome === "abort") {
+        // A later release cannot resurrect an aborted turn's completion.
+        writeFileSync(releaseFile, "release\n");
+        await assert.rejects(
+          waitForEvent(client, (event) => event.type === "agent_end", 50),
+          /Timed out waiting for RPC event/,
+        );
+      }
+      assert.equal(terminals.length, 1);
+      assert.equal(
+        ((await client.request("get_state")) as { isStreaming: boolean })
+          .isStreaming,
+        false,
+      );
+    } finally {
+      client.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 async function assertTimedOutPromptResponseBarrier(
   spawnClient: (barrierDir: string) => JsonlRpcClient,
 ): Promise<void> {
