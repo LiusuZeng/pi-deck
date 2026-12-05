@@ -79,6 +79,7 @@ export interface WorkflowShutdownStatus {
 
 interface RetainedRuntimeOwner extends WorkflowRuntimeEventOwner {
   runtimeId: string;
+  workspaceId: string;
   claim?: WorkflowRuntimeOwnershipClaim | undefined;
   released?: boolean | undefined;
 }
@@ -102,6 +103,11 @@ export interface WorkflowSchedulerDependencies {
   getRun?(runId: string): Promise<WorkflowRun>;
   persist(run: WorkflowRun): Promise<WorkflowRun>;
   emit(run: WorkflowRun): void;
+  /** Ephemeral notification after a retained child is conclusively released. */
+  onShutdownStatusChange?(
+    status: WorkflowShutdownStatus,
+    workspaceId: string,
+  ): void;
   now?: () => number;
 }
 
@@ -557,6 +563,7 @@ export class WorkflowScheduler {
         void this.closeAndReleaseQuietly(session.runtimeId, {
           runtimeId: session.runtimeId,
           runId,
+          workspaceId: run.workspaceId,
           itemId,
           itemKind,
           ownerToken,
@@ -581,6 +588,7 @@ export class WorkflowScheduler {
           void this.closeAndReleaseQuietly(session.runtimeId, {
             runtimeId: session.runtimeId,
             runId,
+            workspaceId: run.workspaceId,
             itemId,
             itemKind,
             ownerToken,
@@ -618,6 +626,7 @@ export class WorkflowScheduler {
         const active: ActiveStep = {
           runtimeId: session.runtimeId,
           runId,
+          workspaceId: run.workspaceId,
           itemId: step.id,
           itemKind: "step",
           ownerToken,
@@ -686,6 +695,7 @@ export class WorkflowScheduler {
           void this.closeAndReleaseQuietly(session.runtimeId, {
             runtimeId: session.runtimeId,
             runId,
+            workspaceId: run.workspaceId,
             itemId,
             itemKind,
             ownerToken,
@@ -707,6 +717,7 @@ export class WorkflowScheduler {
         const active: ActiveStep = {
           runtimeId: session.runtimeId,
           runId,
+          workspaceId: run.workspaceId,
           itemId: conditionEntry!.id,
           itemKind: "condition",
           ownerToken,
@@ -889,8 +900,23 @@ export class WorkflowScheduler {
   private confirmWorkerExit(owner: RetainedRuntimeOwner): void {
     const closing = this.closingByRuntime.get(owner.runtimeId);
     if (closing !== undefined && !ownersMatch(closing, owner)) return;
-    if (closing !== undefined) this.closingByRuntime.delete(owner.runtimeId);
-    releaseRetainedOwner(closing ?? owner);
+    if (closing !== undefined) {
+      this.closingByRuntime.delete(owner.runtimeId);
+      releaseRetainedOwner(closing);
+      this.notifyShutdownStatusChange(closing);
+    }
+  }
+
+  private notifyShutdownStatusChange(owner: RetainedRuntimeOwner): void {
+    try {
+      this.dependencies.onShutdownStatusChange?.(
+        this.getShutdownStatus(owner.runId),
+        owner.workspaceId,
+      );
+    } catch {
+      // Ephemeral renderer refresh must never alter the durable workflow or
+      // prevent ownership release after confirmed child exit.
+    }
   }
 
   async shutdown(reason: "appQuit" | "reset" = "appQuit"): Promise<void> {
@@ -949,9 +975,10 @@ export class WorkflowScheduler {
         // values are retained as unresolved, never treated as exit proof.
         confirmed = result?.shutdownConfirmed === true;
         if (confirmed) {
-          if (this.closingByRuntime.get(runtimeId) === retained)
-            this.closingByRuntime.delete(runtimeId);
+          const removed = this.closingByRuntime.get(runtimeId) === retained;
+          if (removed) this.closingByRuntime.delete(runtimeId);
           releaseRetainedOwner(retained);
+          if (removed) this.notifyShutdownStatusChange(retained);
         }
         return confirmed;
       } catch {
@@ -1642,11 +1669,6 @@ export class WorkflowOccurrenceScheduler {
     this.startClosing(this.captureRunOwners(runId, sourceRuntimeId));
   }
 
-  private drainClosingRun(runId: string): void {
-    this.startClosing(
-      [...this.closing.values()].filter((owner) => owner.runId === runId),
-    );
-  }
   private async closeActiveRuntime(
     runtimeId: string,
     owner: ActiveOccurrence,
@@ -1737,6 +1759,7 @@ export class WorkflowOccurrenceScheduler {
           void this.closeAndReleaseQuietly(runtimeId, {
             runtimeId,
             runId,
+            workspaceId,
             itemId: occurrence.id,
             itemKind: "occurrence",
             ownerToken,
@@ -1758,6 +1781,7 @@ export class WorkflowOccurrenceScheduler {
         owner = {
           runtimeId,
           runId,
+          workspaceId,
           itemId: occurrence.id,
           itemKind: "occurrence",
           ownerToken,
@@ -1849,6 +1873,7 @@ export class WorkflowOccurrenceScheduler {
             void this.closeAndReleaseQuietly(runtimeId, {
               runtimeId,
               runId,
+              workspaceId,
               itemId: occurrence.id,
               itemKind: "occurrence",
               ownerToken,
@@ -2041,8 +2066,23 @@ export class WorkflowOccurrenceScheduler {
   private confirmWorkerExit(owner: RetainedRuntimeOwner): void {
     const closing = this.closing.get(owner.runtimeId);
     if (closing !== undefined && !ownersMatch(closing, owner)) return;
-    if (closing !== undefined) this.closing.delete(owner.runtimeId);
-    releaseRetainedOwner(closing ?? owner);
+    if (closing !== undefined) {
+      this.closing.delete(owner.runtimeId);
+      releaseRetainedOwner(closing);
+      this.notifyShutdownStatusChange(closing);
+    }
+  }
+
+  private notifyShutdownStatusChange(owner: RetainedRuntimeOwner): void {
+    try {
+      this.dependencies.onShutdownStatusChange?.(
+        this.getShutdownStatus(owner.runId),
+        owner.workspaceId,
+      );
+    } catch {
+      // Ephemeral renderer refresh must never alter the durable workflow or
+      // prevent ownership release after confirmed child exit.
+    }
   }
 
   private async closeAndReleaseQuietly(
@@ -2071,9 +2111,10 @@ export class WorkflowOccurrenceScheduler {
         // capacity and the workflow claim until worker_exit or a later retry.
         confirmed = result?.shutdownConfirmed === true;
         if (confirmed) {
-          if (this.closing.get(runtimeId) === retained)
-            this.closing.delete(runtimeId);
+          const removed = this.closing.get(runtimeId) === retained;
+          if (removed) this.closing.delete(runtimeId);
           releaseRetainedOwner(retained);
+          if (removed) this.notifyShutdownStatusChange(retained);
         }
         return confirmed;
       } catch {

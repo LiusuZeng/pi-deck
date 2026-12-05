@@ -711,12 +711,23 @@ export const workflowGraphEventSchema = z
   })
   .strict();
 export type WorkflowGraphEvent = z.infer<typeof workflowGraphEventSchema>;
-export const canonicalWorkflowEventSchema = z
-  .object({
-    type: z.literal("workflow_occurrence_run_updated"),
-    run: workflowRunEnvelopeSchema,
-  })
-  .strict();
+export const canonicalWorkflowEventSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("workflow_occurrence_run_updated"),
+      run: workflowRunEnvelopeSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("workflow_shutdown_status_changed"),
+      workspaceId: workspaceIdSchema,
+      runId: workflowIdSchema,
+      status: z.enum(["idle", "shutdown_pending"]),
+      pendingRuntimeCount: z.number().int().nonnegative(),
+    })
+    .strict(),
+]);
 export type CanonicalWorkflowEvent = z.infer<
   typeof canonicalWorkflowEventSchema
 >;

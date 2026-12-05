@@ -255,6 +255,7 @@ export function WorkflowOccurrenceRunView(
   // admits exactly one destructive mutation, so every request uses the same
   // rendered revision and Stop cannot race an in-flight Human Answer.
   const mutationInFlight = useRef(false);
+  const [mutationError, setMutationError] = useState<string>();
   const [selectedNodeId, setSelectedNodeId] = useState<string>();
   const nodes = props.run.definition.nodes;
   const groups = nodes
@@ -291,8 +292,19 @@ export function WorkflowOccurrenceRunView(
     if (mutationInFlight.current) return;
     mutationInFlight.current = true;
     setBusy(busyId);
+    setMutationError(undefined);
     try {
       await action();
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "string"
+            ? error
+            : "The workflow request was rejected.";
+      setMutationError(
+        `${busyId === "__retry-shutdown__" ? "Retry shutdown" : "Workflow action"} failed: ${message.trim() || "The workflow request was rejected."}`,
+      );
     } finally {
       mutationInFlight.current = false;
       setBusy(undefined);
@@ -359,6 +371,11 @@ export function WorkflowOccurrenceRunView(
             Retry shutdown
           </button>
         </section>
+      ) : null}
+      {mutationError ? (
+        <p className="workflow-error" role="alert">
+          {mutationError}
+        </p>
       ) : null}
 
       <section

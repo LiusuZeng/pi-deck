@@ -657,6 +657,15 @@ export const workflowEventSchema = z.discriminatedUnion("type", [
       reason: z.string().min(1),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal("workflow_shutdown_status_changed"),
+      workspaceId: z.string().min(1).max(120),
+      runId: workflowIdSchema,
+      status: z.enum(["idle", "shutdown_pending"]),
+      pendingRuntimeCount: z.number().int().nonnegative(),
+    })
+    .strict(),
 ]);
 
 export type WorkflowModelOverride = z.infer<typeof workflowModelOverrideSchema>;

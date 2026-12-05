@@ -363,6 +363,25 @@ function upsertCanonicalWorkflowRun(
   return [run, ...current.filter((item) => item.id !== run.id)];
 }
 
+type WorkflowShutdownScheduler = "legacy" | "canonical";
+
+function workflowShutdownStatusKey(
+  scheduler: WorkflowShutdownScheduler,
+  runId: string,
+): string {
+  return `${scheduler}:${runId}`;
+}
+
+function workflowActionErrorMessage(error: unknown, fallback: string): string {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return message.trim() || fallback;
+}
+
 type CanonicalWorkflowMutationAction = "Retry" | "Stop" | "Answer";
 type WorkflowMutationStateUpdater<T> = (update: (current: T) => T) => void;
 
@@ -3032,37 +3051,86 @@ export function App(): ReactElement {
   }, [composerDraftPersistenceReady]);
 
   useEffect(() => {
+    const generation = navigationGeneration.current;
     return window.piDeck.workflows.onCanonicalEvent((event) => {
+      if (event.type === "workflow_shutdown_status_changed") {
+        if (!isNavigationCurrent(generation)) return;
+        if (
+          event.workspaceId !== currentWorkspace.id ||
+          workflowView !== "occurrenceRun" ||
+          workflowOccurrenceRunId !== event.runId
+        )
+          return;
+        setWorkflowShutdownStatuses((current) => ({
+          ...current,
+          [workflowShutdownStatusKey("canonical", event.runId)]: {
+            runId: event.runId,
+            status: event.status,
+            pendingRuntimeCount: event.pendingRuntimeCount,
+          },
+        }));
+        return;
+      }
       const run = event.run;
       setWorkflowOccurrenceRuns((current) =>
         upsertCanonicalWorkflowRun(current, run),
       );
     });
-  }, []);
+  }, [currentWorkspace.id, workflowOccurrenceRunId, workflowView]);
 
   useEffect(() => {
-    const runId = workflowOccurrenceRunId ?? legacyWorkflowRunId;
-    if (!runId) return;
-    const getStatus = workflowOccurrenceRunId
-      ? window.piDeck.workflows.canonicalGetShutdownStatus
-      : window.piDeck.workflows.getShutdownStatus;
-    if (typeof getStatus !== "function") return;
-    const load = getStatus({ runId });
-    void load
-      .then((status) =>
+    const selected =
+      workflowView === "occurrenceRun" && workflowOccurrenceRunId
+        ? {
+            scheduler: "canonical" as const,
+            runId: workflowOccurrenceRunId,
+            getStatus: window.piDeck.workflows.canonicalGetShutdownStatus,
+          }
+        : workflowView === "legacyRun" && legacyWorkflowRunId
+          ? {
+              scheduler: "legacy" as const,
+              runId: legacyWorkflowRunId,
+              getStatus: window.piDeck.workflows.getShutdownStatus,
+            }
+          : undefined;
+    if (selected === undefined || typeof selected.getStatus !== "function")
+      return;
+    const runId = selected.runId;
+    const scheduler = selected.scheduler;
+    const workspaceId = currentWorkspace.id;
+    const generation = navigationGeneration.current;
+    let disposed = false;
+    void selected
+      .getStatus({ runId })
+      .then((status) => {
+        if (
+          disposed ||
+          !isNavigationCurrent(generation) ||
+          currentWorkspaceRef.current.id !== workspaceId ||
+          (scheduler === "canonical"
+            ? workflowView !== "occurrenceRun" ||
+              workflowOccurrenceRunId !== runId
+            : workflowView !== "legacyRun" || legacyWorkflowRunId !== runId)
+        )
+          return;
         setWorkflowShutdownStatuses((current) => ({
           ...current,
-          [runId]: status,
-        })),
-      )
+          [workflowShutdownStatusKey(scheduler, runId)]: status,
+        }));
+      })
       .catch(() => undefined);
+    return () => {
+      disposed = true;
+    };
   }, [
+    currentWorkspace.id,
     legacyWorkflowRunId,
     workflowOccurrenceRunId,
     workflowOccurrenceRuns.find((run) => run.id === workflowOccurrenceRunId)
       ?.updatedAtMs,
     legacyWorkflowRuns.find((run) => run.id === legacyWorkflowRunId)
       ?.updatedAtMs,
+    workflowView,
   ]);
 
   useEffect(() => {
@@ -3117,6 +3185,7 @@ export function App(): ReactElement {
     if (workflowView === undefined) return;
     let disposed = false;
     const workspaceId = currentWorkspace.id;
+    const generation = navigationGeneration.current;
     const refresh = async (): Promise<void> => {
       setWorkflowLoading(true);
       try {
@@ -3184,7 +3253,25 @@ export function App(): ReactElement {
       }
     };
     void refresh();
-    const unsubscribe = window.piDeck.workflows.onEvent(() => {
+    const unsubscribe = window.piDeck.workflows.onEvent((event) => {
+      if (event.type === "workflow_shutdown_status_changed") {
+        if (
+          !isNavigationCurrent(generation) ||
+          event.workspaceId !== workspaceId ||
+          workflowView !== "legacyRun" ||
+          legacyWorkflowRunId !== event.runId
+        )
+          return;
+        setWorkflowShutdownStatuses((current) => ({
+          ...current,
+          [workflowShutdownStatusKey("legacy", event.runId)]: {
+            runId: event.runId,
+            status: event.status,
+            pendingRuntimeCount: event.pendingRuntimeCount,
+          },
+        }));
+        return;
+      }
       // Legacy scheduler events carry IDs only; reload the compatibility
       // snapshots so active retries and human gates remain actionable.
       void refresh();
@@ -4341,28 +4428,73 @@ export function App(): ReactElement {
   async function refreshLegacyWorkflowShutdownStatus(
     runId: string,
   ): Promise<void> {
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
     const status = await window.piDeck.workflows.getShutdownStatus({ runId });
-    setWorkflowShutdownStatuses((current) => ({ ...current, [runId]: status }));
+    if (
+      !isNavigationCurrent(generation) ||
+      currentWorkspaceRef.current.id !== workspaceId ||
+      workflowView !== "legacyRun" ||
+      legacyWorkflowRunId !== runId
+    )
+      return;
+    setWorkflowShutdownStatuses((current) => ({
+      ...current,
+      [workflowShutdownStatusKey("legacy", runId)]: status,
+    }));
   }
 
   async function refreshCanonicalWorkflowShutdownStatus(
     runId: string,
   ): Promise<void> {
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
     const status = await window.piDeck.workflows.canonicalGetShutdownStatus({
       runId,
     });
-    setWorkflowShutdownStatuses((current) => ({ ...current, [runId]: status }));
+    if (
+      !isNavigationCurrent(generation) ||
+      currentWorkspaceRef.current.id !== workspaceId ||
+      workflowView !== "occurrenceRun" ||
+      workflowOccurrenceRunId !== runId
+    )
+      return;
+    setWorkflowShutdownStatuses((current) => ({
+      ...current,
+      [workflowShutdownStatusKey("canonical", runId)]: status,
+    }));
   }
 
   async function handleRetryLegacyWorkflowShutdown(): Promise<void> {
-    if (!legacyWorkflowRunId) return;
-    const status = await window.piDeck.workflows.retryShutdown({
-      runId: legacyWorkflowRunId,
-    });
-    setWorkflowShutdownStatuses((current) => ({
-      ...current,
-      [legacyWorkflowRunId]: status,
-    }));
+    const runId = legacyWorkflowRunId;
+    if (!runId) return;
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
+    try {
+      const status = await window.piDeck.workflows.retryShutdown({ runId });
+      if (
+        !isNavigationCurrent(generation) ||
+        currentWorkspaceRef.current.id !== workspaceId ||
+        workflowView !== "legacyRun" ||
+        legacyWorkflowRunId !== runId
+      )
+        return;
+      setWorkflowShutdownStatuses((current) => ({
+        ...current,
+        [workflowShutdownStatusKey("legacy", runId)]: status,
+      }));
+      setWorkflowError(undefined);
+    } catch (error) {
+      if (
+        isNavigationCurrent(generation) &&
+        currentWorkspaceRef.current.id === workspaceId &&
+        workflowView === "legacyRun" &&
+        legacyWorkflowRunId === runId
+      )
+        setWorkflowError(
+          `Retry shutdown failed: ${workflowActionErrorMessage(error, "The shutdown request was rejected.")}`,
+        );
+    }
   }
 
   async function handleStopLegacyWorkflow(): Promise<void> {
@@ -4374,14 +4506,37 @@ export function App(): ReactElement {
   }
 
   async function handleRetryCanonicalWorkflowShutdown(): Promise<void> {
-    if (!workflowOccurrenceRunId) return;
-    const status = await window.piDeck.workflows.canonicalRetryShutdown({
-      runId: workflowOccurrenceRunId,
-    });
-    setWorkflowShutdownStatuses((current) => ({
-      ...current,
-      [workflowOccurrenceRunId]: status,
-    }));
+    const runId = workflowOccurrenceRunId;
+    if (!runId) return;
+    const generation = navigationGeneration.current;
+    const workspaceId = currentWorkspaceRef.current.id;
+    try {
+      const status = await window.piDeck.workflows.canonicalRetryShutdown({
+        runId,
+      });
+      if (
+        !isNavigationCurrent(generation) ||
+        currentWorkspaceRef.current.id !== workspaceId ||
+        workflowView !== "occurrenceRun" ||
+        workflowOccurrenceRunId !== runId
+      )
+        return;
+      setWorkflowShutdownStatuses((current) => ({
+        ...current,
+        [workflowShutdownStatusKey("canonical", runId)]: status,
+      }));
+      setWorkflowError(undefined);
+    } catch (error) {
+      if (
+        isNavigationCurrent(generation) &&
+        currentWorkspaceRef.current.id === workspaceId &&
+        workflowView === "occurrenceRun" &&
+        workflowOccurrenceRunId === runId
+      )
+        setWorkflowError(
+          `Retry shutdown failed: ${workflowActionErrorMessage(error, "The shutdown request was rejected.")}`,
+        );
+    }
   }
 
   async function handleRetryLegacyWorkflowStep(
@@ -4550,6 +4705,7 @@ export function App(): ReactElement {
     ]);
     if (!isNavigationCurrent(generation)) return;
     setWorkflowOccurrenceRunId(run.id);
+    setLegacyWorkflowRunId(undefined);
     showWorkflowSurface("occurrenceRun", generation);
   }
 
@@ -8447,7 +8603,12 @@ export function App(): ReactElement {
                     showWorkflowSurface("runs");
                   }}
                   shutdownStatus={
-                    workflowShutdownStatuses[selectedWorkflowOccurrenceRun.id]
+                    workflowShutdownStatuses[
+                      workflowShutdownStatusKey(
+                        "canonical",
+                        selectedWorkflowOccurrenceRun.id,
+                      )
+                    ]
                   }
                   onRetryShutdown={handleRetryCanonicalWorkflowShutdown}
                   onStop={() =>
@@ -8526,7 +8687,12 @@ export function App(): ReactElement {
                     showWorkflowSurface("runs");
                   }}
                   shutdownStatus={
-                    workflowShutdownStatuses[selectedLegacyWorkflowRun.id]
+                    workflowShutdownStatuses[
+                      workflowShutdownStatusKey(
+                        "legacy",
+                        selectedLegacyWorkflowRun.id,
+                      )
+                    ]
                   }
                   onRetryShutdown={handleRetryLegacyWorkflowShutdown}
                   onStop={handleStopLegacyWorkflow}
@@ -8554,12 +8720,16 @@ export function App(): ReactElement {
                   onShowRuns={() => showWorkflowSurface("runs")}
                   onBack={() => showWorkflowSurface("agentHome")}
                   onOpenRun={(run) => {
+                    const generation = beginNavigation();
                     setWorkflowOccurrenceRunId(run.id);
-                    showWorkflowSurface("occurrenceRun");
+                    setLegacyWorkflowRunId(undefined);
+                    showWorkflowSurface("occurrenceRun", generation);
                   }}
                   onOpenLegacyRun={(run) => {
+                    const generation = beginNavigation();
                     setLegacyWorkflowRunId(run.id);
-                    showWorkflowSurface("legacyRun");
+                    setWorkflowOccurrenceRunId(undefined);
+                    showWorkflowSurface("legacyRun", generation);
                   }}
                   onCreate={() => {
                     const sessionId = `workflow-builder-${++workflowBuilderEditorSessionSequence.current}`;

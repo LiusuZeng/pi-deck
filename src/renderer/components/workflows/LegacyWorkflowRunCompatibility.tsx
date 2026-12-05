@@ -43,7 +43,13 @@ export function LegacyWorkflowRunCompatibility(props: {
     try {
       await action();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      const message =
+        cause instanceof Error
+          ? cause.message
+          : typeof cause === "string"
+            ? cause
+            : "The workflow request was rejected.";
+      setError(message.trim() || "The workflow request was rejected.");
     } finally {
       mutationInFlight.current = false;
       setBusy(undefined);

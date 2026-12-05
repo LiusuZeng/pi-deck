@@ -2587,6 +2587,11 @@ describe("workflow shutdown proof", () => {
     });
     let closeAttempts = 0;
     let claimReleaseCount = 0;
+    const statusChanges: Array<{
+      status: string;
+      pendingRuntimeCount: number;
+      workspaceId: string;
+    }> = [];
     const scheduler = new WorkflowScheduler({
       createSession: async (_workspaceId, request) => {
         const runtimeId = "legacy-retained-runtime";
@@ -2628,6 +2633,12 @@ describe("workflow shutdown proof", () => {
         return run;
       },
       emit: () => undefined,
+      onShutdownStatusChange: (status, workspaceId) =>
+        statusChanges.push({
+          status: status.status,
+          pendingRuntimeCount: status.pendingRuntimeCount,
+          workspaceId,
+        }),
       now: () => 10,
     });
 
@@ -2655,6 +2666,13 @@ describe("workflow shutdown proof", () => {
     expect(closeAttempts).toBe(2);
     expect(claimReleaseCount).toBe(1);
     expect(ownership.isOwned("legacy-retained-runtime")).toBe(false);
+    expect(statusChanges).toEqual([
+      {
+        status: "idle",
+        pendingRuntimeCount: 0,
+        workspaceId: "workspace",
+      },
+    ]);
 
     await scheduler.handleRuntimeEvent({
       type: "worker_exit",
@@ -2662,6 +2680,77 @@ describe("workflow shutdown proof", () => {
     });
     expect(closeAttempts).toBe(2);
     expect(claimReleaseCount).toBe(1);
+  });
+
+  it("notifies the renderer when a late worker_exit confirms retained shutdown", async () => {
+    let persisted = createWorkflowRun({
+      template,
+      workspaceId: "workspace",
+      inputs: {},
+      now: 1,
+    });
+    const statusChanges: Array<{
+      status: string;
+      pendingRuntimeCount: number;
+      workspaceId: string;
+    }> = [];
+    const scheduler = new WorkflowScheduler({
+      createSession: async (_workspaceId, request) => ({
+        runtimeId: "legacy-late-exit-runtime",
+        state: { sessionFile: "/tmp/legacy-late-exit" },
+        messages: [],
+        workflowOwnershipClaim: {
+          release: () => undefined,
+          markPhase: () => undefined,
+        },
+      }),
+      prompt: async () => undefined,
+      getSnapshot: async () => ({
+        runtimeId: "legacy-late-exit-runtime",
+        state: {},
+        messages: [],
+      }),
+      closeSession: async () => undefined as never,
+      getRun: async () => persisted,
+      persist: async (run) => {
+        persisted = run;
+        return run;
+      },
+      emit: () => undefined,
+      onShutdownStatusChange: (status, workspaceId) =>
+        statusChanges.push({
+          status: status.status,
+          pendingRuntimeCount: status.pendingRuntimeCount,
+          workspaceId,
+        }),
+      now: () => 10,
+    });
+
+    const running = await scheduler.schedule(persisted);
+    const stopped = stopWorkflowRun(running, 11);
+    await scheduler.update(stopped);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(scheduler.getShutdownStatus(running.id).status).toBe(
+      "shutdown_pending",
+    );
+
+    await scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "legacy-late-exit-runtime",
+    });
+
+    expect(scheduler.getShutdownStatus(running.id)).toEqual({
+      runId: running.id,
+      status: "idle",
+      pendingRuntimeCount: 0,
+    });
+    expect(statusChanges).toEqual([
+      {
+        status: "idle",
+        pendingRuntimeCount: 0,
+        workspaceId: "workspace",
+      },
+    ]);
   });
 
   it("retains canonical capacity across Stop until cleanup Retry confirms exit", async () => {

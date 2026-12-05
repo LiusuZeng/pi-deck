@@ -126,6 +126,7 @@ import {
   workflowUpdateTemplateRequestSchema,
 } from "../shared/workflowSchemas.js";
 import {
+  canonicalWorkflowEventSchema,
   canonicalWorkflowGetRunRequestSchema,
   canonicalWorkflowHumanAnswerRequestSchema,
   canonicalWorkflowListRunsRequestSchema,
@@ -336,6 +337,7 @@ import {
   WorkflowScheduler,
   type WorkflowRuntimeEvent,
   type WorkflowCloseResult,
+  type WorkflowShutdownStatus,
 } from "./workflows/workflowScheduler.js";
 import { forwardWorkflowRuntimeEvent } from "./workflows/workflowRuntimeEventRouter.js";
 import {
@@ -2923,6 +2925,8 @@ function createWorkflowScheduler(
     getRun: (runId) => ensureWorkflowStore().getRun(runId),
     persist: (run) => ensureWorkflowStore().updateRun(run),
     emit: emitWorkflowRunEvent,
+    onShutdownStatusChange: (status, workspaceId) =>
+      emitWorkflowShutdownStatusEvent("legacy", status, workspaceId),
   });
 }
 
@@ -3034,6 +3038,8 @@ function createWorkflowOccurrenceScheduler(
     getRun: (runId) => ensureWorkflowStore().getWorkflowRun(runId),
     persist: (run) => ensureWorkflowStore().updateWorkflowRun(run),
     emit: emitCanonicalWorkflowRunEvent,
+    onShutdownStatusChange: (status, workspaceId) =>
+      emitWorkflowShutdownStatusEvent("canonical", status, workspaceId),
     onWorkspaceRuntimeLifecycleAvailable: (workspaceId, listener) =>
       workspaceRuntimeLifecycle.onCreationAvailable(workspaceId, listener),
     isWorkspaceAvailable: async (workspaceId) => {
@@ -4438,6 +4444,36 @@ function emitWorkflowRunEvent(run: WorkflowRun): void {
     return;
   }
   window.webContents.send(ipcChannels.workflowEvent, event);
+}
+
+function emitWorkflowShutdownStatusEvent(
+  scheduler: "legacy" | "canonical",
+  status: WorkflowShutdownStatus,
+  workspaceId: string,
+): void {
+  const payload = {
+    type: "workflow_shutdown_status_changed" as const,
+    workspaceId,
+    ...status,
+  };
+  const event =
+    scheduler === "canonical"
+      ? canonicalWorkflowEventSchema.parse(payload)
+      : workflowEventSchema.parse(payload);
+  const window = mainWindow;
+  if (
+    window === undefined ||
+    window.isDestroyed() ||
+    window.webContents.isDestroyed()
+  ) {
+    return;
+  }
+  window.webContents.send(
+    scheduler === "canonical"
+      ? ipcChannels.canonicalWorkflowEvent
+      : ipcChannels.workflowEvent,
+    event,
+  );
 }
 
 function resolveChatBackendMode(): ChatBackendMode {

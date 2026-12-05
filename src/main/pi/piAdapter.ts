@@ -29,6 +29,10 @@ export class SinglePiAdapter implements PiAdapter {
     const worker = new PiWorker(options);
     this.workers.set(worker.runtimeId, worker);
     worker.onEvent((event) => {
+      // A runtime id can be reused before an old child reports its exit. The
+      // adapter is the only boundary that still has the actual emitting worker
+      // instance, so reject stale events before they reach main listeners.
+      if (this.workers.get(worker.runtimeId) !== worker) return;
       this.events.emit("event", event);
       if (
         event.type === "worker_exit" &&
