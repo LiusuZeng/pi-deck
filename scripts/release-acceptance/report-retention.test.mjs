@@ -54,9 +54,11 @@ test("sequential real-reporter runs retain both stages without modifying earlier
   );
   try {
     const home = path.join(root, "home");
+    const configDir = path.join(root, "e2e");
     fs.mkdirSync(home, { mode: 0o700 });
+    fs.mkdirSync(configDir, { mode: 0o700 });
     fs.writeFileSync(
-      path.join(root, "retention.e2e.ts"),
+      path.join(configDir, "retention.e2e.ts"),
       `
       const {test} = require(${JSON.stringify(path.join(repo, "node_modules/@playwright/test"))});
       const fs = require('node:fs');
@@ -70,14 +72,15 @@ test("sequential real-reporter runs retain both stages without modifying earlier
     let fakeReports, fakeResults;
     for (const stage of ["fake", "real"]) {
       const config = configuration(stage === "real");
-      assert.equal(config.outputDir, `test-results/${stage}`);
+      assert.equal(config.outputDir, `../test-results/${stage}`);
       assert.equal(
         config.reporter[1][1].outputFolder,
         `playwright-report/${stage}`,
       );
-      // Only fixture location changes. No application, browser or Pi is loaded.
-      config.testDir = root;
-      const configFile = path.join(root, "playwright.config.cjs");
+      // Match the real repo layout: config/specs under e2e/, cwd at repo root.
+      // outputDir resolves from configDir; HTML outputFolder resolves from cwd.
+      // No configuration overrides, application, browser or Pi are involved.
+      const configFile = path.join(configDir, "playwright.config.cjs");
       fs.writeFileSync(
         configFile,
         `module.exports = ${JSON.stringify(config)};\n`,

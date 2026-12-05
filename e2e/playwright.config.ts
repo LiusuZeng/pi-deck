@@ -13,7 +13,7 @@ export default defineConfig({
   },
   workers: 1,
   // verify:release runs fake then real; neither stage may erase the other's evidence.
-  outputDir: `test-results/${reportStage}`,
+  outputDir: `../test-results/${reportStage}`,
   reporter: [
     ["list"],
     [
