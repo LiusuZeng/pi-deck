@@ -26,6 +26,7 @@ import {
   assertNoTestEnvironment,
   distributionHashes,
   PROVIDER_FREE_PROOF_SCHEMA_VERSION,
+  validateProviderFreeProof,
 } from "./contracts.mjs";
 
 import { createEvidenceLeaf } from "./evidence-directory.mjs";
@@ -339,6 +340,18 @@ try {
     nativeInputDelivery: true,
   };
   result.outcome = "passed";
+  result.finishedAt = new Date().toISOString();
+  // A runtime-consumable proof must pass the same strict consumer used before
+  // authenticated flow configuration. Dirty or unbuilt standalone proofs stay
+  // supported, but cannot be consumed by that clean, built runtime contract.
+  if (!repository.dirty && distHashes !== null)
+    validateProviderFreeProof(result, {
+      expectedHead: repository.head,
+      expectedDistributionHashes: distHashes,
+      expectedInputHashes: inputs,
+      now: Date.parse(result.finishedAt),
+      maxAgeMs: 0,
+    });
 } catch (error) {
   result.outcome = "failed";
   process.exitCode = 1;
@@ -348,7 +361,7 @@ try {
     { mode: 0o600, flag: "wx" },
   );
 }
-result.finishedAt = new Date().toISOString();
+result.finishedAt ??= new Date().toISOString();
 fs.writeFileSync(receipt, JSON.stringify(result, null, 2) + "\n", {
   mode: 0o600,
   flag: "wx",

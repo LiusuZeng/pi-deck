@@ -143,13 +143,27 @@ try {
   const collisionLog = path.join(root, "collision.jsonl");
   const one = await run({ log: collisionLog, allowed: [steer] });
   const two = await run({ log: collisionLog, allowed: [steer] });
-  one.child.stdin.end(
+  one.child.stdin.write(
     `${JSON.stringify({ id: "collide", type: "steer", message: steer })}\n`,
   );
-  two.child.stdin.end(
+  two.child.stdin.write(
     `${JSON.stringify({ id: "collide", type: "steer", message: steer })}\n`,
   );
-  await Promise.all([one.done, two.done]);
+  try {
+    // Observe replies before EOF starts the observer's intentional shutdown.
+    // This case tests colliding RPC IDs, not whether targets start within its
+    // 100ms EOF cleanup grace. Dedicated EOF tests below retain that contract.
+    await waitFor(
+      () =>
+        jsonlIfPresent(collisionLog).filter(
+          (row) => row.id === "collide" && row.event === "rpc_response",
+        ).length === 2,
+    );
+  } finally {
+    one.child.stdin.end();
+    two.child.stdin.end();
+    await Promise.all([one.done, two.done]);
+  }
   const collisions = jsonl(collisionLog).filter((row) => row.id === "collide");
   const instances = new Set(collisions.map((row) => row.instanceId));
   assert.equal(

@@ -65,6 +65,30 @@ const dist = { "main/app.js": "b".repeat(64) };
 const inputs = { "release-acceptance/contracts.mjs": "c".repeat(64) };
 const now = Date.parse("2026-12-01T12:00:00.000Z");
 
+function archiveEntryPointProofs() {
+  const observation = {
+    installed: true,
+    close: {
+      ok: true,
+      data: { runtimeId: "setup-parent-1", fixture: "provider-free" },
+    },
+    archive: {
+      ok: true,
+      data: { workspaceId: "setup-workspace", fixture: "provider-free" },
+    },
+  };
+  return [
+    { flow: "parallel", omitSetup: false, configured: true, observation },
+    {
+      flow: "sm016",
+      omitSetup: false,
+      configured: true,
+      observation: structuredClone(observation),
+    },
+    { flow: "sm016", omittedSetupRejected: true },
+  ];
+}
+
 function proof() {
   return {
     schemaVersion: PROVIDER_FREE_PROOF_SCHEMA_VERSION,
@@ -81,6 +105,7 @@ function proof() {
     acceptanceEvidence: false,
     productionAppLoaded: false,
     appValidationClaimed: false,
+    archiveEntryPointProofs: archiveEntryPointProofs(),
     headlessChecks: {
       windowsHidden: true,
       nativeDialogGuardsInstalled: true,
@@ -118,6 +143,28 @@ test("provider-free proof binds exact head, distribution, and inputs", () => {
     (value) => (value.repository.distHashes["main/app.js"] = "e".repeat(64)),
     (value) =>
       (value.inputHashes["release-acceptance/contracts.mjs"] = "e".repeat(64)),
+  ]) {
+    const value = proof();
+    mutate(value);
+    assert.throws(() => validate(value));
+  }
+});
+
+test("provider-free proof requires positive and negative real archive setup evidence", () => {
+  assert.strictEqual(validate(proof()).outcome, "passed");
+  for (const mutate of [
+    (value) => delete value.archiveEntryPointProofs,
+    (value) => (value.archiveEntryPointProofs = []),
+    (value) => value.archiveEntryPointProofs.pop(),
+    (value) => (value.archiveEntryPointProofs[0].flow = "sm016"),
+    (value) => (value.archiveEntryPointProofs[1].configured = false),
+    (value) => (value.archiveEntryPointProofs[1].observation.installed = false),
+    (value) =>
+      (value.archiveEntryPointProofs[0].observation.close.data.runtimeId =
+        "other-parent"),
+    (value) => delete value.archiveEntryPointProofs[0].observation.archive,
+    (value) => (value.archiveEntryPointProofs[2].omittedSetupRejected = false),
+    (value) => (value.archiveEntryPointProofs[2].unexpected = true),
   ]) {
     const value = proof();
     mutate(value);
