@@ -238,7 +238,11 @@ test("the runtime postflight callback receives context and checks caller hashes"
         saved += 1;
       },
     );
-    await callback({ agentDir: "synthetic-caller-profile" });
+    await callback({
+      agentDir: "synthetic-caller-profile",
+      repo: "synthetic-repo",
+      setupProofPath,
+    });
     assert.equal(profileChecks, 1);
     assert.equal(saved, 1);
   } finally {
