@@ -56,7 +56,9 @@ After preflight, a clean final candidate and exact-main CI approval:
 # Requires explicit authenticated-provider approval. Existing logs are not overwritten.
 (
   umask 077
-  set -C
+  set -eC
+  : "${VALIDATION_PATH:?}" "${PRIVATE_HOME:?}" "${PRIVATE_TMP:?}" \
+    "${PRIVATE_OUTPUT:?}" "${PI:?}"
   env -i PATH="$VALIDATION_PATH" HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_TMP" \
     LANG=en_US.UTF-8 PI_DECK_PI_BINARY="$PI" \
     PI_DECK_RELEASE_ACCEPTANCE_OUTPUT="$PRIVATE_OUTPUT" \
