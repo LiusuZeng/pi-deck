@@ -16,6 +16,7 @@ import {
   WorkflowOccurrenceScheduler,
   WorkflowScheduler,
   WORKFLOW_TRANSCRIPT_MAX_CHARS,
+  type WorkflowCloseResult,
   type WorkflowRuntimeEventOwner,
   type WorkflowSessionSnapshot,
 } from "./workflowScheduler.js";
@@ -282,6 +283,196 @@ const graphStoppedSiblingDefinition: AgentWorkflowDefinition = {
     },
   ],
 };
+
+const schedulerFanoutIds = {
+  workflow: "00000000-0000-4800-8000-000000000801",
+  fanout: "00000000-0000-4800-8000-000000000802",
+  a: "00000000-0000-4800-8000-000000000803",
+  b: "00000000-0000-4800-8000-000000000804",
+  c: "00000000-0000-4800-8000-000000000805",
+  d: "00000000-0000-4800-8000-000000000806",
+  target: "00000000-0000-4800-8000-000000000807",
+} as const;
+
+function schedulerFanoutDefinition(
+  workers: readonly string[],
+  maxConcurrency: number,
+  withSuccessor = false,
+): AgentWorkflowDefinition {
+  const nodes: AgentWorkflowDefinition["nodes"] = [
+    {
+      id: schedulerFanoutIds.fanout,
+      name: "Fan out",
+      role: "orchestrator",
+      config: {
+        mode: "fanout",
+        agents: [...workers],
+        maxConcurrency,
+        completion: "all",
+      },
+    },
+    ...workers.map((id, index) => ({
+      id,
+      name: `Worker ${index + 1}`,
+      role: "worker" as const,
+      managedBy: schedulerFanoutIds.fanout,
+      config: { instructions: `worker ${index + 1}` },
+    })),
+    ...(withSuccessor
+      ? [
+          {
+            id: schedulerFanoutIds.target,
+            name: "Successor",
+            role: "worker" as const,
+            config: { instructions: "successor" },
+          },
+        ]
+      : []),
+  ];
+  const relationships: AgentWorkflowDefinition["relationships"] = withSuccessor
+    ? [
+        {
+          id: "00000000-0000-4800-8000-000000000808",
+          from: schedulerFanoutIds.fanout,
+          to: { nodeId: schedulerFanoutIds.target },
+        },
+        {
+          id: "00000000-0000-4800-8000-000000000809",
+          from: schedulerFanoutIds.target,
+          to: { end: "done" },
+        },
+      ]
+    : [
+        {
+          id: "00000000-0000-4800-8000-000000000810",
+          from: schedulerFanoutIds.fanout,
+          to: { end: "done" },
+        },
+      ];
+  return {
+    format: "pi-deck.agent-workflow",
+    schemaVersion: 2,
+    id: schedulerFanoutIds.workflow,
+    revision: 1,
+    name: "Scheduler fan out",
+    inputs: [],
+    entryNodeId: schedulerFanoutIds.fanout,
+    nodes,
+    relationships,
+  };
+}
+
+interface SchedulerFanoutFixtureOptions {
+  closeSession?: (runtimeId: string) => Promise<WorkflowCloseResult>;
+  getSnapshot?: (runtimeId: string) => Promise<WorkflowSessionSnapshot>;
+  onPrompt?: (runtimeId: string) => void;
+}
+
+function setupSchedulerFanoutFixture(
+  definition: AgentWorkflowDefinition,
+  options: SchedulerFanoutFixtureOptions = {},
+) {
+  const initial = createWorkflowRoleRun(definition, "workspace", {}, 1);
+  let persisted: WorkflowRoleRun = initial;
+  let nextRuntime = 0;
+  const created: Array<{ runtimeId: string; occurrenceId: string }> = [];
+  const prompted: string[] = [];
+  const closed: string[] = [];
+  const owners = new Map<string, WorkflowRuntimeEventOwner>();
+  const releaseCounts = new Map<string, number>();
+  const ownership = new WorkflowRuntimeOwnershipRegistry();
+  const scheduler = new WorkflowOccurrenceScheduler({
+    createSession: async (_workspaceId, request) => {
+      if (request === undefined) throw new Error("Missing workflow ownership");
+      const runtimeId = `runtime-${++nextRuntime}`;
+      const claim = ownership.claim(runtimeId, {
+        scheduler: "occurrence",
+        runId: request.runId,
+        itemId: request.itemId,
+        itemKind: request.itemKind,
+        workspaceId: "workspace",
+        ...(request.ownerToken !== undefined
+          ? { ownerToken: request.ownerToken }
+          : {}),
+      });
+      created.push({ runtimeId, occurrenceId: request.itemId });
+      owners.set(runtimeId, {
+        runId: claim.metadata.runId,
+        itemId: claim.metadata.itemId,
+        itemKind: claim.metadata.itemKind,
+        ...(claim.metadata.ownerToken !== undefined
+          ? { ownerToken: claim.metadata.ownerToken }
+          : {}),
+      });
+      return {
+        runtimeId,
+        state: {
+          sessionId: `session-${runtimeId}`,
+          sessionFile: `/tmp/${runtimeId}.jsonl`,
+        },
+        messages: [],
+        workflowOwnershipClaim: {
+          ...claim,
+          release: () => {
+            releaseCounts.set(
+              runtimeId,
+              (releaseCounts.get(runtimeId) ?? 0) + 1,
+            );
+            claim.release();
+          },
+        },
+      };
+    },
+    prompt: async (runtimeId) => {
+      prompted.push(runtimeId);
+      options.onPrompt?.(runtimeId);
+    },
+    getSnapshot:
+      options.getSnapshot ??
+      (async (runtimeId) => ({
+        runtimeId,
+        state: {},
+        messages: [{ role: "assistant", content: `output-${runtimeId}` }],
+      })),
+    closeSession: async (runtimeId) => {
+      closed.push(runtimeId);
+      return (
+        (await options.closeSession?.(runtimeId)) ?? {
+          shutdownConfirmed: true,
+        }
+      );
+    },
+    getRun: async () => structuredClone(persisted),
+    persist: async (run) => {
+      persisted = structuredClone(run);
+      return structuredClone(persisted);
+    },
+    emit: () => undefined,
+    now: () => 10,
+  });
+  return {
+    initial,
+    scheduler,
+    created,
+    prompted,
+    closed,
+    owners,
+    releaseCounts,
+    current: () => persisted,
+  };
+}
+
+async function settlesBeforeTimeout(
+  promise: Promise<void>,
+  timeoutMs = 250,
+): Promise<boolean> {
+  return Promise.race([
+    promise.then(() => true),
+    new Promise<boolean>((resolve) =>
+      setTimeout(() => resolve(false), timeoutMs),
+    ),
+  ]);
+}
 
 function deferred() {
   let resolve!: () => void;
@@ -1868,6 +2059,292 @@ describe("WorkflowOccurrenceScheduler authoritative settlement", () => {
       runtimeId: "graph-runtime-3",
     });
     expect(closed.filter((id) => id === "graph-runtime-3")).toHaveLength(1);
+  });
+});
+
+describe("WorkflowOccurrenceScheduler fan-out wakeups", () => {
+  it("retains delayed close capacity until proof, then wakes a queued sibling", async () => {
+    const closeStarted = deferred();
+    const releaseClose = deferred();
+    const secondStarted = deferred();
+    const fixture = setupSchedulerFanoutFixture(
+      schedulerFanoutDefinition(
+        [schedulerFanoutIds.a, schedulerFanoutIds.b, schedulerFanoutIds.c],
+        1,
+      ),
+      {
+        closeSession: async (runtimeId) => {
+          if (runtimeId === "runtime-1") {
+            closeStarted.resolve();
+            await releaseClose.promise;
+          }
+          return { shutdownConfirmed: true };
+        },
+        onPrompt: (runtimeId) => {
+          if (runtimeId === "runtime-2") secondStarted.resolve();
+        },
+      },
+    );
+
+    const running = await fixture.scheduler.schedule(fixture.initial);
+    const workerIds = [
+      schedulerFanoutIds.a,
+      schedulerFanoutIds.b,
+      schedulerFanoutIds.c,
+    ];
+    expect(
+      running.occurrences.filter(
+        (item) => workerIds.includes(item.nodeId) && item.status === "running",
+      ),
+    ).toHaveLength(1);
+    expect(
+      running.occurrences.filter(
+        (item) => workerIds.includes(item.nodeId) && item.status === "queued",
+      ),
+    ).toHaveLength(2);
+
+    const completion = fixture.scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "runtime-1",
+    });
+    await closeStarted.promise;
+    await completion;
+
+    expect(
+      fixture
+        .current()
+        .occurrences.find((item) => item.nodeId === schedulerFanoutIds.b),
+    ).toMatchObject({ status: "ready" });
+    expect(fixture.releaseCounts.get("runtime-1")).toBeUndefined();
+
+    releaseClose.resolve();
+    expect(await settlesBeforeTimeout(secondStarted.promise)).toBe(true);
+    expect(fixture.created).toEqual([
+      expect.objectContaining({
+        runtimeId: "runtime-1",
+        occurrenceId: expect.any(String),
+      }),
+      expect.objectContaining({
+        runtimeId: "runtime-2",
+        occurrenceId: expect.any(String),
+      }),
+    ]);
+    expect(
+      fixture
+        .current()
+        .occurrences.find((item) => item.nodeId === schedulerFanoutIds.b),
+    ).toMatchObject({ status: "running" });
+    expect(
+      fixture
+        .current()
+        .occurrences.find((item) => item.nodeId === schedulerFanoutIds.c),
+    ).toMatchObject({ status: "queued" });
+    expect(fixture.releaseCounts.get("runtime-1")).toBe(1);
+  });
+
+  it("serializes a worker_exit wake behind a sibling settlement", async () => {
+    const siblingSnapshotStarted = deferred();
+    const releaseSiblingSnapshot = deferred();
+    const thirdStarted = deferred();
+    const fixture = setupSchedulerFanoutFixture(
+      schedulerFanoutDefinition(
+        [schedulerFanoutIds.a, schedulerFanoutIds.b, schedulerFanoutIds.c],
+        2,
+      ),
+      {
+        getSnapshot: async (runtimeId) => {
+          if (runtimeId === "runtime-2") {
+            siblingSnapshotStarted.resolve();
+            await releaseSiblingSnapshot.promise;
+          }
+          return {
+            runtimeId,
+            state: {},
+            messages: [{ role: "assistant", content: `output-${runtimeId}` }],
+          };
+        },
+        closeSession: async (runtimeId) =>
+          runtimeId === "runtime-1"
+            ? {
+                shutdownConfirmed: false,
+                error: new Error("close still pending"),
+              }
+            : { shutdownConfirmed: true },
+        onPrompt: (runtimeId) => {
+          if (runtimeId === "runtime-3") thirdStarted.resolve();
+        },
+      },
+    );
+
+    let siblingCompletion: Promise<void> | undefined;
+    try {
+      await fixture.scheduler.schedule(fixture.initial);
+      await fixture.scheduler.handleRuntimeEvent({
+        type: "agent_settled",
+        runtimeId: "runtime-1",
+      });
+      siblingCompletion = fixture.scheduler.handleRuntimeEvent({
+        type: "agent_settled",
+        runtimeId: "runtime-2",
+      });
+      await siblingSnapshotStarted.promise;
+
+      const owner = fixture.owners.get("runtime-1");
+      if (owner === undefined) throw new Error("Missing first worker owner");
+      await fixture.scheduler.handleRuntimeEvent({
+        type: "worker_exit",
+        runtimeId: "runtime-1",
+        workflowOwner: owner,
+      });
+
+      // The first worker's exit releases its claim, but must not start the
+      // queued sibling until the already-serialized second completion saves.
+      expect(await settlesBeforeTimeout(thirdStarted.promise)).toBe(false);
+
+      releaseSiblingSnapshot.resolve();
+      await siblingCompletion;
+      expect(await settlesBeforeTimeout(thirdStarted.promise)).toBe(true);
+      await fixture.scheduler.handleRuntimeEvent({
+        type: "agent_settled",
+        runtimeId: "runtime-3",
+      });
+
+      expect(fixture.current().status).toBe("completed");
+      expect(fixture.closed).toEqual(["runtime-1", "runtime-2", "runtime-3"]);
+      expect(fixture.releaseCounts).toEqual(
+        new Map([
+          ["runtime-1", 1],
+          ["runtime-2", 1],
+          ["runtime-3", 1],
+        ]),
+      );
+    } finally {
+      releaseSiblingSnapshot.resolve();
+      await siblingCompletion?.catch(() => undefined);
+    }
+  });
+
+  it("completes all concurrently settled fan-out children before one successor", async () => {
+    const workerRuntimes = ["runtime-1", "runtime-2", "runtime-3", "runtime-4"];
+    const closeReleases = new Map(
+      workerRuntimes.map((runtimeId) => [runtimeId, deferred()]),
+    );
+    const allWorkerClosesStarted = deferred();
+    const successorStarted = deferred();
+    let workerCloseCount = 0;
+    const fixture = setupSchedulerFanoutFixture(
+      schedulerFanoutDefinition(
+        [
+          schedulerFanoutIds.a,
+          schedulerFanoutIds.b,
+          schedulerFanoutIds.c,
+          schedulerFanoutIds.d,
+        ],
+        4,
+        true,
+      ),
+      {
+        closeSession: async (runtimeId) => {
+          const release = closeReleases.get(runtimeId);
+          if (release !== undefined) {
+            workerCloseCount += 1;
+            if (workerCloseCount === workerRuntimes.length)
+              allWorkerClosesStarted.resolve();
+            await release.promise;
+          }
+          return { shutdownConfirmed: true };
+        },
+        onPrompt: (runtimeId) => {
+          if (runtimeId === "runtime-5") successorStarted.resolve();
+        },
+      },
+    );
+
+    try {
+      await fixture.scheduler.schedule(fixture.initial);
+      const settlements = workerRuntimes.map((runtimeId) =>
+        fixture.scheduler.handleRuntimeEvent({
+          type: "agent_settled",
+          runtimeId,
+        }),
+      );
+      await allWorkerClosesStarted.promise;
+
+      const fanout = fixture
+        .current()
+        .occurrences.find((item) => item.nodeId === schedulerFanoutIds.fanout);
+      expect(fanout).toMatchObject({
+        status: "completed",
+        aggregation: workerRuntimes.map((runtimeId) => `output-${runtimeId}`),
+      });
+      expect(
+        fixture
+          .current()
+          .occurrences.find(
+            (item) => item.nodeId === schedulerFanoutIds.target,
+          ),
+      ).toMatchObject({ status: "ready" });
+      expect(await settlesBeforeTimeout(successorStarted.promise, 50)).toBe(
+        false,
+      );
+
+      for (const release of closeReleases.values()) release.resolve();
+      expect(await settlesBeforeTimeout(successorStarted.promise)).toBe(true);
+      await Promise.all(settlements);
+
+      const targetOccurrence = fixture
+        .current()
+        .occurrences.find((item) => item.nodeId === schedulerFanoutIds.target);
+      if (targetOccurrence === undefined)
+        throw new Error("Missing successor occurrence");
+      const successor = fixture.created.filter(
+        (item) => item.occurrenceId === targetOccurrence.id,
+      );
+      expect(successor).toHaveLength(1);
+      await fixture.scheduler.handleRuntimeEvent({
+        type: "agent_settled",
+        runtimeId: "runtime-5",
+      });
+
+      expect(fixture.current().status).toBe("completed");
+      expect(
+        fixture
+          .current()
+          .occurrences.filter((item) =>
+            [
+              schedulerFanoutIds.a,
+              schedulerFanoutIds.b,
+              schedulerFanoutIds.c,
+              schedulerFanoutIds.d,
+            ].includes(item.nodeId),
+          ),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ status: "completed" }),
+          expect.objectContaining({ status: "completed" }),
+          expect.objectContaining({ status: "completed" }),
+          expect.objectContaining({ status: "completed" }),
+        ]),
+      );
+      expect(fixture.current().occurrences).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            nodeId: schedulerFanoutIds.fanout,
+            aggregation: workerRuntimes.map(
+              (runtimeId) => `output-${runtimeId}`,
+            ),
+          }),
+          expect.objectContaining({
+            nodeId: schedulerFanoutIds.target,
+            status: "completed",
+          }),
+        ]),
+      );
+      for (const runtimeId of workerRuntimes)
+        expect(fixture.releaseCounts.get(runtimeId)).toBe(1);
+    } finally {
+      for (const release of closeReleases.values()) release.resolve();
+    }
   });
 });
 

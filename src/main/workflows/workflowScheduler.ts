@@ -1451,7 +1451,7 @@ export class WorkflowOccurrenceScheduler {
         const closing = this.closing.get(event.runtimeId);
         if (closing !== undefined && eventMatchesOwner(event, closing)) {
           this.confirmWorkerExit(closing);
-          void this.pump(closing.runId).catch(() => undefined);
+          this.requestPump(closing.runId);
         }
       }
       return;
@@ -1470,6 +1470,7 @@ export class WorkflowOccurrenceScheduler {
     }
     this.terminal.set(event.runtimeId, owner);
     owner.claim?.markPhase("terminal");
+    let pumpAfterTerminal = false;
 
     await this.serialize(owner.runId, async () => {
       try {
@@ -1575,7 +1576,7 @@ export class WorkflowOccurrenceScheduler {
           this.active.delete(event.runtimeId);
           if (event.type === "worker_exit") {
             releaseRetainedOwner(owner);
-            void this.pump(owner.runId).catch(() => undefined);
+            pumpAfterTerminal = true;
           } else {
             // Cleanup is independent from the serialized result transition.
             // Give an already-resolved close proof one bounded turn so normal
@@ -1584,6 +1585,7 @@ export class WorkflowOccurrenceScheduler {
             const closePromise = this.closeAndReleaseQuietly(
               event.runtimeId,
               owner,
+              { wakeRun: true },
             );
             const confirmed = await Promise.race([
               closePromise,
@@ -1591,11 +1593,13 @@ export class WorkflowOccurrenceScheduler {
                 setTimeout(() => resolve(false), 0),
               ),
             ]);
-            if (confirmed) await this.pump(owner.runId).catch(() => undefined);
+            if (confirmed) pumpAfterTerminal = true;
           }
         }
       }
     });
+    if (pumpAfterTerminal)
+      await this.requestPump(owner.runId).catch(() => undefined);
     this.cleanupLifecycleWake(owner.runId);
   }
   private requireRevision(
@@ -1679,6 +1683,14 @@ export class WorkflowOccurrenceScheduler {
     void this.closeAndReleaseQuietly(runtimeId, owner);
     return true;
   }
+
+  /** Queue a capacity wake behind every already-enqueued transition for a run. */
+  private requestPump(runId: string): Promise<WorkflowRoleRun> {
+    const result = this.serialize(runId, () => this.pump(runId));
+    void result.catch(() => undefined);
+    return result;
+  }
+
   private serialize<T>(runId: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.mutationTails.get(runId) ?? Promise.resolve();
     const result = previous.catch(() => undefined).then(operation);
@@ -2088,7 +2100,7 @@ export class WorkflowOccurrenceScheduler {
   private async closeAndReleaseQuietly(
     runtimeId: string,
     owner: RetainedRuntimeOwner,
-    options: { retry?: boolean } = {},
+    options: { retry?: boolean; wakeRun?: boolean } = {},
   ): Promise<boolean> {
     const existing = this.closing.get(runtimeId);
     if (existing !== undefined) {
@@ -2114,7 +2126,10 @@ export class WorkflowOccurrenceScheduler {
           const removed = this.closing.get(runtimeId) === retained;
           if (removed) this.closing.delete(runtimeId);
           releaseRetainedOwner(retained);
-          if (removed) this.notifyShutdownStatusChange(retained);
+          if (removed) {
+            this.notifyShutdownStatusChange(retained);
+            if (options.wakeRun) this.requestPump(retained.runId);
+          }
         }
         return confirmed;
       } catch {
