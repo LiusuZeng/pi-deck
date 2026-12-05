@@ -2480,7 +2480,7 @@ test("real context bridge presents generic start failures as unknown with Inspec
     });
     app = launched.app;
     const { page } = launched;
-    await page.evaluate(async () => {
+    const workspaceId = await page.evaluate(async () => {
       const active = await window.piDeck.workspaces.getActive();
       if (!active.activeWorkspace) throw new Error("No active workspace");
       await window.piDeck.workflows.createWorkflow({
@@ -2507,6 +2507,7 @@ test("real context bridge presents generic start failures as unknown with Inspec
           relationships: [],
         },
       });
+      return active.activeWorkspace.id;
     });
     await page.getByRole("button", { name: "Agent Workflows" }).click();
     await page.getByRole("button", { name: "Start run" }).click();
@@ -2550,6 +2551,30 @@ test("real context bridge presents generic start failures as unknown with Inspec
     await expect(
       dialog.getByRole("button", { name: "Start run" }),
     ).toBeDisabled();
+    const runsBeforeInspection = await page.evaluate(
+      (workspaceId) =>
+        window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+      workspaceId,
+    );
+    expect(runsBeforeInspection).toEqual([]);
+
+    await dialog.getByRole("button", { name: "Inspect runs" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Runs", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "No runs yet" }),
+    ).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (workspaceId) =>
+            window.piDeck.workflows.canonicalListRuns({ workspaceId }),
+          workspaceId,
+        ),
+      )
+      .toEqual(runsBeforeInspection);
   } finally {
     await app?.close().catch(() => undefined);
     fs.rmSync(root, { recursive: true, force: true });

@@ -286,7 +286,11 @@ describe("AgentWorkflowHome", () => {
         status: "unknown",
         message: "Connection lost.",
       });
-    render({ workflows: [inputWorkflow], onStart: start, onShowRuns: vi.fn() });
+    const props = render({
+      workflows: [inputWorkflow],
+      onStart: start,
+      onShowRuns: vi.fn(),
+    });
     act(() => button("Start run").click());
     const input = container!.querySelector<HTMLInputElement>(
       'input[name="target"]',
@@ -321,6 +325,18 @@ describe("AgentWorkflowHome", () => {
     expect(
       form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled,
     ).toBe(true);
+
+    act(() => button("Inspect runs").click());
+    expect(props.onShowRuns).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledTimes(2);
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowHome, { ...props, view: "runs", runs: [] }),
+      ),
+    );
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+    expect(container?.querySelector("h2")?.textContent).toBe("Runs");
+    expect(container?.textContent).toContain("No runs yet");
   });
 
   it("keeps a zero-input unknown outcome locked until runs are inspected", async () => {

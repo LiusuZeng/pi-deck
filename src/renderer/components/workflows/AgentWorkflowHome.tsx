@@ -399,7 +399,11 @@ export function AgentWorkflowHome(props: AgentWorkflowHomeProps): ReactElement {
               <button
                 type="button"
                 className="workflow-secondary-button"
-                onClick={props.onShowRuns}
+                onClick={() => {
+                  const dialogId = activeInputDialog.current;
+                  if (dialogId !== undefined) closeInputDialog(dialogId);
+                  props.onShowRuns?.();
+                }}
               >
                 Inspect runs
               </button>
