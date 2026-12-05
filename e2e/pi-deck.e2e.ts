@@ -156,6 +156,7 @@ function fakeRealModeEnv(options: {
   fakePiArgs?: string[];
   fakePiCwdLog?: string;
   modelDiscoveryBarrierDir?: string;
+  testHideAttachedSessionIds?: boolean;
 }): NodeJS.ProcessEnv {
   const userDataDir =
     options.userDataDir ?? path.join(options.root, "user-data");
@@ -208,6 +209,9 @@ function fakeRealModeEnv(options: {
           PI_DECK_TEST_MODEL_DISCOVERY_BARRIER_DIR:
             options.modelDiscoveryBarrierDir,
         }),
+    ...(options.testHideAttachedSessionIds
+      ? { PI_DECK_TEST_HIDE_ATTACHED_SESSION_IDS: "1" }
+      : {}),
   };
 }
 
@@ -6815,6 +6819,220 @@ test("post-close delete failure keeps the saved file and composer generation res
     await expect(page.locator(".composer .attachment-chip")).toHaveCount(0);
   } finally {
     await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bulk delete dialog qualifies offline-looking workflow candidates and retains skipped drafts", async () => {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "pi-deck-e2e-bulk-delete-workflow-owned-"),
+  );
+  const projectCwd = path.join(root, "project");
+  const agentDir = path.join(root, "agent");
+  const sessionDir = path.join(agentDir, "sessions", "--e2e-bulk-workflow--");
+  const eligibleFile = path.join(sessionDir, "eligible-offline.jsonl");
+  fs.mkdirSync(projectCwd, { recursive: true });
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(
+    eligibleFile,
+    `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "eligible-offline",
+      timestamp: "2026-07-02T00:00:00.000Z",
+      cwd: projectCwd,
+    })}\n`,
+  );
+  const canonicalEligibleFile = fs.realpathSync(eligibleFile);
+  const { app, page } = await launchPiDeck(
+    fakeRealModeEnv({
+      root,
+      projectCwd,
+      agentDir,
+      fakePiArgs: ["--stream-delay-ms", "30000"],
+      // Test-only stale, schema-validated listing response: main remains the
+      // authority and returns the exact partial deletion result below.
+      testHideAttachedSessionIds: true,
+    }),
+  );
+  let workflowRun: { runId: string; workspaceId: string } | undefined;
+  try {
+    await expectHealthyPreload(page);
+    workflowRun = await page.evaluate(
+      async ({ eligibleFile }) => {
+        const active = await window.piDeck.workspaces.getActive();
+        if (!active.activeWorkspace)
+          throw new Error("Expected an active workspace");
+        await window.piDeck.workspaces.addSession({
+          workspaceId: active.activeWorkspace.id,
+          sessionFile: eligibleFile,
+        });
+        const workflow = {
+          format: "pi-deck.agent-workflow" as const,
+          schemaVersion: 2 as const,
+          id: "40000000-0000-4000-8000-000000000001",
+          revision: 1,
+          name: "Bulk deletion workflow ownership",
+          inputs: [],
+          entryNodeId: "40000000-0000-4000-8000-000000000002",
+          nodes: [
+            {
+              id: "40000000-0000-4000-8000-000000000002",
+              name: "Bulk-owned worker",
+              role: "worker" as const,
+              config: { instructions: "Remain running for bulk delete." },
+            },
+          ],
+          relationships: [
+            {
+              id: "40000000-0000-4000-8000-000000000003",
+              from: "40000000-0000-4000-8000-000000000002",
+              to: { end: "done" },
+            },
+          ],
+        };
+        await window.piDeck.workflows.createWorkflow({
+          workspaceId: active.activeWorkspace.id,
+          scopeWorkspaceId: null,
+          workflow,
+        });
+        const run = await window.piDeck.workflows.canonicalStartRun({
+          workflowId: workflow.id,
+          workspaceId: active.activeWorkspace.id,
+          inputs: {},
+        });
+        return { runId: run.id, workspaceId: active.activeWorkspace.id };
+      },
+      { eligibleFile: canonicalEligibleFile },
+    );
+
+    let workflowSessionFile: string | undefined;
+    await expect
+      .poll(
+        async () => {
+          workflowSessionFile = await page.evaluate(async ({ runId }) => {
+            const run = await window.piDeck.workflows.canonicalGetRun({
+              runId,
+            });
+            const worker = run.occurrences.find(
+              (occurrence) => occurrence.role === "worker",
+            );
+            return worker?.status === "running"
+              ? worker.sessionFile
+              : undefined;
+          }, workflowRun);
+          return workflowSessionFile !== undefined;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    if (workflowSessionFile === undefined) {
+      throw new Error("Workflow worker did not expose a session file");
+    }
+
+    // Main owns the workflow runtime. This test's validated stale-list fault
+    // makes its attached file deliberately look detached to the renderer.
+    // Seed durable drafts by native-file identity so the actual dialog path
+    // must retain the skipped workflow draft and discard only the returned file.
+    await page.evaluate(
+      ({ eligibleFile, workflowFile, workspaceId }) => {
+        localStorage.setItem(
+          "pi-deck:composer-drafts",
+          JSON.stringify({
+            version: 2,
+            drafts: [
+              {
+                kind: "sessionFile",
+                workspaceId,
+                sessionFile: eligibleFile,
+                text: "discard only if main deletes eligible",
+                updatedAtMs: 1,
+                attachmentsNeedReselection: false,
+              },
+              {
+                kind: "sessionFile",
+                workspaceId,
+                sessionFile: workflowFile,
+                text: "retain workflow-owned draft",
+                updatedAtMs: 2,
+                attachmentsNeedReselection: false,
+              },
+            ],
+          }),
+        );
+      },
+      {
+        eligibleFile: canonicalEligibleFile,
+        workflowFile: workflowSessionFile,
+        workspaceId: workflowRun.workspaceId,
+      },
+    );
+    await page.reload();
+    await expectHealthyPreload(page);
+    await selectWorkspaceInUi(page, "Default workspace");
+    await expect(
+      page.getByRole("button", { name: "Session: eligible-offline" }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "Delete saved sessions", exact: true })
+      .click();
+    const dialog = page.getByTestId("session-delete-all-dialog");
+    await expect(dialog).toContainText(
+      "Delete up to 2 offline saved Pi sessions",
+    );
+    await expect(dialog).toContainText(
+      "Unsent draft text or selected attachments for up to 2 offline sessions may be discarded only when main confirms their canonical files were deleted.",
+    );
+    await expect(dialog).toContainText(
+      "Main skips attached, resuming, busy, and workflow-owned sessions.",
+    );
+    await dialog
+      .getByRole("button", { name: "Delete saved sessions", exact: true })
+      .click();
+
+    await expect(page.locator(".ui-status-message")).toHaveText(
+      "Deleted 1 saved session. Skipped 1 busy or unavailable session.",
+    );
+    expect(fs.existsSync(canonicalEligibleFile)).toBe(false);
+    expect(fs.existsSync(workflowSessionFile)).toBe(true);
+    await expect(
+      page.getByRole("button", { name: "Session: eligible-offline" }),
+    ).toHaveCount(0);
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const raw = localStorage.getItem("pi-deck:composer-drafts");
+          const parsed =
+            raw === null
+              ? undefined
+              : (JSON.parse(raw) as {
+                  drafts: Array<{ sessionFile: string; text: string }>;
+                });
+          return parsed?.drafts.map((draft) => ({
+            sessionFile: draft.sessionFile,
+            text: draft.text,
+          }));
+        }),
+      )
+      .toEqual([
+        {
+          sessionFile: workflowSessionFile,
+          text: "retain workflow-owned draft",
+        },
+      ]);
+  } finally {
+    if (workflowRun !== undefined) {
+      await page
+        .evaluate(async ({ runId }) => {
+          const run = await window.piDeck.workflows.canonicalGetRun({ runId });
+          await window.piDeck.workflows.canonicalStopRun({
+            runId,
+            expectedRevision: run.revision,
+          });
+        }, workflowRun)
+        .catch(() => undefined);
+    }
+    await app.close().catch(() => undefined);
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

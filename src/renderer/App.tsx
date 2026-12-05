@@ -13425,7 +13425,7 @@ function WorkspaceManagementDialog(props: {
             busy={props.busy}
             confirmLabel="Delete saved sessions"
             danger
-            note={`Delete the ${bulkDeletion.length} offline saved Pi session${bulkDeletion.length === 1 ? "" : "s"} acknowledged in this workspace (moved to Trash when possible).${bulkDraftCount > 0 ? ` Unsent draft text or selected attachments for ${bulkDraftCount} offline session${bulkDraftCount === 1 ? "" : "s"} will be discarded.` : ""} Attached, resuming, busy, and workflow-owned sessions are skipped. Other unavailable or newly busy sessions may be skipped; only main's returned canonical file set clears drafts and attachments.`}
+            note={`Delete up to ${bulkDeletion.length} offline saved Pi session${bulkDeletion.length === 1 ? "" : "s"} acknowledged in this workspace (moved to Trash when possible).${bulkDraftCount > 0 ? ` Unsent draft text or selected attachments for up to ${bulkDraftCount} offline session${bulkDraftCount === 1 ? "" : "s"} may be discarded only when main confirms their canonical files were deleted.` : ""} Main skips attached, resuming, busy, and workflow-owned sessions. Other unavailable or newly busy candidates may be skipped; only main's returned canonical file set clears drafts and attachments.`}
             onClose={props.onClose}
             onConfirm={props.onDeleteAll}
           />

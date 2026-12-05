@@ -124,6 +124,7 @@ import type {
   AttachmentReleaseRequest,
   ChatCreateSessionRequest,
   ChatInterventionRequest,
+  ChatListSessionsResult,
   ChatPromptRequest,
   ChatPromptDeliveryResult,
   ChatRespondToExtensionUiRequest,
@@ -193,6 +194,34 @@ async function invokeValidated<TRequest, TResponse>(options: {
   }
 
   return response.data;
+}
+
+function shouldHideAttachedSessionIdsForTest(): boolean {
+  return (
+    process.env.PI_DECK_E2E_TEST === "1" &&
+    process.env.PI_DECK_TEST_HIDE_ATTACHED_SESSION_IDS === "1"
+  );
+}
+
+async function listChatSessionsForRenderer(request?: {
+  workspaceId?: string;
+  projectId?: string;
+}): Promise<ChatListSessionsResult> {
+  const result = await invokeValidated({
+    channel: ipcChannels.chatListSessions,
+    request: chatListSessionsRequestSchema.parse(request),
+    responseSchema: chatListSessionsResultSchema,
+  });
+  // This deliberately narrow E2E fault simulates a stale renderer-side list
+  // response. It runs only with both test flags and parses the transformed
+  // response again; the destructive command remains the real, validated IPC.
+  if (!shouldHideAttachedSessionIdsForTest()) return result;
+  return chatListSessionsResultSchema.parse({
+    ...result,
+    sessions: result.sessions.map(
+      ({ attachedRuntimeId: _attached, ...session }) => session,
+    ),
+  });
 }
 
 /**
@@ -297,11 +326,7 @@ const api: PiDeckApi = Object.freeze({
         responseSchema: chatRuntimeStatusSchema,
       }),
     listSessions: (request?: { workspaceId?: string; projectId?: string }) =>
-      invokeValidated({
-        channel: ipcChannels.chatListSessions,
-        request: chatListSessionsRequestSchema.parse(request),
-        responseSchema: chatListSessionsResultSchema,
-      }),
+      listChatSessionsForRenderer(request),
     resumeSession: (request: {
       workspaceId?: string;
       projectId?: string;
@@ -421,6 +446,11 @@ const api: PiDeckApi = Object.freeze({
           console.warn("Dropping invalid chat IPC event", parsed.error);
           return;
         }
+        // Paired with the schema-validated stale-list response above, this
+        // E2E-only fault models a renderer that missed the attached-runtime
+        // update. Main still receives real destructive IPC and returns its
+        // validated partial result.
+        if (shouldHideAttachedSessionIdsForTest()) return;
         listener(parsed.data);
       };
       ipcRenderer.on(ipcChannels.chatEvent, wrapped);
