@@ -184,25 +184,13 @@ export function makeFlow({ archiveSetup = configureArchiveFixture } = {}) {
       );
       await capture(page, "consumed.png");
       stage("durable-evidence");
-      const status = await boundedDurableStatus(page, startedAt);
-      if (
-        status.backendMode !== "real" ||
-        typeof status.state.sessionFile !== "string"
-      )
-        throw new Error("SM016_RUNTIME_STATE_MISSING_SESSION_FILE");
-      const persisted = inspectPersistedSession({
-        sessionFile: status.state.sessionFile,
+      const { status, persisted } = await waitForDurableConsumption({
+        page,
+        startedAt,
         nativeSessionDir: context.canonicalNativeSessions,
         userTexts: { steer: steerText, followUp: followUpText },
         assistantTokens: { steer: steerAck, followUp: followUpAck },
       });
-      if (
-        persisted.userTextCounts.steer !== 1 ||
-        persisted.userTextCounts.followUp !== 1 ||
-        persisted.assistantTokenCounts.steer < 1 ||
-        persisted.assistantTokenCounts.followUp < 1
-      )
-        throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
       summary.target = {
         runtimeId: status.runtimeId,
         backendMode: status.backendMode,
@@ -306,8 +294,62 @@ function validateRpcEvidence(logFile, texts, processHelper, startedAt) {
   return { actions };
 }
 
-export async function boundedDurableStatus(page, startedAt) {
-  const timeout = Math.min(DURABLE_STATUS_TIMEOUT_MS, remaining(startedAt));
+export async function waitForDurableConsumption(
+  { page, startedAt, nativeSessionDir, userTexts, assistantTokens },
+  {
+    durableStatus = boundedDurableStatus,
+    inspect = inspectPersistedSession,
+    now = Date.now,
+    sleep = (timeout) => new Promise((resolve) => setTimeout(resolve, timeout)),
+  } = {},
+) {
+  const startedDurableWait = now();
+  const deadline =
+    startedDurableWait +
+    Math.min(
+      DURABLE_STATUS_TIMEOUT_MS,
+      remaining(startedAt, startedDurableWait),
+    );
+  const status = await durableStatus(page, deadline);
+  if (
+    status.backendMode !== "real" ||
+    typeof status.state.sessionFile !== "string"
+  )
+    throw new Error("SM016_RUNTIME_STATE_MISSING_SESSION_FILE");
+  while (true) {
+    const persisted = inspect({
+      sessionFile: status.state.sessionFile,
+      nativeSessionDir,
+      userTexts,
+      assistantTokens,
+    });
+    if (durableConsumptionComplete(persisted)) return { status, persisted };
+    if (durableConsumptionDuplicated(persisted))
+      throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
+    const timeout = deadline - now();
+    if (timeout <= 0) throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
+    await sleep(Math.min(POLL_MS, timeout));
+  }
+}
+
+function durableConsumptionComplete(persisted) {
+  return (
+    persisted.userTextCounts.steer === 1 &&
+    persisted.userTextCounts.followUp === 1 &&
+    persisted.assistantTokenCounts.steer >= 1 &&
+    persisted.assistantTokenCounts.followUp >= 1
+  );
+}
+
+function durableConsumptionDuplicated(persisted) {
+  return (
+    persisted.userTextCounts.steer > 1 || persisted.userTextCounts.followUp > 1
+  );
+}
+
+export async function boundedDurableStatus(page, deadline) {
+  const timeout = deadline - Date.now();
+  if (timeout <= 0) throw new Error("SM016_DURABLE_STATUS_TIMEOUT");
   let timer;
   try {
     return await Promise.race([
@@ -361,8 +403,8 @@ async function until(startedAt, label, predicate) {
     `SM016_TIMEOUT_${label.toUpperCase().replaceAll(/[^A-Z0-9]+/g, "_")}`,
   );
 }
-function remaining(startedAt) {
-  const value = FLOW_TIMEOUT_MS - (Date.now() - startedAt);
+function remaining(startedAt, now = Date.now()) {
+  const value = FLOW_TIMEOUT_MS - (now - startedAt);
   if (value <= 0) throw new Error("SM016_FLOW_TIMEOUT");
   return value;
 }
