@@ -27,9 +27,11 @@ export const repositoryRoot = realpathSync(path.resolve(here, "../.."));
 const launchBuilt = path.join(repositoryRoot, "scripts", "launch-built.mjs");
 const providerFree = path.join(here, "provider-free-preflight.mjs");
 const parallelHarness = path.join(here, "parallel-live-harness.mjs");
+const sm016Harness = path.join(here, "sm016-live-harness.mjs");
 const usage = `Usage:
   node cli.mjs proof [--evidence <private-output-base>]
-  node cli.mjs parallel --allow-provider --pi <executable> --agent-dir <private-profile> --expected-head <SHA> --expected-pi-version <version> --expected-pi-sha256 <hash> [--evidence <private-output-base>]`;
+  node cli.mjs parallel --allow-provider --pi <executable> --agent-dir <private-profile> --expected-head <SHA> --expected-pi-version <version> --expected-pi-sha256 <hash> [--evidence <private-output-base>]
+  node cli.mjs sm016 --allow-provider --pi <executable> --agent-dir <private-profile> --expected-head <SHA> --expected-pi-version <version> --expected-pi-sha256 <hash> [--evidence <private-output-base>]`;
 
 function usageError() {
   return new Error("RELEASE_CLI_USAGE");
@@ -41,13 +43,13 @@ export function parseCliArgs(values) {
   if (
     (values.length === 1 && ["help", "--help"].includes(values[0])) ||
     (values.length === 2 &&
-      ["proof", "parallel"].includes(values[0]) &&
+      ["proof", "parallel", "sm016"].includes(values[0]) &&
       values[1] === "--help")
   )
     return { help: true };
 
   const [command, ...tokens] = values;
-  if (!["proof", "parallel"].includes(command)) throw usageError();
+  if (!["proof", "parallel", "sm016"].includes(command)) throw usageError();
   const permitted = new Set(
     command === "proof"
       ? ["--evidence"]
@@ -239,13 +241,14 @@ export async function runAcceptance(parsed, dependencies = {}) {
   if (parsed.command === "proof") delete childEnv.PI_DECK_PI_BINARY;
   assertPlatform();
   assertEnvironment(childEnv);
-  if (parsed.command === "parallel") validateCheckout(parsed.expectedHead);
+  if (["parallel", "sm016"].includes(parsed.command))
+    validateCheckout(parsed.expectedHead);
   let root;
   try {
     root = createEvidence({ evidenceBase: parsed.evidenceBase, env: childEnv });
     const proofRoot = path.join(root, "proof");
 
-    if (parsed.command === "parallel")
+    if (["parallel", "sm016"].includes(parsed.command))
       await runStage({
         name: "build-validation",
         script: launchBuilt,
@@ -261,10 +264,10 @@ export async function runAcceptance(parsed, dependencies = {}) {
       env: childEnv,
     });
     const proof = verifyProof(root);
-    if (parsed.command === "parallel")
+    if (["parallel", "sm016"].includes(parsed.command))
       await runStage({
-        name: "parallel-live",
-        script: parallelHarness,
+        name: parsed.command === "sm016" ? "sm016-live" : "parallel-live",
+        script: parsed.command === "sm016" ? sm016Harness : parallelHarness,
         args: [
           "--repo",
           repositoryRoot,
@@ -273,7 +276,7 @@ export async function runAcceptance(parsed, dependencies = {}) {
           "--agent-dir",
           parsed.agentDir,
           "--evidence",
-          path.join(root, "parallel"),
+          path.join(root, parsed.command),
           "--expected-head",
           parsed.expectedHead,
           "--expected-pi-version",

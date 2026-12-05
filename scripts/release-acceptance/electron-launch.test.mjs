@@ -35,6 +35,13 @@ test("proof input hashes use logical keys and bind harness, production source, a
     inputs["release-acceptance/sm016-process-snapshot.c"],
     /^[0-9a-f]{64}$/,
   );
+  for (const name of [
+    "archive-entrypoint-setup.mjs",
+    "parallel-live-harness.mjs",
+    "sm016-live-harness.mjs",
+    "sm016-archive-gate-integration.mjs",
+  ])
+    assert.match(inputs[`release-acceptance/${name}`], /^[0-9a-f]{64}$/);
   assert.match(inputs["production-source/main/main.ts"], /^[0-9a-f]{64}$/);
   assert.match(inputs["production/package.json"], /^[0-9a-f]{64}$/);
   assert.match(inputs["runtime/node"], /^[0-9a-f]{64}$/);

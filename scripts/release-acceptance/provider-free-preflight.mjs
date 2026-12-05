@@ -20,6 +20,7 @@ import {
   assertHeadlessElectron,
 } from "./parallel-runtime.mjs";
 import { createProviderFreeEnvironment } from "./provider-free-environment.mjs";
+import { runArchiveEntryPointProof } from "./sm016-archive-gate-integration.mjs";
 import {
   assertDetachedProcess,
   assertNoTestEnvironment,
@@ -109,6 +110,24 @@ async function until(predicate) {
 }
 let child;
 try {
+  // Exercise the actual configure entry points, not their low-level fixture
+  // helper. Every case owns a bounded Playwright Electron lifecycle; synthetic
+  // profiles exist only to satisfy admission and cannot reach Pi/providers.
+  result.archiveEntryPointProofs = [];
+  for (const flow of ["parallel", "sm016"])
+    result.archiveEntryPointProofs.push(
+      await runArchiveEntryPointProof({ repo, flow }),
+    );
+  // This is the regression control for the original false proof: removing the
+  // setup call from an actual flow must visibly fail the installation check.
+  await assert.rejects(
+    runArchiveEntryPointProof({ repo, flow: "sm016", omitSetup: true }),
+    /real flow setup did not install the preload gate/,
+  );
+  result.archiveEntryPointProofs.push({
+    flow: "sm016",
+    omittedSetupRejected: true,
+  });
   await withProviderFreeElectron({
     repo,
     mainEntry,

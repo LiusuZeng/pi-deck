@@ -34,6 +34,7 @@
     "test:release-tooling:unit": "node --test scripts/release-acceptance/*.test.mjs scripts/release-acceptance/*.test.cjs && node scripts/release-acceptance/sm016-process-identity-self-test.mjs && node scripts/release-acceptance/sm016-observer-self-test.mjs",
     "test:release-tooling": "npm run test:release-tooling:unit && node scripts/release-acceptance/cli.mjs proof",
     "test:acceptance:parallel": "node scripts/release-acceptance/cli.mjs parallel",
+    "test:acceptance:sm016": "node scripts/release-acceptance/cli.mjs sm016",
     "docs:capture": "npm run build && node scripts/capture-doc-screenshots.mjs",
     "docs:capture:real-workflows": "npm run build && node scripts/capture-real-workflow-screenshots.mjs",
     "docs:render-social-preview": "node scripts/render-social-preview.mjs",
