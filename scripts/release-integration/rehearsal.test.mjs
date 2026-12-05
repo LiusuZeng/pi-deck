@@ -169,6 +169,42 @@ test("execution evidence checks actual Vitest report identities and selected pas
   );
 });
 
+test("actual nested Vitest selection permits only unselected skipped siblings", () => {
+  const item = selectedPlan({ changed: [], explicitRisks: ["work-discovery"] })
+    .tests[0];
+  const report = path.join(
+    mkdtempSync(path.join(tmpdir(), "rehearsal-nested-vitest-")),
+    "report.json",
+  );
+  const [command, args] = commandFor(item, "run", report);
+  const result = spawnSync(command, args, {
+    env: offline,
+    cwd: path.resolve(fileURLToPath(new URL("../..", import.meta.url))),
+    encoding: "utf8",
+    timeout: 45_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const text = readFileSync(report, "utf8");
+  assert.equal(assertExecutionReport(item, text).length, 1);
+  const data = JSON.parse(text);
+  const cases = data.testResults[0].assertionResults;
+  const selected = cases.find((entry) => entry.title === item.sourceTitles[0]);
+  const sibling = cases.find((entry) => entry !== selected);
+  assert.equal(selected.status, "passed");
+  assert.equal(sibling.status, "skipped");
+  sibling.status = "passed";
+  assert.throws(
+    () => assertExecutionReport(item, JSON.stringify(data)),
+    /unexpected executed Vitest identity/,
+  );
+  sibling.status = "skipped";
+  selected.status = "skipped";
+  assert.throws(
+    () => assertExecutionReport(item, JSON.stringify(data)),
+    /selected Vitest case did not pass/,
+  );
+});
+
 test("actual browser-free Playwright execution report passes; empty, failed, skipped, retried and mismatched evidence fails", () => {
   const root = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
   const fixture = realpathSync(

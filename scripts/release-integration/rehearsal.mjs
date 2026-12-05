@@ -366,8 +366,8 @@ export function assertExecutionReport(test, text) {
           fail("inconsistent Vitest execution identity");
         const identity = `${test.file} :: ${titleParts.join(" > ")}`;
         if (!expected.includes(identity)) {
-          // Vitest reports unselected cases as pending when using -t.
-          if (!["pending", "todo"].includes(result.status))
+          // -t leaves unselected cases in the JSON report; none may execute.
+          if (!["skipped", "pending", "todo"].includes(result.status))
             fail("unexpected executed Vitest identity");
           continue;
         }
