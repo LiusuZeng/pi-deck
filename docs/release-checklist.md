@@ -5,18 +5,54 @@ owner records the command output and links the relevant CI run before creating a
 tag. The final-candidate evidence template at the end of this document is only a
 template; it becomes evidence only after its commands are run on the final HEAD.
 
+## Release entry: resolve known work before freezing
+
+Record the request time, candidate SHA, required gates, evidence links, known
+blocker and next action in one private release checklist outside the candidate.
+Update it from actual command results, reviews and GitHub state—not memory or
+an old preparation document. Reuse the maintained acceptance commands below;
+this policy does not require a new orchestration framework.
+
+Before final freeze:
+
+- Fix the intended issue scope and distinguish required-gate failures from new
+  follow-up findings. Explain any new blocker with its evidence and the exact
+  decision needed; do not silently expand scope or infer a risk waiver.
+- Run the non-mutating dependency audit early. Distinguish runtime/tooling paths,
+  existing/new exposure, audit errors and advisory severity. Record remediation,
+  an owner-approved disclosed deferral with tracking issue/rationale, or a hold.
+  Passing tests and unchanged dependency versions are not security clearance.
+- Confirm every acceptance command is maintained and its actual launch/setup
+  boundary passes provider-free proof, including SM-016 and Parallel. Check
+  the pinned toolchain, fresh private test locations, explicit provider authority,
+  isolated profile prerequisites, required model capabilities, and publication
+  flags. Preflight is not authenticated acceptance or a credential-validity claim.
+- For changed recovery, ownership or timing code, use the
+  [focused integration rehearsal](release-integration-rehearsal.md) before PR
+  review, or retain equivalent focused CI evidence. Check adjacent contracts:
+  failed-fork recovery must also cover bulk-delete protected-target accounting.
+  For a new timing/recovery regression, demonstrate failure for the intended
+  reason on old code and success on the correction; validate fixture/store
+  integrity and source preservation so corrupt fallback cannot fake a pass.
+- Rehearsals do not replace protected exact-head CI or final-candidate release
+  acceptance. Do not add repeated broad local suites merely to duplicate CI.
+
 ## Required before every release
 
 1. Prepare the release notes, changelog, and consistent version markers in
    `package.json`, `package-lock.json` (including its root package), and
    `site/index.html`. Keep an unpublished release clearly marked as preparation;
-   finalize its intended date and public wording before freezing the candidate.
-   Run `npm run check:site`. Do not treat an existing version bump as publication.
+   finalize scope and public wording before freezing the candidate. Future source
+   metadata should omit a promised publication date, or explicitly identify a
+   preparation/source-freeze date. Record the actual publication timestamp from
+   GitHub in external publication evidence after publication. Crossing midnight
+   alone must not require a source commit. Do not backdate or rewrite historical
+   release records. Run `npm run check:site`; a version bump is not publication.
 2. Review and merge release preparation through an ordinary pull request with
    successful exact-head protected CI and an up-to-date base. Do not push
    directly to `main`, use an admin bypass, force-push, or change protection or
    validation workflows to obtain a release. Resolve or explicitly disposition
-   any release-blocking work; the current v0.6.6 preparation record is
+   any release-blocking work; the historical v0.6.6 preparation record is
    [`reviews/v0.6.6-release-readiness.md`](reviews/v0.6.6-release-readiness.md).
 3. Pin the final merged `main` SHA, require a clean isolated checkout, and require
    successful **Verify desktop app** on the exact resulting-main commit. Verify
@@ -98,6 +134,28 @@ Parallel flow for these criteria. Its native hold/exit/confirmation/crash fixtur
 are qualified evidence, not proof of graceful active-work quit or completion of
 interrupted workers. Preserve failed runs and independently review screenshots;
 SM-016 and other acceptance requirements remain separate.
+
+## Execution and status discipline
+
+- Keep independent corrections in focused PRs, but obtain early combined feedback
+  before starting final-candidate validation. After a normal merge, the next
+  reviewed PR's CI may overlap the preceding main CI when safe; never merge until
+  every required exact-head/current-base check is satisfied. Avoid speculative
+  full runs on heads that are about to change.
+- A failed required gate stops advancement. Preserve its attempt and artifacts,
+  classify product/test/harness/environment/infrastructure causes using evidence,
+  and report the next diagnostic action. A bounded infrastructure retry requires
+  actual allocation/no-step evidence; an assertion failure is not a retry policy.
+- Never report release-ready from preparation, an earlier SHA, an exit code
+  without complete test evidence, or unreviewed captures. All required validation,
+  evidence review and blocker dispositions must be complete. Publication is a
+  separate state from an annotated tag or an unpublished draft.
+- Preserve immutable validation receipts and record later reviews/publication as
+  separate bound events. Resuming must reconcile known identities and uncertain
+  remote writes, not duplicate tags/releases or silently repeat failed tests.
+- Track request-to-publication time and note time spent in execution, CI queues,
+  repair, review and decisions. Do not promise a time target until demonstrated.
+  Report a real blocker promptly rather than claiming to be nearly finished.
 
 ## Enforcement
 
