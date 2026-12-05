@@ -255,6 +255,21 @@ export const canonicalWorkflowHumanAnswerRequestSchema =
     })
     .strict();
 
+/** Ephemeral cleanup state; never persisted in a workflow run envelope. */
+export const workflowShutdownStatusRequestSchema = z
+  .object({ runId: z.string().uuid() })
+  .strict();
+export const workflowShutdownStatusSchema = z
+  .object({
+    runId: z.string().uuid(),
+    status: z.enum(["idle", "shutdown_pending"]),
+    pendingRuntimeCount: z.number().int().nonnegative(),
+  })
+  .strict();
+export type WorkflowShutdownStatus = z.infer<
+  typeof workflowShutdownStatusSchema
+>;
+
 /** A static execution of a node. Repetition creates separate occurrences. */
 export const nodeOccurrenceSchema = z.discriminatedUnion("role", [
   z

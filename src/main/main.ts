@@ -129,6 +129,8 @@ import {
   canonicalWorkflowGetRunRequestSchema,
   canonicalWorkflowHumanAnswerRequestSchema,
   canonicalWorkflowListRunsRequestSchema,
+  workflowShutdownStatusRequestSchema,
+  workflowShutdownStatusSchema,
   canonicalWorkflowOccurrenceRequestSchema,
   canonicalWorkflowRetryOccurrenceRequestSchema,
   canonicalWorkflowStartRunRequestSchema,
@@ -335,6 +337,7 @@ import {
   type WorkflowRuntimeEvent,
   type WorkflowCloseResult,
 } from "./workflows/workflowScheduler.js";
+import { forwardWorkflowRuntimeEvent } from "./workflows/workflowRuntimeEventRouter.js";
 import {
   AttachmentSelectionStore,
   type AttachmentSelectionEntry,
@@ -2131,6 +2134,28 @@ function registerIpcHandlers(
     },
   });
   registerValidatedIpc({
+    channel: ipcChannels.canonicalWorkflowGetShutdownStatus,
+    requestSchema: workflowShutdownStatusRequestSchema,
+    responseSchema: workflowShutdownStatusSchema,
+    diagnostics: diagnosticsService,
+    handler: async ({ runId }) => {
+      const run = await ensureWorkflowStore().getWorkflowRun(runId);
+      await requireOpenWorkspace(run.workspaceId);
+      return ensureWorkflowOccurrenceScheduler().getShutdownStatus(runId);
+    },
+  });
+  registerValidatedIpc({
+    channel: ipcChannels.canonicalWorkflowRetryShutdown,
+    requestSchema: workflowShutdownStatusRequestSchema,
+    responseSchema: workflowShutdownStatusSchema,
+    diagnostics: diagnosticsService,
+    handler: async ({ runId }) => {
+      const run = await ensureWorkflowStore().getWorkflowRun(runId);
+      await requireOpenWorkspace(run.workspaceId);
+      return ensureWorkflowOccurrenceScheduler().retryShutdown(runId);
+    },
+  });
+  registerValidatedIpc({
     channel: ipcChannels.canonicalWorkflowRetryOccurrence,
     requestSchema: canonicalWorkflowRetryOccurrenceRequestSchema,
     responseSchema: workflowRunEnvelopeSchema,
@@ -2232,6 +2257,30 @@ function registerIpcHandlers(
       );
       emitWorkflowRunEvent(updated);
       return ensureWorkflowScheduler().update(updated);
+    },
+  });
+
+  registerValidatedIpc({
+    channel: ipcChannels.workflowGetShutdownStatus,
+    requestSchema: workflowShutdownStatusRequestSchema,
+    responseSchema: workflowShutdownStatusSchema,
+    diagnostics: diagnosticsService,
+    handler: async ({ runId }) => {
+      const run = await ensureWorkflowStore().getRun(runId);
+      await requireOpenWorkspace(run.workspaceId);
+      return ensureWorkflowScheduler().getShutdownStatus(runId);
+    },
+  });
+
+  registerValidatedIpc({
+    channel: ipcChannels.workflowRetryShutdown,
+    requestSchema: workflowShutdownStatusRequestSchema,
+    responseSchema: workflowShutdownStatusSchema,
+    diagnostics: diagnosticsService,
+    handler: async ({ runId }) => {
+      const run = await ensureWorkflowStore().getRun(runId);
+      await requireOpenWorkspace(run.workspaceId);
+      return ensureWorkflowScheduler().retryShutdown(runId);
     },
   });
 
@@ -3806,20 +3855,27 @@ async function initializeChatAdapter(
     // Workflow handling runs before worker-exit cleanup. agent_end needs the
     // live worker to read its final transcript; worker_exit itself is handled
     // as a terminal workflow failure before the adapter forgets the worker.
-    void workflowScheduler
-      ?.handleRuntimeEvent(parsed.data as WorkflowRuntimeEvent)
-      .catch((error) => {
-        diagnosticsService.recordError(
-          `Workflow runtime event handling failed for ${parsed.data.runtimeId}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
-    void workflowOccurrenceScheduler
-      ?.handleRuntimeEvent(parsed.data as WorkflowRuntimeEvent)
-      .catch((error) => {
-        diagnosticsService.recordError(
-          `Workflow occurrence runtime event handling failed for ${parsed.data.runtimeId}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
+    const ownership = workflowRuntimeOwnership.get(parsed.data.runtimeId);
+    void forwardWorkflowRuntimeEvent(parsed.data as WorkflowRuntimeEvent, {
+      legacy: workflowScheduler,
+      canonical: workflowOccurrenceScheduler,
+      ...(ownership === undefined
+        ? {}
+        : {
+            owner: {
+              runId: ownership.runId,
+              itemId: ownership.itemId,
+              itemKind: ownership.itemKind,
+              ...(ownership.ownerToken === undefined
+                ? {}
+                : { ownerToken: ownership.ownerToken }),
+            },
+          }),
+    }).catch((error) => {
+      diagnosticsService.recordError(
+        `Workflow runtime event handling failed for ${parsed.data.runtimeId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
     if (parsed.data.type === "worker_exit") {
       // Fork compensation may only run after this terminal event. Preserve an
       // early proof for a cancelled pre-registration fork whose catch has not

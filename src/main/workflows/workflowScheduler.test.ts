@@ -16,6 +16,7 @@ import {
   WorkflowOccurrenceScheduler,
   WorkflowScheduler,
   WORKFLOW_TRANSCRIPT_MAX_CHARS,
+  type WorkflowRuntimeEventOwner,
   type WorkflowSessionSnapshot,
 } from "./workflowScheduler.js";
 import { WorkspaceRuntimeLifecycleConflictError } from "../workspaceRuntimeLifecycleGate.js";
@@ -198,6 +199,7 @@ function setup(
     },
     closeSession: async (runtimeId) => {
       closed.push(runtimeId);
+      return { shutdownConfirmed: true };
     },
     persist: async (run) => {
       persisted.push(run);
@@ -493,7 +495,7 @@ function setupOccurrenceLifecycle() {
       state: {},
       messages: [{ role: "assistant", content: "answer" }],
     }),
-    closeSession: async () => undefined,
+    closeSession: async () => ({ shutdownConfirmed: true }),
     persist: async (run) => {
       persisted = run;
       return run;
@@ -539,7 +541,7 @@ describe("WorkflowScheduler", () => {
       },
       prompt: async () => undefined,
       getSnapshot: async () => snapshot("unused", ""),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       persist: async (run) => {
         persisted.push(run);
         return run;
@@ -638,6 +640,7 @@ describe("WorkflowScheduler", () => {
       closeSession: async (runtimeId) => {
         expect(releases).toBe(0);
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       persist: async (run) => {
         persisted.push(run);
@@ -1132,6 +1135,7 @@ describe("WorkflowOccurrenceScheduler Stop during automatic launch", () => {
           secondClosed.resolve();
           await releaseSecondClose.promise;
         }
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -1243,6 +1247,7 @@ describe("WorkflowOccurrenceScheduler Stop during automatic launch", () => {
           secondCloseStarted.resolve();
           await releaseSecondClose.promise;
         }
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -1326,6 +1331,7 @@ describe("WorkflowOccurrenceScheduler Stop during automatic launch", () => {
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
         runtimeClosed.resolve();
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -1341,11 +1347,14 @@ describe("WorkflowOccurrenceScheduler Stop during automatic launch", () => {
     await promptEntered.promise;
     const stop = scheduler.stop(persisted.id, persisted.revision);
 
+    const stopped = await stop;
+    expect(stopped.status).toBe("stopped");
+    expect(persisted.status).toBe("stopped");
     await runtimeClosed.promise;
     expect(prompts).toEqual(["runtime-1"]);
 
     releasePrompt.resolve();
-    await Promise.all([scheduled, stop]);
+    await scheduled;
 
     expect(closed).toEqual(["runtime-1"]);
     expect(persisted).toMatchObject({ status: "stopped" });
@@ -1383,6 +1392,7 @@ describe("WorkflowOccurrenceScheduler retry after Stop", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -1472,6 +1482,7 @@ describe("WorkflowOccurrenceScheduler retry after Stop", () => {
         closed.push(runtimeId);
         closing();
         await closeGate;
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -1569,7 +1580,7 @@ function setupHumanAnswerRace(
     },
     prompt: async () => undefined,
     getSnapshot: async () => ({ runtimeId: "unused", state: {}, messages: [] }),
-    closeSession: async () => undefined,
+    closeSession: async () => ({ shutdownConfirmed: true }),
     getRun: async () => structuredClone(persisted),
     persist: async (run) => {
       await options.beforePersist?.();
@@ -1756,6 +1767,7 @@ describe("WorkflowOccurrenceScheduler authoritative settlement", () => {
       getSnapshot: async (runtimeId) => ({ runtimeId, state: {}, messages }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -1816,6 +1828,7 @@ describe("WorkflowOccurrenceScheduler authoritative settlement", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -1909,7 +1922,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
         state: {},
         messages: [],
       }),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
         saved += 1;
@@ -1967,6 +1980,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       closeSession: async (runtimeId) => {
         expect(releases).toBe(0);
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       persist: async (run) => {
         persisted.push(run);
@@ -2018,6 +2032,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -2089,6 +2104,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -2159,6 +2175,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -2214,6 +2231,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -2298,6 +2316,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -2396,6 +2415,7 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       getRun: async () => structuredClone(persisted),
       persist: async (run) => {
@@ -2550,5 +2570,297 @@ describe("WorkflowOccurrenceScheduler lifecycle conflicts", () => {
     });
     expect(fixture.prompts).toHaveLength(1);
     expect(fixture.unsubscribed).toBe(1);
+  });
+});
+
+// Retained shutdown is intentionally ephemeral: the durable run is stopped
+// immediately, while the runtime claim/capacity slot survives until a strict
+// close proof or worker_exit.
+describe("workflow shutdown proof", () => {
+  it("requires strict close proof, deduplicates repeated legacy Stop, and retries cleanup only", async () => {
+    const ownership = new WorkflowRuntimeOwnershipRegistry();
+    let persisted = createWorkflowRun({
+      template,
+      workspaceId: "workspace",
+      inputs: {},
+      now: 1,
+    });
+    let closeAttempts = 0;
+    let claimReleaseCount = 0;
+    const scheduler = new WorkflowScheduler({
+      createSession: async (_workspaceId, request) => {
+        const runtimeId = "legacy-retained-runtime";
+        const claim = ownership.claim(runtimeId, {
+          scheduler: "legacy",
+          ...request!,
+          workspaceId: "workspace",
+        });
+        const originalRelease = claim.release;
+        const wrappedClaim = {
+          ...claim,
+          release: () => {
+            claimReleaseCount += 1;
+            originalRelease();
+          },
+        };
+        return {
+          runtimeId,
+          state: { sessionId: "legacy-session", sessionFile: "/tmp/legacy" },
+          messages: [],
+          workflowOwnershipClaim: wrappedClaim,
+        };
+      },
+      prompt: async () => undefined,
+      getSnapshot: async () => ({
+        runtimeId: "legacy-retained-runtime",
+        state: {},
+        messages: [],
+      }),
+      closeSession: async () => {
+        closeAttempts += 1;
+        return closeAttempts === 1
+          ? (undefined as never)
+          : { shutdownConfirmed: true as const };
+      },
+      getRun: async () => persisted,
+      persist: async (run) => {
+        persisted = run;
+        return run;
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    const running = await scheduler.schedule(persisted);
+    const stopped = stopWorkflowRun(running, 11);
+    await scheduler.update(stopped);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(scheduler.getShutdownStatus(running.id)).toEqual({
+      runId: running.id,
+      status: "shutdown_pending",
+      pendingRuntimeCount: 1,
+    });
+    expect(closeAttempts).toBe(1);
+    expect(ownership.isOwned("legacy-retained-runtime")).toBe(true);
+
+    await scheduler.update(stopped);
+    expect(closeAttempts).toBe(1);
+
+    await expect(scheduler.retryShutdown(running.id)).resolves.toEqual({
+      runId: running.id,
+      status: "idle",
+      pendingRuntimeCount: 0,
+    });
+    expect(closeAttempts).toBe(2);
+    expect(claimReleaseCount).toBe(1);
+    expect(ownership.isOwned("legacy-retained-runtime")).toBe(false);
+
+    await scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "legacy-retained-runtime",
+    });
+    expect(closeAttempts).toBe(2);
+    expect(claimReleaseCount).toBe(1);
+  });
+
+  it("retains canonical capacity across Stop until cleanup Retry confirms exit", async () => {
+    const ownership = new WorkflowRuntimeOwnershipRegistry();
+    let persisted = createWorkflowRoleRun(
+      lifecycleDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    let closeAttempts = 0;
+    let claimReleaseCount = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async (_workspaceId, request) => {
+        const runtimeId = "canonical-retained-runtime";
+        const claim = ownership.claim(runtimeId, {
+          scheduler: "occurrence",
+          ...request!,
+          workspaceId: "workspace",
+        });
+        return {
+          runtimeId,
+          state: {
+            sessionId: "canonical-session",
+            sessionFile: "/tmp/canonical-retained.jsonl",
+          },
+          messages: [],
+          workflowOwnershipClaim: {
+            ...claim,
+            release: () => {
+              claimReleaseCount += 1;
+              claim.release();
+            },
+          },
+        };
+      },
+      prompt: async () => undefined,
+      getSnapshot: async () => ({
+        runtimeId: "canonical-retained-runtime",
+        state: {},
+        messages: [],
+      }),
+      closeSession: async () => {
+        closeAttempts += 1;
+        return closeAttempts === 1
+          ? (undefined as never)
+          : { shutdownConfirmed: true as const };
+      },
+      getRun: async () => persisted,
+      persist: async (run) => {
+        persisted = { ...run, revision: run.revision + 1 };
+        return persisted;
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    const running = await scheduler.schedule(persisted);
+    const stopped = await scheduler.stop(running.id, running.revision);
+    expect(stopped.status).toBe("stopped");
+    expect(closeAttempts).toBe(1);
+    expect(scheduler.getShutdownStatus(running.id).status).toBe(
+      "shutdown_pending",
+    );
+    expect(ownership.isOwned("canonical-retained-runtime")).toBe(true);
+
+    await scheduler.stop(running.id, stopped.revision);
+    expect(closeAttempts).toBe(1);
+
+    await expect(scheduler.retryShutdown(running.id)).resolves.toMatchObject({
+      status: "idle",
+      pendingRuntimeCount: 0,
+    });
+    expect(closeAttempts).toBe(2);
+    expect(claimReleaseCount).toBe(1);
+    expect(ownership.isOwned("canonical-retained-runtime")).toBe(false);
+  });
+
+  it("lets the first terminal reservation win an agent_settled/worker_exit race", async () => {
+    let persisted = createWorkflowRoleRun(
+      lifecycleDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    let owner: WorkflowRuntimeEventOwner | undefined;
+    const snapshotStarted = deferred();
+    const releaseSnapshot = deferred();
+    let closeAttempts = 0;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async (_workspaceId, request) => {
+        owner = {
+          runId: request!.runId,
+          itemId: request!.itemId,
+          itemKind: request!.itemKind,
+          ownerToken: request!.ownerToken,
+        };
+        return {
+          runtimeId: "terminal-race-runtime",
+          state: { sessionFile: "/tmp/terminal-race.jsonl" },
+          messages: [],
+        };
+      },
+      prompt: async () => undefined,
+      getSnapshot: async () => {
+        snapshotStarted.resolve();
+        await releaseSnapshot.promise;
+        return {
+          runtimeId: "terminal-race-runtime",
+          state: {},
+          messages: [{ role: "assistant", content: "settled output" }],
+        };
+      },
+      closeSession: async () => {
+        closeAttempts += 1;
+        return { shutdownConfirmed: true as const };
+      },
+      getRun: async () => persisted,
+      persist: async (run) => {
+        persisted = { ...run, revision: run.revision + 1 };
+        return persisted;
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    await scheduler.schedule(persisted);
+    const settled = scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "terminal-race-runtime",
+      workflowOwner: owner,
+    });
+    await snapshotStarted.promise;
+    const exited = scheduler.handleRuntimeEvent({
+      type: "worker_exit",
+      runtimeId: "terminal-race-runtime",
+      workflowOwner: owner,
+    });
+    releaseSnapshot.resolve();
+    await Promise.all([settled, exited]);
+
+    expect(persisted.occurrences[0]).toMatchObject({
+      status: "completed",
+      output: "settled output",
+    });
+    expect(closeAttempts).toBe(1);
+  });
+
+  it("rejects a stale owner event without settling a replacement runtime", async () => {
+    let persisted = createWorkflowRoleRun(
+      lifecycleDefinition,
+      "workspace",
+      {},
+      1,
+    );
+    let owner: WorkflowRuntimeEventOwner | undefined;
+    const scheduler = new WorkflowOccurrenceScheduler({
+      createSession: async (_workspaceId, request) => {
+        owner = {
+          runId: request!.runId,
+          itemId: request!.itemId,
+          itemKind: request!.itemKind,
+          ownerToken: request!.ownerToken,
+        };
+        return {
+          runtimeId: "owner-race-runtime",
+          state: { sessionFile: "/tmp/owner-race.jsonl" },
+          messages: [],
+        };
+      },
+      prompt: async () => undefined,
+      getSnapshot: async () => ({
+        runtimeId: "owner-race-runtime",
+        state: {},
+        messages: [{ role: "assistant", content: "valid output" }],
+      }),
+      closeSession: async () => ({ shutdownConfirmed: true as const }),
+      getRun: async () => persisted,
+      persist: async (run) => {
+        persisted = { ...run, revision: run.revision + 1 };
+        return persisted;
+      },
+      emit: () => undefined,
+      now: () => 10,
+    });
+
+    await scheduler.schedule(persisted);
+    await scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "owner-race-runtime",
+      workflowOwner: { ...owner!, ownerToken: "stale-owner-token" },
+    });
+    expect(persisted.occurrences[0]?.status).toBe("running");
+
+    await scheduler.handleRuntimeEvent({
+      type: "agent_settled",
+      runtimeId: "owner-race-runtime",
+      workflowOwner: owner,
+    });
+    expect(persisted.occurrences[0]?.status).toBe("completed");
   });
 });

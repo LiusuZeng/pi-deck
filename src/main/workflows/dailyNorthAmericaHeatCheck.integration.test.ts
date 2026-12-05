@@ -56,7 +56,7 @@ describe("Daily North America Heat Check canonical execution", () => {
         state: {},
         messages: [{ role: "assistant", content: messages.get(runtimeId) }],
       }),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       getRun: (id) => store.getWorkflowRun(id),
       persist: (run) => store.updateWorkflowRun(run),
       emit: () => undefined,
@@ -170,7 +170,7 @@ describe("Daily North America Heat Check canonical execution", () => {
         state: {},
         messages: [{ role: "assistant", content: `answer ${runtimeId}` }],
       }),
-      closeSession: async () => undefined,
+      closeSession: async () => ({ shutdownConfirmed: true }),
       getRun: async () => {
         // The old unsynchronized scheduler lets both handlers load this same
         // snapshot. A serialized handler instead times out the first read,
@@ -270,6 +270,7 @@ describe("Daily North America Heat Check canonical execution", () => {
       }),
       closeSession: async (runtimeId) => {
         closed.push(runtimeId);
+        return { shutdownConfirmed: true };
       },
       persist: async (run) => run,
       emit: () => undefined,

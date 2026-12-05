@@ -5985,12 +5985,26 @@ body {
 }
 
 .workflow-run-overview,
-.workflow-waiting-human {
+.workflow-waiting-human,
+.workflow-shutdown-diagnostic {
   margin-bottom: 14px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   padding: 14px;
   background: var(--color-surface);
+}
+
+.workflow-shutdown-diagnostic {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-color: var(--color-warning, var(--color-accent));
+}
+
+.workflow-shutdown-diagnostic p {
+  margin: 0;
+  color: var(--color-text-muted);
 }
 
 .workflow-run-overview h3,

@@ -43,6 +43,7 @@ import type {
   MultitaskTaskSummary,
   ParallelWorkerSettings,
   SavedAnswerDetail,
+  WorkflowShutdownStatus,
 } from "../shared/types.js";
 import type { AgentWorkflowBuilderDraft } from "./components/workflows/AgentWorkflowBuilder.js";
 import type {
@@ -1593,6 +1594,9 @@ export function App(): ReactElement {
   const [workflowOccurrenceRuns, setWorkflowOccurrenceRuns] = useState<
     WorkflowRunEnvelope[]
   >([]);
+  const [workflowShutdownStatuses, setWorkflowShutdownStatuses] = useState<
+    Record<string, WorkflowShutdownStatus>
+  >({});
   const [workflowGraphSnapshot, setWorkflowGraphSnapshot] = useState<
     WorkflowGraphSnapshot | undefined
   >();
@@ -3037,6 +3041,31 @@ export function App(): ReactElement {
   }, []);
 
   useEffect(() => {
+    const runId = workflowOccurrenceRunId ?? legacyWorkflowRunId;
+    if (!runId) return;
+    const getStatus = workflowOccurrenceRunId
+      ? window.piDeck.workflows.canonicalGetShutdownStatus
+      : window.piDeck.workflows.getShutdownStatus;
+    if (typeof getStatus !== "function") return;
+    const load = getStatus({ runId });
+    void load
+      .then((status) =>
+        setWorkflowShutdownStatuses((current) => ({
+          ...current,
+          [runId]: status,
+        })),
+      )
+      .catch(() => undefined);
+  }, [
+    legacyWorkflowRunId,
+    workflowOccurrenceRunId,
+    workflowOccurrenceRuns.find((run) => run.id === workflowOccurrenceRunId)
+      ?.updatedAtMs,
+    legacyWorkflowRuns.find((run) => run.id === legacyWorkflowRunId)
+      ?.updatedAtMs,
+  ]);
+
+  useEffect(() => {
     if (workflowView !== "occurrenceRun" || !workflowOccurrenceRunId) {
       setWorkflowGraphSnapshot(undefined);
       return;
@@ -3176,6 +3205,7 @@ export function App(): ReactElement {
     setWorkflowScopes({});
     setWorkflowOccurrenceRuns([]);
     setLegacyWorkflowRuns([]);
+    setWorkflowShutdownStatuses({});
     setWorkflowOccurrenceRunId(undefined);
     setLegacyWorkflowRunId(undefined);
     // Retain workspace-owned builder sessions across navigation. The active
@@ -4308,12 +4338,52 @@ export function App(): ReactElement {
     ]);
   };
 
+  async function refreshLegacyWorkflowShutdownStatus(
+    runId: string,
+  ): Promise<void> {
+    const status = await window.piDeck.workflows.getShutdownStatus({ runId });
+    setWorkflowShutdownStatuses((current) => ({ ...current, [runId]: status }));
+  }
+
+  async function refreshCanonicalWorkflowShutdownStatus(
+    runId: string,
+  ): Promise<void> {
+    const status = await window.piDeck.workflows.canonicalGetShutdownStatus({
+      runId,
+    });
+    setWorkflowShutdownStatuses((current) => ({ ...current, [runId]: status }));
+  }
+
+  async function handleRetryLegacyWorkflowShutdown(): Promise<void> {
+    if (!legacyWorkflowRunId) return;
+    const status = await window.piDeck.workflows.retryShutdown({
+      runId: legacyWorkflowRunId,
+    });
+    setWorkflowShutdownStatuses((current) => ({
+      ...current,
+      [legacyWorkflowRunId]: status,
+    }));
+  }
+
   async function handleStopLegacyWorkflow(): Promise<void> {
     if (!legacyWorkflowRunId) return;
     updateLegacyWorkflowRun(
       await window.piDeck.workflows.stopRun({ runId: legacyWorkflowRunId }),
     );
+    await refreshLegacyWorkflowShutdownStatus(legacyWorkflowRunId);
   }
+
+  async function handleRetryCanonicalWorkflowShutdown(): Promise<void> {
+    if (!workflowOccurrenceRunId) return;
+    const status = await window.piDeck.workflows.canonicalRetryShutdown({
+      runId: workflowOccurrenceRunId,
+    });
+    setWorkflowShutdownStatuses((current) => ({
+      ...current,
+      [workflowOccurrenceRunId]: status,
+    }));
+  }
+
   async function handleRetryLegacyWorkflowStep(
     step: WorkflowStepRun,
   ): Promise<void> {
@@ -8376,16 +8446,26 @@ export function App(): ReactElement {
                     setWorkflowOccurrenceRunId(undefined);
                     showWorkflowSurface("runs");
                   }}
+                  shutdownStatus={
+                    workflowShutdownStatuses[selectedWorkflowOccurrenceRun.id]
+                  }
+                  onRetryShutdown={handleRetryCanonicalWorkflowShutdown}
                   onStop={() =>
                     executeCanonicalWorkflowMutation({
                       requestRef: workflowMutationRequest,
                       action: "Stop",
-                      mutate: () =>
-                        window.piDeck.workflows.canonicalStopRun({
-                          runId: selectedWorkflowOccurrenceRun.id,
-                          expectedRevision:
-                            selectedWorkflowOccurrenceRun.revision,
-                        }),
+                      mutate: async () => {
+                        const result =
+                          await window.piDeck.workflows.canonicalStopRun({
+                            runId: selectedWorkflowOccurrenceRun.id,
+                            expectedRevision:
+                              selectedWorkflowOccurrenceRun.revision,
+                          });
+                        await refreshCanonicalWorkflowShutdownStatus(
+                          selectedWorkflowOccurrenceRun.id,
+                        );
+                        return result;
+                      },
                       refresh: () =>
                         window.piDeck.workflows.canonicalGetRun({
                           runId: selectedWorkflowOccurrenceRun.id,
@@ -8445,6 +8525,10 @@ export function App(): ReactElement {
                     setLegacyWorkflowRunId(undefined);
                     showWorkflowSurface("runs");
                   }}
+                  shutdownStatus={
+                    workflowShutdownStatuses[selectedLegacyWorkflowRun.id]
+                  }
+                  onRetryShutdown={handleRetryLegacyWorkflowShutdown}
                   onStop={handleStopLegacyWorkflow}
                   onRetryStep={handleRetryLegacyWorkflowStep}
                   onRetryCondition={handleRetryLegacyWorkflowCondition}
@@ -15843,19 +15927,21 @@ function statusLabel(status: SessionStatus): string {
 }
 
 function loadSidebarVisiblePreference(): boolean {
-  return localStorage.getItem("piDeck.sidebarVisible") !== "false";
+  return globalThis.localStorage?.getItem("piDeck.sidebarVisible") !== "false";
 }
 
 function saveSidebarVisiblePreference(value: boolean): void {
-  localStorage.setItem("piDeck.sidebarVisible", String(value));
+  globalThis.localStorage?.setItem("piDeck.sidebarVisible", String(value));
 }
 
 function loadUsageStatsVisiblePreference(): boolean {
-  return localStorage.getItem("piDeck.usageStatsVisible") === "true";
+  return (
+    globalThis.localStorage?.getItem("piDeck.usageStatsVisible") === "true"
+  );
 }
 
 function saveUsageStatsVisiblePreference(value: boolean): void {
-  localStorage.setItem("piDeck.usageStatsVisible", String(value));
+  globalThis.localStorage?.setItem("piDeck.usageStatsVisible", String(value));
 }
 
 function formatMessageTime(timestamp: number | undefined): string {

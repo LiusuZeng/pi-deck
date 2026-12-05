@@ -100,6 +100,8 @@ import {
   canonicalWorkflowGetRunRequestSchema,
   canonicalWorkflowHumanAnswerRequestSchema,
   canonicalWorkflowListRunsRequestSchema,
+  workflowShutdownStatusRequestSchema,
+  workflowShutdownStatusSchema,
   canonicalWorkflowOccurrenceRequestSchema,
   canonicalWorkflowRetryOccurrenceRequestSchema,
   canonicalWorkflowStartRunRequestSchema,
@@ -671,6 +673,18 @@ const api: PiDeckApi = Object.freeze({
         request: canonicalWorkflowStopRunRequestSchema.parse(request),
         responseSchema: workflowRunEnvelopeSchema,
       }),
+    canonicalGetShutdownStatus: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.canonicalWorkflowGetShutdownStatus,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
+      }),
+    canonicalRetryShutdown: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.canonicalWorkflowRetryShutdown,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
+      }),
     canonicalRetryOccurrence: (request: {
       runId: string;
       occurrenceId: string;
@@ -763,6 +777,18 @@ const api: PiDeckApi = Object.freeze({
         channel: ipcChannels.workflowStopRun,
         request: workflowStopRunRequestSchema.parse(request),
         responseSchema: workflowRunSchema,
+      }),
+    getShutdownStatus: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.workflowGetShutdownStatus,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
+      }),
+    retryShutdown: (request: { runId: string }) =>
+      invokeValidated({
+        channel: ipcChannels.workflowRetryShutdown,
+        request: workflowShutdownStatusRequestSchema.parse(request),
+        responseSchema: workflowShutdownStatusSchema,
       }),
     retryStep: (request: { runId: string; stepRunId: string }) =>
       invokeValidated({

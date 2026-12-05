@@ -5,6 +5,7 @@ import type {
   WorkflowRunEnvelope,
   WorkflowGraphSnapshot,
 } from "../../../shared/agentWorkflowSchemas.js";
+import type { WorkflowShutdownStatus } from "../../../shared/types.js";
 import { AgentWorkflowGraph } from "./AgentWorkflowGraph.js";
 
 export interface WorkflowOccurrenceRunViewProps {
@@ -12,6 +13,8 @@ export interface WorkflowOccurrenceRunViewProps {
   graphSnapshot?: WorkflowGraphSnapshot | undefined;
   onBack(): void;
   onStop(): Promise<void> | void;
+  shutdownStatus?: WorkflowShutdownStatus | undefined;
+  onRetryShutdown?(): Promise<void> | void;
   onRetry(occurrenceId: string): Promise<void> | void;
   onAnswer(occurrenceId: string, value: string | boolean): Promise<void> | void;
   onOpenSession?(occurrence: CanonicalNodeOccurrence): void;
@@ -334,6 +337,29 @@ export function WorkflowOccurrenceRunView(
           ) : null}
         </div>
       </header>
+
+      {props.shutdownStatus?.status === "shutdown_pending" ? (
+        <section className="workflow-shutdown-diagnostic" role="status">
+          <p>
+            Runtime shutdown is still pending for{" "}
+            {props.shutdownStatus.pendingRuntimeCount} child
+            {props.shutdownStatus.pendingRuntimeCount === 1 ? "" : "ren"}. The
+            saved workflow result will not change and work will not replay.
+          </p>
+          <button
+            type="button"
+            className="workflow-secondary-button"
+            disabled={busy !== undefined}
+            onClick={() =>
+              void performMutation("__retry-shutdown__", () =>
+                props.onRetryShutdown?.(),
+              )
+            }
+          >
+            Retry shutdown
+          </button>
+        </section>
+      ) : null}
 
       <section
         className="workflow-run-overview"

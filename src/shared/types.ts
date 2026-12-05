@@ -115,6 +115,8 @@ import type {
   workflowListRequestSchema,
   workflowScopedDefinitionSchema,
   workflowRunEnvelopeSchema,
+  workflowShutdownStatusSchema,
+  workflowShutdownStatusRequestSchema,
   workflowUpdateRequestSchema,
 } from "./agentWorkflowSchemas.js";
 
@@ -136,6 +138,12 @@ export type CanonicalWorkflowStopRunRequest = z.infer<
 >;
 export type CanonicalWorkflowHumanAnswerRequest = z.infer<
   typeof canonicalWorkflowHumanAnswerRequestSchema
+>;
+export type WorkflowShutdownStatus = z.infer<
+  typeof workflowShutdownStatusSchema
+>;
+export type WorkflowShutdownStatusRequest = z.infer<
+  typeof workflowShutdownStatusRequestSchema
 >;
 export type CanonicalWorkflowEvent = z.infer<
   typeof canonicalWorkflowEventSchema
@@ -496,6 +504,12 @@ export interface PiDeckApi {
     canonicalStopRun(
       request: CanonicalWorkflowStopRunRequest,
     ): Promise<CanonicalWorkflowRun>;
+    canonicalGetShutdownStatus(
+      request: WorkflowShutdownStatusRequest,
+    ): Promise<WorkflowShutdownStatus>;
+    canonicalRetryShutdown(
+      request: WorkflowShutdownStatusRequest,
+    ): Promise<WorkflowShutdownStatus>;
     canonicalRetryOccurrence(
       request: CanonicalWorkflowRetryOccurrenceRequest,
     ): Promise<CanonicalWorkflowRun>;
@@ -529,6 +543,12 @@ export interface PiDeckApi {
     getRun(request: WorkflowGetRunRequest): Promise<WorkflowRun>;
     startRun(request: WorkflowStartRunRequest): Promise<WorkflowRun>;
     stopRun(request: WorkflowStopRunRequest): Promise<WorkflowRun>;
+    getShutdownStatus(
+      request: WorkflowShutdownStatusRequest,
+    ): Promise<WorkflowShutdownStatus>;
+    retryShutdown(
+      request: WorkflowShutdownStatusRequest,
+    ): Promise<WorkflowShutdownStatus>;
     retryStep(request: WorkflowRetryStepRequest): Promise<WorkflowRun>;
     retryCondition(
       request: WorkflowRetryConditionRequest,
