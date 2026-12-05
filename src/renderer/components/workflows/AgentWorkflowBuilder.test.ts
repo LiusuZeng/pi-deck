@@ -155,6 +155,9 @@ describe("AgentWorkflowBuilder UUID identities", () => {
 
   it("puts dirty confirmation in a body modal with safe focus and inert background", () => {
     render();
+    const preexistingInert = document.createElement("div");
+    preexistingInert.setAttribute("inert", "");
+    document.body.append(preexistingInert);
     const name = container!.querySelectorAll<HTMLInputElement>("input")[0]!;
     setValue(name, "Dirty workflow");
     const cancel = [...container!.querySelectorAll("button")].find(
@@ -188,7 +191,42 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     click("Keep editing");
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
     expect(container!.hasAttribute("inert")).toBe(false);
+    // This inert attribute belonged to the page before the dialog opened;
+    // releasing the modal must not remove another owner's state.
+    expect(preexistingInert.hasAttribute("inert")).toBe(true);
+    preexistingInert.remove();
     expect(document.activeElement).toBe(cancel);
+  });
+
+  it("falls back to body focus when a confirmation opener is unmounted", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const opener = document.createElement("button");
+    opener.textContent = "Removed opener";
+    document.body.append(opener);
+    act(() =>
+      root?.render(
+        createElement(
+          WorkflowConfirmationDialog,
+          {
+            title: "Detached opener",
+            description: "The opener is gone.",
+            opener,
+            onCancel: () => undefined,
+          },
+          createElement(
+            "button",
+            { "data-workflow-confirmation-default": true },
+            "Keep editing",
+          ),
+        ),
+      ),
+    );
+    opener.focus();
+    opener.remove();
+    act(() => root?.render(null));
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("keeps overlapping confirmation ownership inert and ARIA references unique", () => {

@@ -115,6 +115,10 @@ export function WorkflowConfirmationDialog(props: {
       if (wasTop && remaining) defaultFocus(remaining);
       else if (wasTop && openerRef.current?.isConnected)
         openerRef.current.focus();
+      // Navigation may unmount the control that opened the decision. Never
+      // leave focus on a detached node in that case; body is the stable
+      // connected fallback shared by every renderer route.
+      else if (wasTop) document.body.focus();
     };
   }, [openerRef]);
 

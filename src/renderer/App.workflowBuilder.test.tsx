@@ -366,6 +366,93 @@ describe("App workflow builder editor sessions", () => {
     expect(updates[0]!.scopeWorkspaceId).toBe(workspace.id);
   });
 
+  it("keeps the accepted create baseline after remount and newer edits", async () => {
+    const createPending = deferred<unknown>();
+    const creates: Array<{
+      workflow: ReturnType<typeof defaultAgentWorkflowDefinition>;
+      scopeWorkspaceId: string | null;
+    }> = [];
+    await openNewEditor((request) => {
+      creates.push(request as (typeof creates)[number]);
+      return createPending.promise;
+    });
+    const name = container!.querySelector<HTMLInputElement>(
+      "label.workflow-field input",
+    )!;
+    const anonymousName = name.value;
+    setInputValue(name, "Persisted name");
+    const scope = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Workflow scope"]',
+    )!;
+    act(() => {
+      scope.value = workspace.id;
+      scope.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    click(container!, "Save workflow");
+
+    // The retained editor remounts while create is pending, then receives
+    // newer Build and unapplied JSON edits before the response is accepted.
+    act(() =>
+      document
+        .querySelector<HTMLButtonElement>(".activity-inbox-button")!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true })),
+    );
+    click(container!, "Agent Workflows");
+    await waitFor(container!, "label.workflow-field input");
+    setInputValue(
+      container!.querySelector<HTMLInputElement>("label.workflow-field input")!,
+      "Newer Build name",
+    );
+    click(container!, "JSON");
+    const json = (await waitFor(
+      container!,
+      '[aria-label="Workflow JSON draft"]',
+    )) as HTMLTextAreaElement;
+    setInputValue(
+      json,
+      JSON.stringify(
+        { ...JSON.parse(json.value), name: "Newer unapplied JSON name" },
+        null,
+        2,
+      ),
+    );
+
+    const saved = creates[0]!.workflow;
+    await act(async () => {
+      createPending.resolve({
+        workflow: saved,
+        scopeWorkspaceId: workspace.id,
+      });
+      await flush();
+    });
+    expect(json.value).toContain("Newer unapplied JSON name");
+
+    // Revert every local dimension to the anonymous pre-create baseline. The
+    // dirty check must now compare against the accepted saved result, rather
+    // than the old remount refs, and therefore require confirmation.
+    setInputValue(
+      json,
+      JSON.stringify({ ...saved, name: anonymousName }, null, 2),
+    );
+    click(container!, "Apply");
+    click(container!, "BUILD");
+    const revertedScope = container!.querySelector<HTMLSelectElement>(
+      '[aria-label="Workflow scope"]',
+    )!;
+    act(() => {
+      revertedScope.value = "";
+      revertedScope.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(
+      container!.querySelector<HTMLInputElement>("label.workflow-field input")!
+        .value,
+    ).toBe(anonymousName);
+    click(container!, "Cancel");
+    expect(
+      document.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("Discard unsaved Build and JSON changes");
+  });
+
   for (const outcome of ["success", "failure"] as const) {
     it(`keeps a reopened editor when a deferred save ${
       outcome === "success" ? "succeeds" : "fails"

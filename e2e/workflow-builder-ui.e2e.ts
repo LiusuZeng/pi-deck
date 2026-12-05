@@ -189,11 +189,16 @@ test("workflow confirmations are native, modal, and visible at supported geometr
       // the native modal closes/blocks that portal rather than leaving it over
       // the decision surface.
       await page.getByText("Advanced execution settings").click();
-      await page.getByLabel(/Model and thinking\. Current model/).click();
+      const modelConfiguration = page.getByLabel(
+        /Model and thinking\. Current model/,
+      );
+      await modelConfiguration.focus();
+      await page.keyboard.press("Enter");
       const modelPortal = page.getByLabel("Model and thinking options");
       await expect(modelPortal).toBeVisible();
       const cancel = page.getByRole("button", { name: "Cancel", exact: true });
-      await cancel.click();
+      await cancel.focus();
+      await page.keyboard.press("Enter");
       const dirtyDialog = page.getByRole("alertdialog", {
         name: "Discard unsaved changes?",
       });
@@ -209,7 +214,19 @@ test("workflow confirmations are native, modal, and visible at supported geometr
       await expect(
         page.getByRole("button", { name: "Keep editing" }),
       ).toBeFocused();
-      await expect(modelPortal).toBeHidden();
+      // Keyboard confirmation does not produce an outside pointer event, so
+      // the existing portal remains mounted. The native top layer must still
+      // block it from receiving pointer interaction or stealing dialog focus.
+      expect(
+        await modelPortal.evaluate((portal) => {
+          const bounds = portal.getBoundingClientRect();
+          const target = document.elementFromPoint(
+            bounds.left + bounds.width / 2,
+            bounds.top + bounds.height / 2,
+          );
+          return !portal.contains(target);
+        }),
+      ).toBe(true);
       await page.keyboard.press("Escape");
       await expect(dirtyDialog).toBeHidden();
       await expect(cancel).toBeFocused();
@@ -217,6 +234,13 @@ test("workflow confirmations are native, modal, and visible at supported geometr
       await page.getByRole("button", { name: "Cancel", exact: true }).click();
       await page.getByRole("button", { name: "Discard changes" }).click();
       await page.getByRole("button", { name: /New workflow/i }).click();
+      // Make the Build surface genuinely scrollable before raising the JSON
+      // conflict. The focused name field remains editable after scrolling,
+      // which exercises native dialog geometry from a long, scrolled editor.
+      for (let index = 0; index < 12; index += 1) {
+        await page.getByRole("button", { name: "+ Add step" }).click();
+        await page.getByRole("menuitem", { name: /Add agent task/ }).click();
+      }
       await page.getByRole("tab", { name: "JSON" }).click();
       const json = page.getByLabel("Workflow JSON draft");
       const newerJson = {
@@ -228,14 +252,36 @@ test("workflow confirmations are native, modal, and visible at supported geometr
       await json.fill(JSON.stringify(newerJson, null, 2));
       await page.getByRole("tab", { name: "BUILD" }).click();
       const name = page.getByLabel("Workflow name");
-      await name.fill(`Blocked Build ${width}`);
+      await name.focus();
+      const scrollTop = await page
+        .locator(".workflow-surface")
+        .evaluate((surface) => {
+          surface.scrollTop = surface.scrollHeight;
+          return surface.scrollTop;
+        });
+      expect(scrollTop).toBeGreaterThan(0);
+      await name.evaluate((input, suffix) => {
+        Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          "value",
+        )!.set!.call(input, `${input.value}${suffix}`);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }, `Blocked Build ${width}`);
       const jsonDialog = page.getByRole("alertdialog", {
         name: "Resolve JSON draft before editing Build",
       });
       await assertGeometryAndBackdrop(jsonDialog, width, height, name);
+      const keepEditingJson = page.getByRole("button", {
+        name: "Keep editing JSON",
+      });
+      await expect(keepEditingJson).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
       await expect(
-        page.getByRole("button", { name: "Keep editing JSON" }),
+        page.getByRole("button", { name: "Discard JSON draft" }),
       ).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(keepEditingJson).toBeFocused();
       await page.keyboard.press("Escape");
       await expect(jsonDialog).toBeHidden();
       await expect(name).toBeFocused();

@@ -1,6 +1,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -235,6 +236,19 @@ export function AgentWorkflowBuilder(props: {
   );
   const draftRevisionRef = useRef(props.initialDraft?.revision ?? 0);
   const draftFingerprintRef = useRef<string | undefined>(undefined);
+  const acceptedBaseline =
+    props.initialDraft?.baselineDefinition ?? props.initialDefinition;
+  // App accepts a deferred create/update without replacing a retained newer
+  // draft. Consume that durable baseline without hydrating local Build/JSON
+  // state, which must continue to represent edits made while Save was open.
+  useLayoutEffect(() => {
+    if (acceptedBaseline === undefined) return;
+    initialDefinitionRef.current = definitionJson(acceptedBaseline);
+    initialScopeRef.current = initialDraftBaselineScope(
+      props.initialDraft,
+      props.initialScopeWorkspaceId,
+    );
+  }, [acceptedBaseline, props.initialDraft, props.initialScopeWorkspaceId]);
   const selected =
     definition.nodes.find((node) => node.id === selectedId) ??
     definition.nodes[0]!;
@@ -333,17 +347,14 @@ export function AgentWorkflowBuilder(props: {
   useEffect(() => {
     const next = {
       definition,
-      baselineDefinition:
-        props.initialDraft?.baselineDefinition ??
-        props.initialDefinition ??
-        definition,
+      // Publish the session baseline, not a possibly stale prop snapshot.
+      // A deferred completion can replace it while local Build/JSON remains
+      // deliberately newer.
+      baselineDefinition: JSON.parse(initialDefinitionRef.current),
       draft,
       selectedId,
       scopeWorkspaceId,
-      baselineScopeWorkspaceId: initialDraftBaselineScope(
-        props.initialDraft,
-        props.initialScopeWorkspaceId,
-      ),
+      baselineScopeWorkspaceId: initialScopeRef.current,
       view,
       ...(saveError === undefined ? {} : { saveError }),
     } satisfies Omit<AgentWorkflowBuilderDraft, "revision">;
@@ -360,8 +371,7 @@ export function AgentWorkflowBuilder(props: {
     definition,
     draft,
     props.initialDefinition,
-    props.initialDraft?.baselineDefinition,
-    props.initialDraft?.baselineScopeWorkspaceId,
+    props.initialDraft,
     props.initialScopeWorkspaceId,
     props.onDraftChange,
     saveError,
@@ -595,17 +605,11 @@ export function AgentWorkflowBuilder(props: {
     }
     const saveDraft: AgentWorkflowBuilderDraft = {
       definition: result.definition,
-      baselineDefinition:
-        props.initialDraft?.baselineDefinition ??
-        props.initialDefinition ??
-        definition,
+      baselineDefinition: JSON.parse(initialDefinitionRef.current),
       draft,
       selectedId: result.definition.entryNodeId,
       scopeWorkspaceId,
-      baselineScopeWorkspaceId: initialDraftBaselineScope(
-        props.initialDraft,
-        props.initialScopeWorkspaceId,
-      ),
+      baselineScopeWorkspaceId: initialScopeRef.current,
       revision: saveRevision,
       view,
     };
