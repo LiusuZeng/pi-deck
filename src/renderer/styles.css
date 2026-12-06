@@ -2111,6 +2111,7 @@ h1 {
 .composer-input-wrap {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   flex: 1;
   gap: 6px;
   min-width: 0;
@@ -2140,6 +2141,8 @@ h1 {
 .composer-meta {
   position: absolute;
   right: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
   bottom: 8px;
   left: 10px;
   min-height: 32px;
@@ -2148,7 +2151,6 @@ h1 {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: nowrap;
   pointer-events: none;
 }
 
@@ -2167,9 +2169,13 @@ h1 {
 .composer-status {
   flex: 0 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.composer-status.composer-error {
+  flex: 1 0 100%;
 }
 
 .composer-meta .attachment-button {
@@ -4496,6 +4502,7 @@ body {
 
 .composer {
   width: min(776px, calc(100% - 28px));
+  min-width: 0;
   margin: 0 auto 8px;
   padding: 0;
   border: 0;

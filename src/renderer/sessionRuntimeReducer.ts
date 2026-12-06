@@ -1868,6 +1868,23 @@ function reduceMessageUpdate(
       !done,
     );
   }
+  if (
+    assistantEventType === "done" &&
+    done &&
+    !hasReplyContent &&
+    toolItem === undefined &&
+    existingAssistantContent !== undefined
+  ) {
+    // Pi 0.85's id-less done event carries its final message below the
+    // assistant event. Its text was already projected from deltas, but this
+    // terminal event must still close that row before a queued follow-up.
+    timeline = upsertAssistantMessage(
+      timeline,
+      messageId,
+      existingAssistantContent,
+      false,
+    );
+  }
 
   const eventUsage = getMessageUsageFromEvent(event);
   const usageByMessageId =

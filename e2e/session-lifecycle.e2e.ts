@@ -154,18 +154,19 @@ test("prompt IPC rejection becomes Failed Work with retry controls", async () =>
   }
 });
 
-test("delayed ordinary prompt acknowledgement keeps recovery quarantined through reload", async () => {
+test("held ordinary prompt acknowledgement keeps recovery quarantined through reload", async () => {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "pi-deck-e2e-prompt-delivery-unconfirmed-"),
   );
   const receiptFile = path.join(root, "prompt-receipts.log");
+  const responseBarrierDir = path.join(root, "prompt-response-barrier");
   let app: ElectronApplication | undefined;
   try {
     const launched = await launchLifecycleFixture(
       root,
       [
-        "--delay-prompt-response-ms",
-        String(delayedPromptResponseMs),
+        "--prompt-response-barrier-dir",
+        responseBarrierDir,
         "--stream-delay-ms",
         "150",
         "--prompt-receipt-signal-file",
@@ -183,11 +184,97 @@ test("delayed ordinary prompt acknowledgement keeps recovery quarantined through
     // The fake records the ordinary user turn before deliberately withholding
     // its successful RPC acknowledgement past Deck's timeout.
     await expect.poll(() => readPromptReceipts(receiptFile)).toBe(1);
-    await expect(page.locator('.composer-error[role="alert"]')).toContainText(
+    await expect
+      .poll(() =>
+        fs.existsSync(path.join(responseBarrierDir, "prompt-response-held")),
+      )
+      .toBe(true);
+    const warning = page.locator('.composer-error[role="alert"]');
+    await expect(warning).toContainText(
       "A previous send may have been accepted",
     );
     await expect(page.getByLabel("Prompt text")).toHaveValue("");
     expect(readPromptReceipts(receiptFile)).toBe(1);
+    // The recovery warning also appears while IPC is merely pending. Wait for
+    // actual timeout evidence before treating the held acknowledgement as late.
+    await expect(
+      page
+        .getByText(
+          /Prompt delivery unconfirmed:.*RPC command timed out before response: prompt/,
+        )
+        .first(),
+    ).toBeAttached();
+
+    // The response barrier reaches the real receipt-timeout path without a
+    // timing sleep. The long recovery warning must remain readable while all
+    // normal-flow composer controls stay in the viewport.
+    for (const { width, height } of [
+      { width: 900, height: 600 },
+      { width: 1200, height: 800 },
+    ]) {
+      await page.setViewportSize({ width, height });
+      const bounds = await page.evaluate(() => {
+        const input = document.querySelector(".composer-input-wrap");
+        const meta = document.querySelector(".composer-meta");
+        const warning = document.querySelector('.composer-error[role="alert"]');
+        if (input === null || meta === null || warning === null) {
+          throw new Error("Recovery composer controls are missing.");
+        }
+        const rect = (element: Element) => {
+          const box = element.getBoundingClientRect();
+          return {
+            left: box.left,
+            top: box.top,
+            right: box.right,
+            bottom: box.bottom,
+          };
+        };
+        const visibleControls = Array.from(
+          document.querySelectorAll(".composer textarea, .composer button"),
+        ).filter((element) => element.getClientRects().length > 0);
+        const warningStyle = getComputedStyle(warning);
+        return {
+          pageFits: document.documentElement.scrollWidth <= window.innerWidth,
+          input: rect(input),
+          meta: rect(meta),
+          warning: rect(warning),
+          controls: visibleControls.map(rect),
+          warningWraps: warningStyle.whiteSpace === "normal",
+          warningClips:
+            warningStyle.overflowX !== "visible" ||
+            warningStyle.overflowY !== "visible" ||
+            warningStyle.textOverflow !== "clip",
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+        };
+      });
+      const withinViewport = (box: {
+        left: number;
+        top: number;
+        right: number;
+        bottom: number;
+      }) =>
+        box.left >= 0 &&
+        box.top >= 0 &&
+        box.right <= bounds.viewport.width &&
+        box.bottom <= bounds.viewport.height;
+      expect(bounds.pageFits).toBe(true);
+      expect(withinViewport(bounds.input)).toBe(true);
+      expect(withinViewport(bounds.meta)).toBe(true);
+      expect(withinViewport(bounds.warning)).toBe(true);
+      expect(bounds.controls.every(withinViewport)).toBe(true);
+      expect(bounds.warningWraps).toBe(true);
+      expect(bounds.warningClips).toBe(false);
+      await page.screenshot({
+        path: test.info().outputPath(`composer-warning-${width}x${height}.png`),
+      });
+    }
+
+    // Release the real late acknowledgement before continuing the existing
+    // output/reload/no-replay checks, not only during teardown.
+    fs.writeFileSync(
+      path.join(responseBarrierDir, "release-prompt-response"),
+      "release\n",
+    );
 
     // Stream output arrives after the acknowledgement deadline. It is runtime
     // evidence, not permission to clear the pending-delivery quarantine.
@@ -219,6 +306,11 @@ test("delayed ordinary prompt acknowledgement keeps recovery quarantined through
     await expect(page.getByLabel("Prompt text")).toHaveValue(prompt);
     expect(readPromptReceipts(receiptFile)).toBe(1);
   } finally {
+    fs.mkdirSync(responseBarrierDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(responseBarrierDir, "release-prompt-response"),
+      "release\n",
+    );
     await app?.close().catch(() => undefined);
     fs.rmSync(root, { recursive: true, force: true });
   }

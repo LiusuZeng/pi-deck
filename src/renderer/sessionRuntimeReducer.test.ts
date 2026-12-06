@@ -101,6 +101,158 @@ describe("sessionRuntimeReducer", () => {
     ).toBe("completed");
   });
 
+  it("settles id-less Pi 0.85 messages before a distinct identically worded follow-up", () => {
+    const acknowledgement = "Acknowledged: same marker.";
+    const doneEvent = (timestamp: number) => ({
+      type: "message_update",
+      runtimeId: "runtime-1",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+      assistantMessageEvent: {
+        type: "done",
+        reason: "stop",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: acknowledgement }],
+          api: "openai-codex-responses",
+          provider: "openai-codex",
+          model: "gpt-5.6-sol",
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+          stopReason: "stop",
+          timestamp,
+        },
+      },
+    });
+    const textDelta = {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 0,
+        delta: acknowledgement,
+      },
+    };
+    const textEnd = {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+      assistantMessageEvent: {
+        type: "text_end",
+        contentIndex: 0,
+        content: acknowledgement,
+      },
+    };
+
+    const first = reduceRuntimeEvent(session(), textDelta as any);
+    const firstCompleted = reduceRuntimeEvent(
+      reduceRuntimeEvent(first, textEnd as any),
+      doneEvent(1_000) as any,
+    );
+    const second = reduceRuntimeEvent(
+      reduceRuntimeEvent(firstCompleted, textDelta as any),
+      textEnd as any,
+    );
+    const assistantMessages = second.timeline.filter(
+      (item) => item.kind === "assistant",
+    );
+
+    // Pi 0.85 JSON/RPC removes live-message snapshots from partial events.
+    // Its terminal done event carries the final nested assistant message and
+    // timestamp, but no message identity, so identical text must not collapse.
+    expect(assistantMessages).toEqual([
+      expect.objectContaining({ content: acknowledgement, streaming: false }),
+      expect.objectContaining({ content: acknowledgement, streaming: true }),
+    ]);
+  });
+
+  it("retains terminal thinking while settling an id-less streamed assistant reply", () => {
+    const reply = "Visible reply.";
+    const thinking = "Terminal reasoning.";
+    const streamingReply = reduceRuntimeEvent(session(), {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 0,
+        delta: reply,
+      },
+    } as any);
+    const completed = reduceRuntimeEvent(streamingReply, {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      done: true,
+      message: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking }],
+      },
+      assistantMessageEvent: { type: "done", reason: "stop" },
+    } as any);
+
+    // The id-less successful done event must retain its terminal thinking as
+    // well as settle the preceding streamed text before the next turn.
+    expect(completed.timeline).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "assistant",
+          content: reply,
+          streaming: false,
+        }),
+        expect.objectContaining({
+          kind: "thinking",
+          content: thinking,
+          streaming: false,
+        }),
+      ]),
+    );
+  });
+
+  it("retains id-less streamed text and failure diagnostics after a Pi error", () => {
+    const reply = "Visible partial reply.";
+    const errorMessage = "Provider stopped the stream.";
+    const streamingReply = reduceRuntimeEvent(session(), {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 0,
+        delta: reply,
+      },
+    } as any);
+    const failed = reduceRuntimeEvent(streamingReply, {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      assistantMessageEvent: {
+        type: "error",
+        reason: "error",
+        error: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage,
+        },
+      },
+    } as any);
+
+    expect(failed).toMatchObject({
+      status: "error",
+      baseState: "error",
+      lifecycle: { phase: "terminal", outcome: "failed" },
+    });
+    expect(failed.timeline).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "assistant",
+          content: reply,
+          streaming: false,
+        }),
+        expect.objectContaining({
+          kind: "diagnostic",
+          tone: "error",
+          content: errorMessage,
+        }),
+      ]),
+    );
+  });
+
   it("keeps a sending prompt's retry source through a terminal provider error", () => {
     const sending = {
       ...session(),
