@@ -195,6 +195,15 @@ test("held ordinary prompt acknowledgement keeps recovery quarantined through re
     );
     await expect(page.getByLabel("Prompt text")).toHaveValue("");
     expect(readPromptReceipts(receiptFile)).toBe(1);
+    // The recovery warning also appears while IPC is merely pending. Wait for
+    // actual timeout evidence before treating the held acknowledgement as late.
+    await expect(
+      page
+        .getByText(
+          /Prompt delivery unconfirmed:.*RPC command timed out before response: prompt/,
+        )
+        .first(),
+    ).toBeAttached();
 
     // The response barrier reaches the real receipt-timeout path without a
     // timing sleep. The long recovery warning must remain readable while all
@@ -259,6 +268,13 @@ test("held ordinary prompt acknowledgement keeps recovery quarantined through re
         path: test.info().outputPath(`composer-warning-${width}x${height}.png`),
       });
     }
+
+    // Release the real late acknowledgement before continuing the existing
+    // output/reload/no-replay checks, not only during teardown.
+    fs.writeFileSync(
+      path.join(responseBarrierDir, "release-prompt-response"),
+      "release\n",
+    );
 
     // Stream output arrives after the acknowledgement deadline. It is runtime
     // evidence, not permission to clear the pending-delivery quarantine.

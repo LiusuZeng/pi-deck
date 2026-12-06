@@ -19,6 +19,7 @@ for published tags.
 
 - Settled id-less native Pi assistant turns before queued follow-ups, preventing
   live output from being merged into the previous turn and repeated.
+- Wrapped long composer recovery warnings without pushing controls offscreen.
 - Waited for confirmed worker settlement before completing workflow work, and
   cancelled owned siblings on stop/failure while retaining capacity and visible
   shutdown-retry state when cleanup cannot be confirmed
