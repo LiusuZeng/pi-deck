@@ -289,6 +289,115 @@ describe("sessionRuntimeReducer", () => {
     ]);
   });
 
+  it("updates the assistant row identified by a normal message id", () => {
+    const reduced = reduceRuntimeEvent(
+      {
+        ...session(),
+        timeline: [
+          {
+            id: "assistant-old",
+            kind: "assistant",
+            content: "Old partial reply.",
+            createdAt: "Now",
+            streaming: true,
+          },
+          {
+            id: "assistant-active",
+            kind: "assistant",
+            content: "Active partial reply.",
+            createdAt: "Now",
+            streaming: true,
+          },
+        ],
+      },
+      chatRuntimeEventSchema.parse({
+        type: "message_end",
+        runtimeId: "runtime-1",
+        message: {
+          role: "assistant",
+          id: "assistant-old",
+          content: [{ type: "text", text: "Old final reply." }],
+          stopReason: "stop",
+          responseId: "assistant-old",
+        },
+      }),
+    );
+
+    expect(reduced.timeline).toMatchObject([
+      {
+        id: "assistant-old",
+        kind: "assistant",
+        content: "Old final reply.",
+        streaming: false,
+      },
+      {
+        id: "assistant-active",
+        kind: "assistant",
+        content: "Active partial reply.",
+        streaming: true,
+      },
+    ]);
+  });
+
+  it("keeps an error boundary's content on its identified assistant row", () => {
+    const reduced = reduceRuntimeEvent(
+      {
+        ...session(),
+        timeline: [
+          {
+            id: "assistant-old",
+            kind: "assistant",
+            content: "Old partial reply.",
+            createdAt: "Now",
+            streaming: true,
+          },
+          {
+            id: "assistant-active",
+            kind: "assistant",
+            content: "Active partial reply.",
+            createdAt: "Now",
+            streaming: true,
+          },
+        ],
+      },
+      chatRuntimeEventSchema.parse({
+        type: "message_end",
+        runtimeId: "runtime-1",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Old failed reply." }],
+          stopReason: "error",
+          errorMessage: "Old stream failed.",
+          responseId: "assistant-old",
+        },
+      }),
+    );
+
+    expect(reduced).toMatchObject({
+      status: "error",
+      lifecycle: { phase: "terminal", outcome: "failed" },
+    });
+    expect(reduced.timeline).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "assistant-old",
+          kind: "assistant",
+          content: "Old failed reply.",
+        }),
+        expect.objectContaining({
+          id: "assistant-active",
+          kind: "assistant",
+          content: "Active partial reply.",
+        }),
+        expect.objectContaining({
+          kind: "diagnostic",
+          tone: "error",
+          content: "Old stream failed.",
+        }),
+      ]),
+    );
+  });
+
   it("retains Pi message_end thinking and error details", () => {
     const partial = reduceRuntimeEvent(
       reduceRuntimeEvent(

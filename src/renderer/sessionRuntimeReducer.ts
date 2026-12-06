@@ -1810,17 +1810,28 @@ function reduceNativeMessageBoundary(
   // tool lifecycle events; only assistant boundaries need live projection.
   if (getMessageUpdateRole(event) !== "assistant") return session;
 
+  const messageId = getMessageUpdateId(event);
+  const explicitMessageId =
+    getString(event, "messageId") ??
+    getStringFromRecord(getRecord(event, "message"), "id");
+  const knownAssistantMessage =
+    messageId !== undefined &&
+    session.timeline.some(
+      (item) => item.kind === "assistant" && item.id === messageId,
+    );
   const activeMessageId =
-    event.type === "message_end"
+    event.type === "message_end" &&
+    explicitMessageId === undefined &&
+    !knownAssistantMessage
       ? getActiveAssistantMessageId(session)
       : undefined;
   return reduceMessageUpdate(session, {
     ...event,
     type: "message_update",
     ...(event.type === "message_end" ? { done: true } : {}),
-    // Deltas have no responseId in Pi's actual wire format. Bind the final
-    // snapshot to the active stream rather than its newly-arrived responseId,
-    // so a completion closes that row instead of appending a duplicate.
+    // Pi's id-less/new-response terminal snapshots belong to the active
+    // delta stream. Preserve explicit stable IDs and a response ID already
+    // associated with an assistant row, which may not be the active row.
     ...(activeMessageId === undefined ? {} : { messageId: activeMessageId }),
   });
 }
