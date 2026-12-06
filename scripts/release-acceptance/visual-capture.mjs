@@ -1,27 +1,31 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { finished } from "node:stream/promises";
 import {
   accessSync,
   constants,
+  createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { validateBuiltApp } from "../launch-built.mjs";
+import { distributionHashes } from "./contracts.mjs";
 import { prepareEvidenceDirectory } from "./evidence-directory.mjs";
 import { createProviderFreeEnvironment } from "./provider-free-environment.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const toolRepository = realpathSync(path.join(here, "../.."));
 const visualConfig = path.join(here, "visual.config.cjs");
 const { VISUAL_CASES } = createRequire(import.meta.url)("./visual-cases.cjs");
 const DIAGNOSTIC_ONLY =
@@ -94,31 +98,12 @@ function repositoryBinding(repo, expectedHead) {
   return { head, statusSha256: sha256(status) };
 }
 
-function hashTree(root) {
-  const result = {};
-  const visit = (directory, relative = "") => {
-    for (const entry of readdirSync(directory, { withFileTypes: true }).sort(
-      (left, right) => left.name.localeCompare(right.name),
-    )) {
-      const file = path.join(directory, entry.name);
-      const name = path.posix.join(relative, entry.name);
-      const stat = statSync(file);
-      if (stat.isSymbolicLink()) fail("VISUAL_DIST_SYMLINK_REFUSED");
-      if (stat.isDirectory()) visit(file, name);
-      else if (stat.isFile()) result[name] = sha256(readFileSync(file));
-      else fail("VISUAL_DIST_ENTRY_INVALID");
-    }
-  };
-  visit(root);
-  return result;
-}
-
 async function buildBinding(repo) {
   const errors = await validateBuiltApp(repo, { deep: true });
   if (errors.length) fail(`VISUAL_BUILD_INVALID:${errors.join(" | ")}`);
   const manifest = path.join(repo, "dist", ".pi-deck-build.json");
   return {
-    distHashes: hashTree(path.join(repo, "dist")),
+    distHashes: distributionHashes(path.join(repo, "dist")),
     buildManifestSha256: sha256(readFileSync(manifest)),
   };
 }
@@ -129,7 +114,8 @@ function reportCases(report, repo) {
     const file = suite.file || inheritedFile;
     for (const spec of suite.specs ?? [])
       rows.push({
-        file,
+        file: spec.file || file,
+        id: spec.id,
         title: spec.title,
         tests: spec.tests ?? [],
         ok: spec.ok,
@@ -158,15 +144,21 @@ export function validateVisualReport(report, repo, { listed = false } = {}) {
     ]),
   );
   const found = new Map();
-  for (const row of reportCases(report, repo)) {
+  const rows = reportCases(report, repo);
+  for (const row of rows) {
     const key = `${row.file}\0${row.title}`;
     if (!expected.has(key)) fail("VISUAL_REPORT_EXTRA_CASE");
     if (found.has(key)) fail("VISUAL_REPORT_DUPLICATE_CASE");
+    if (typeof row.id !== "string" || !row.id) fail("VISUAL_REPORT_ID_INVALID");
     if (!listed) {
       if (row.ok !== true || row.tests.length !== 1)
         fail("VISUAL_REPORT_RESULT_INVALID");
       const [test] = row.tests;
-      if (!Array.isArray(test.results) || test.results.length !== 1)
+      if (
+        test.status !== "expected" ||
+        !Array.isArray(test.results) ||
+        test.results.length !== 1
+      )
         fail("VISUAL_REPORT_RETRY_OR_RESULT_INVALID");
       const [result] = test.results;
       if (
@@ -176,36 +168,99 @@ export function validateVisualReport(report, repo, { listed = false } = {}) {
       )
         fail("VISUAL_REPORT_NON_PASS");
     }
-    found.set(key, true);
+    found.set(key, row);
   }
   if (found.size !== expected.size) fail("VISUAL_REPORT_MISSING_CASE");
-  return VISUAL_CASES;
+  return [...found.values()];
 }
 
-export function assertVisualAudits(captureRoot) {
+export function assertVisualAudits(captureRoot, reportRows) {
   if (!existsSync(captureRoot)) fail("VISUAL_AUDITS_MISSING");
-  const audits = readdirSync(captureRoot)
+  if (!Array.isArray(reportRows)) fail("VISUAL_AUDIT_REPORT_REQUIRED");
+  const entries = readdirSync(captureRoot).sort();
+  if (entries.some((name) => !name.endsWith(".json") && !name.endsWith(".zip")))
+    fail("VISUAL_AUDIT_FOREIGN_ENTRY");
+  const audits = entries
     .filter((name) => name.endsWith(".json"))
-    .sort()
     .map((name) =>
       JSON.parse(readFileSync(path.join(captureRoot, name), "utf8")),
     );
-  if (!audits.length) fail("VISUAL_AUDITS_MISSING");
+  const reportById = new Map(reportRows.map((row) => [row.id, row]));
+  const expectedById = new Map();
+  for (const row of reportRows) {
+    if (expectedById.has(row.id)) fail("VISUAL_AUDIT_REPORT_DUPLICATE_ID");
+    const expected = VISUAL_CASES.find(
+      (candidate) => candidate.title === row.title,
+    );
+    if (!expected) fail("VISUAL_AUDIT_REPORT_IDENTITY_INVALID");
+    expectedById.set(row.id, { ...row, launches: expected.launches });
+  }
+  const expectedCount = [...expectedById.values()].reduce(
+    (count, row) => count + row.launches,
+    0,
+  );
+  if (audits.length !== expectedCount) fail("VISUAL_AUDIT_COUNT_INVALID");
+
+  const seenLaunches = new Set();
+  const traces = new Set();
   for (const audit of audits) {
+    const row = reportById.get(audit.testId);
     if (
       audit.outcome !== "passed" ||
       audit.traceStarted !== true ||
       audit.traceStopped !== true ||
       audit.closeSucceeded !== true ||
       typeof audit.testId !== "string" ||
+      typeof audit.file !== "string" ||
       typeof audit.title !== "string" ||
-      !VISUAL_CASES.some((item) => item.title === audit.title) ||
+      !Number.isSafeInteger(audit.launchOrdinal) ||
+      audit.launchOrdinal < 1 ||
       typeof audit.trace !== "string" ||
       path.basename(audit.trace) !== audit.trace ||
-      !existsSync(path.join(captureRoot, audit.trace))
+      typeof audit.attachmentName !== "string"
     )
       fail("VISUAL_AUDIT_FAILED");
+    if (!row || audit.file !== row.file || audit.title !== row.title)
+      fail("VISUAL_AUDIT_IDENTITY_INVALID");
+    const expected = expectedById.get(audit.testId);
+    if (!expected || audit.launchOrdinal > expected.launches)
+      fail("VISUAL_AUDIT_FOREIGN_LAUNCH");
+    const launch = `${audit.testId}\0${audit.launchOrdinal}`;
+    if (seenLaunches.has(launch)) fail("VISUAL_AUDIT_DUPLICATE_LAUNCH");
+    seenLaunches.add(launch);
+    if (traces.has(audit.trace)) fail("VISUAL_AUDIT_DUPLICATE_TRACE");
+    traces.add(audit.trace);
+    const tracePath = path.join(captureRoot, audit.trace);
+    try {
+      const traceStat = lstatSync(tracePath);
+      if (!traceStat.isFile() || traceStat.isSymbolicLink())
+        fail("VISUAL_AUDIT_TRACE_MISSING");
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "VISUAL_AUDIT_TRACE_MISSING"
+      )
+        throw error;
+      fail("VISUAL_AUDIT_TRACE_MISSING");
+    }
+    const attachments = row.tests[0]?.results?.[0]?.attachments ?? [];
+    if (
+      !attachments.some(
+        (attachment) => attachment.name === audit.attachmentName,
+      )
+    )
+      fail("VISUAL_AUDIT_ATTACHMENT_MISSING");
   }
+  for (const row of expectedById.values())
+    for (let ordinal = 1; ordinal <= row.launches; ordinal += 1)
+      if (!seenLaunches.has(`${row.id}\0${ordinal}`))
+        fail("VISUAL_AUDIT_MISSING_LAUNCH");
+  const traceFiles = entries.filter((name) => name.endsWith(".zip"));
+  if (
+    traceFiles.length !== traces.size ||
+    traceFiles.some((name) => !traces.has(name))
+  )
+    fail("VISUAL_AUDIT_FOREIGN_TRACE");
   return audits;
 }
 
@@ -217,6 +272,8 @@ export function createVisualEnvironment({ evidence, privateRoot, listing }) {
     auditFile: path.join(privateRoot, "unused-audit.jsonl"),
     headlessAuditFile: path.join(privateRoot, "unused-headless-audit.jsonl"),
   });
+  for (const key of Object.keys(env))
+    if (key.startsWith("PD_ACCEPT_")) delete env[key];
   return {
     ...env,
     PD_VISUAL_REPO: "",
@@ -225,33 +282,70 @@ export function createVisualEnvironment({ evidence, privateRoot, listing }) {
   };
 }
 
-function resolveTools(repo) {
+export function resolveTools(repo) {
   const requireCandidate = createRequire(path.join(repo, "package.json"));
-  const electron = requireCandidate("electron");
-  if (typeof electron !== "string" || !path.isAbsolute(electron))
-    fail("VISUAL_ELECTRON_INVALID");
+  const electronRoot = path.dirname(
+    requireCandidate.resolve("electron/package.json"),
+  );
+  let relative;
   try {
-    accessSync(electron, constants.X_OK);
+    relative = readFileSync(path.join(electronRoot, "path.txt"), "utf8").trim();
   } catch {
     fail("VISUAL_ELECTRON_NOT_PROVISIONED");
   }
+  const dist = path.join(electronRoot, "dist");
+  const electron = path.resolve(dist, relative);
+  if (
+    !relative ||
+    path.isAbsolute(relative) ||
+    path.relative(dist, electron).startsWith("..") ||
+    path.relative(dist, electron) === ""
+  )
+    fail("VISUAL_ELECTRON_INVALID");
+  try {
+    const stat = lstatSync(electron);
+    if (!stat.isFile() || stat.isSymbolicLink())
+      fail("VISUAL_ELECTRON_NOT_PROVISIONED");
+    accessSync(electron, constants.X_OK);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "VISUAL_ELECTRON_NOT_PROVISIONED"
+    )
+      throw error;
+    fail("VISUAL_ELECTRON_NOT_PROVISIONED");
+  }
   return {
-    electron: realpathSync(electron),
+    electron,
     playwrightCli: requireCandidate.resolve("@playwright/test/cli"),
   };
 }
 
 function run(command, args, options) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, options);
+    let child;
+    try {
+      child = spawn(command, args, options);
+    } catch (error) {
+      reject(error);
+      return;
+    }
     let stdout = "";
+    let stderr = "";
     child.stdout?.on("data", (chunk) => (stdout += chunk));
+    child.stderr?.on("data", (chunk) => (stderr += chunk));
     child.once("error", reject);
-    child.once("exit", (code, signal) => resolve({ code, signal, stdout }));
+    child.once("close", (code, signal) =>
+      resolve({ code, signal, stdout, stderr }),
+    );
   });
 }
 
-async function discover(repo, tools) {
+function diagnostic(result) {
+  return `${result.stdout}${result.stderr}`.trim().slice(-4096);
+}
+
+export async function discover(repo, tools, { evidence } = {}) {
   const privateRoot = mkdtempSync("/private/tmp/pi-deck-visual-list-");
   try {
     const env = createVisualEnvironment({
@@ -260,20 +354,48 @@ async function discover(repo, tools) {
       listing: true,
     });
     env.PD_VISUAL_REPO = repo;
-    const result = await run(
-      process.execPath,
-      [
-        tools.playwrightCli,
-        "test",
-        "-c",
-        visualConfig,
-        "--list",
-        "--reporter=json",
-      ],
-      { cwd: repo, env, stdio: ["ignore", "pipe", "ignore"] },
-    );
-    if (result.code !== 0 || result.signal) fail("VISUAL_DISCOVERY_FAILED");
-    validateVisualReport(JSON.parse(result.stdout), repo, { listed: true });
+    let result;
+    try {
+      result = await run(
+        process.execPath,
+        [
+          tools.playwrightCli,
+          "test",
+          "-c",
+          visualConfig,
+          "--list",
+          "--reporter=json",
+        ],
+        { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] },
+      );
+    } catch (error) {
+      const output = error instanceof Error ? error.message : String(error);
+      if (evidence)
+        writeFileSync(
+          path.join(evidence, "visual-discovery.log"),
+          `${output}\n`,
+          {
+            flag: "wx",
+            mode: 0o600,
+          },
+        );
+      fail(`VISUAL_DISCOVERY_FAILED:${output.slice(-4096)}`);
+    }
+    if (evidence)
+      writeFileSync(
+        path.join(evidence, "visual-discovery.log"),
+        `${result.stdout}${result.stderr}`,
+        { flag: "wx", mode: 0o600 },
+      );
+    if (result.code !== 0 || result.signal)
+      fail(`VISUAL_DISCOVERY_FAILED:${diagnostic(result)}`);
+    let report;
+    try {
+      report = JSON.parse(result.stdout);
+    } catch {
+      fail(`VISUAL_DISCOVERY_REPORT_INVALID:${diagnostic(result)}`);
+    }
+    validateVisualReport(report, repo, { listed: true });
     return VISUAL_CASES;
   } finally {
     rmSync(privateRoot, { recursive: true, force: true });
@@ -307,6 +429,7 @@ async function capture(repo, expectedHead, evidenceBase, tools) {
   };
   writeManifest(manifestFile, manifest, true);
   try {
+    await discover(repo, tools, { evidence });
     const env = createVisualEnvironment({
       evidence,
       privateRoot,
@@ -314,9 +437,7 @@ async function capture(repo, expectedHead, evidenceBase, tools) {
     });
     env.PD_VISUAL_REPO = repo;
     const log = path.join(evidence, "visual-playwright.log");
-    const logHandle = await import("node:fs/promises").then(({ open }) =>
-      open(log, "wx", 0o600),
-    );
+    const logStream = createWriteStream(log, { flags: "wx", mode: 0o600 });
     let result;
     try {
       result = await run(
@@ -325,20 +446,20 @@ async function capture(repo, expectedHead, evidenceBase, tools) {
         {
           cwd: repo,
           env,
-          stdio: [
-            "ignore",
-            logHandle.createWriteStream(),
-            logHandle.createWriteStream(),
-          ],
+          stdio: ["ignore", logStream, logStream],
         },
       );
     } finally {
-      await logHandle.close();
+      logStream.end();
+      await finished(logStream);
     }
     if (result.code !== 0 || result.signal) fail("VISUAL_PLAYWRIGHT_FAILED");
     const reportFile = path.join(evidence, "visual-report.json");
-    validateVisualReport(JSON.parse(readFileSync(reportFile, "utf8")), repo);
-    assertVisualAudits(captureRoot);
+    const reportRows = validateVisualReport(
+      JSON.parse(readFileSync(reportFile, "utf8")),
+      repo,
+    );
+    assertVisualAudits(captureRoot, reportRows);
     const finalRepository = repositoryBinding(repo, expectedHead);
     const finalBuild = await buildBinding(repo);
     manifest.postcheck = {
@@ -368,7 +489,8 @@ async function capture(repo, expectedHead, evidenceBase, tools) {
 async function main() {
   const options = parseVisualArguments(process.argv.slice(2));
   const repo = realpathSync(options.repo);
-  const tools = resolveTools(repo); // Must precede JSON discovery; never provisions Electron.
+  if (repo !== toolRepository) fail("VISUAL_TOOL_REPOSITORY_MISMATCH");
+  const tools = resolveTools(repo);
   if (options.mode === "list") {
     const cases = await discover(repo, tools);
     process.stdout.write(`${JSON.stringify({ cases })}\n`);

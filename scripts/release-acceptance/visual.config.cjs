@@ -16,39 +16,57 @@ const { defineConfig, test } = requireCandidate("@playwright/test");
 const { _electron: electron } = requireCandidate("playwright");
 const base = require(path.join(repo, "e2e", "playwright.config.ts")).default;
 const originalLaunch = electron.launch.bind(electron);
-let launchNumber = 0;
+const launchOrdinals = new Map();
 
 if (!listing) {
   electron.launch = async function visualLaunch(options) {
-    const app = await originalLaunch(options);
     const info = test.info();
+    const launchOrdinal = (launchOrdinals.get(info.testId) || 0) + 1;
+    launchOrdinals.set(info.testId, launchOrdinal);
     const key = `${crypto
       .createHash("sha256")
       .update(info.testId)
       .digest("hex")
-      .slice(0, 16)}-${++launchNumber}`;
+      .slice(0, 16)}-${launchOrdinal}`;
     const captureRoot = path.join(evidence, "visual-captures");
     const tracePath = path.join(captureRoot, `${key}.zip`);
     const auditPath = path.join(captureRoot, `${key}.json`);
-    const close = app.close.bind(app);
-    const writeAudit = (audit) =>
+    const attachmentName = `Electron visual trace ${key}`;
+    const writeAudit = (audit, exclusive = false) =>
       fs.writeFileSync(auditPath, `${JSON.stringify(audit, null, 2)}\n`, {
-        flag: "wx",
+        ...(exclusive ? { flag: "wx" } : {}),
         mode: 0o600,
       });
     const audit = (fields) => ({
       testId: info.testId,
+      file: path.resolve(info.file),
       title: info.title,
+      launchOrdinal,
       trace: path.basename(tracePath),
+      attachmentName,
+      traceStarted: false,
+      traceStopped: false,
+      closeSucceeded: false,
+      outcome: "pending",
       ...fields,
     });
 
+    writeAudit(audit(), true);
+    let app;
+    try {
+      app = await originalLaunch(options);
+    } catch (error) {
+      writeAudit(audit({ outcome: "failed" }));
+      throw error;
+    }
+    const close = app.close.bind(app);
     try {
       await app.context().tracing.start({
         screenshots: true,
         snapshots: true,
         sources: false,
       });
+      writeAudit(audit({ traceStarted: true }));
     } catch (traceError) {
       let closeError;
       try {
@@ -56,14 +74,7 @@ if (!listing) {
       } catch (error) {
         closeError = error;
       }
-      writeAudit(
-        audit({
-          traceStarted: false,
-          traceStopped: false,
-          closeSucceeded: !closeError,
-          outcome: "failed",
-        }),
-      );
+      writeAudit(audit({ closeSucceeded: !closeError, outcome: "failed" }));
       throw traceError || closeError;
     }
 
@@ -75,7 +86,7 @@ if (!listing) {
         let closeError;
         try {
           await app.context().tracing.stop({ path: tracePath });
-          await info.attach("Electron visual trace", {
+          await info.attach(attachmentName, {
             path: tracePath,
             contentType: "application/zip",
           });

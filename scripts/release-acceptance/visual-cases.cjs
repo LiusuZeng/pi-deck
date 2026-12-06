@@ -39,10 +39,12 @@ const VISUAL_CASES = Object.freeze(
     [
       "pi-deck.e2e.ts",
       "Unified Work search composes with scope and status while retaining keyboard Back state",
+      2,
     ],
     [
       "saved-answers.e2e.ts",
       "a completed answer can be saved and reopened after app restart",
+      3,
     ],
     [
       "pi-deck.e2e.ts",
@@ -84,8 +86,13 @@ const VISUAL_CASES = Object.freeze(
       "agent-workflows.e2e.ts",
       "real context bridge presents generic start failures as unknown with Inspect runs",
     ],
-  ].map(([file, title]) => Object.freeze({ file, title })),
+  ].map(([file, title, launches = 1]) =>
+    Object.freeze({ file, title, launches }),
+  ),
 );
+
+if (VISUAL_CASES.reduce((total, item) => total + item.launches, 0) !== 24)
+  throw new Error("VISUAL_LAUNCH_COUNT_INVALID");
 
 const TEST_FILES = Object.freeze([
   ...new Set(VISUAL_CASES.map(({ file }) => file)),
