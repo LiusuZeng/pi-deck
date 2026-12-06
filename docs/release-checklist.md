@@ -36,8 +36,15 @@ Before final freeze:
   For a new timing/recovery regression, demonstrate failure for the intended
   reason on old code and success on the correction; validate fixture/store
   integrity and source preservation so corrupt fallback cannot fake a pass.
-- Rehearsals do not replace protected exact-head CI or final-candidate release
-  acceptance. Do not add repeated broad local suites merely to duplicate CI.
+- For UI or native-stream changes, inspect actual focused evidence before
+  freezing: use the [maintained visual capture](release-visual-capture.md) and,
+  with explicit provider approval, SM-016. Review live output against the actual
+  native protocol rather than relying only on synthetic event assumptions.
+  Resolve demonstrated layout/projection failures before another full freeze.
+- Rehearsals and pre-freeze captures do not replace protected exact-head CI or
+  final-candidate release acceptance. Re-run required acceptance on the exact
+  final merged source/build. Do not add repeated broad local suites merely to
+  duplicate CI.
 
 ## Routine execution path
 
@@ -73,8 +80,10 @@ candidate before any later run of those stages. Then run the maintained
 candidate/Pi identity and an explicitly supplied isolated profile, using the
 [complete argument examples](release-acceptance-tooling.md). They validate the
 existing build; do not rebuild or edit the candidate between these stages.
-Complete the required visual/manual rows, review the actual reports/captures,
-and resolve every blocker before the tag/draft/publication steps. Neither the
+Complete the required visual/manual rows, using the
+[maintained visual capture](release-visual-capture.md) for its selected scenarios.
+Review the actual reports/captures and resolve every blocker before the
+tag/draft/publication steps. Neither the
 commands nor this checklist authorize publication by themselves.
 
 ## Required before every release

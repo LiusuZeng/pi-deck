@@ -62,6 +62,17 @@ keep it and its ancestors stable. Same-UID processes are trusted, not sandboxed;
 there is no atomic-containment claim against a hostile same-UID rename race.
 Standalone proof is allowed on a dirty checkout and does **not** certify the app.
 
+## Provider-free visual capture — explicit opt-in
+
+Use `npm run test:release-visual -- --list --repo "$PWD"` to validate the fixed
+21-scenario inventory, then `--capture --repo "$PWD" --expected-head "$SHA"
+--evidence "$PRIVATE_OUTPUT"` on an existing clean, deep-validated build. See
+[visual capture](release-visual-capture.md) for isolated setup, the 24-launch
+trace/close audit and actual image-review requirements. It never rebuilds, calls
+providers, publishes or declares readiness. Its offline contract tests run in
+`test:release-tooling:unit`; the extra capture remains opt-in, not a duplicate
+full GUI suite in CI.
+
 ## Authenticated Parallel acceptance — explicit opt-in
 
 This command uses a real, preauthenticated Pi 0.85.x installation and can incur
