@@ -9,8 +9,15 @@ import {
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { inspectPersistedSession } from "./sm016-persisted-jsonl.mjs";
-import { waitForDurableConsumption } from "./sm016-live-harness.mjs";
+import {
+  assistantMarkerEvidence,
+  inspectPersistedSession,
+} from "./sm016-persisted-jsonl.mjs";
+import {
+  boundedDurableStatus,
+  compareRenderedAcknowledgements,
+  waitForDurableConsumption,
+} from "./sm016-live-harness.mjs";
 
 const userTexts = { steer: "steer", followUp: "follow-up" };
 const assistantTokens = { steer: "ack-steer", followUp: "ack-follow-up" };
@@ -32,11 +39,14 @@ function row(role, content) {
   return JSON.stringify({ type: "message", message: { role, content } });
 }
 
-function durableStatus(sessionFile) {
+function durableStatus(sessionFile, messages = []) {
   return async () => ({
-    runtimeId: "runtime-1",
-    backendMode: "real",
-    state: { sessionFile },
+    snapshot: { runtimeId: "runtime-1", state: { sessionFile }, messages },
+    status: {
+      runtimeId: "runtime-1",
+      backendMode: "real",
+      state: { sessionFile },
+    },
   });
 }
 
@@ -171,18 +181,18 @@ test("SM-016 durable wait does not renew its status budget for JSONL polling", a
   const actual = fixture([row("user", "steer"), row("user", "follow-up")]);
   try {
     let now = 0;
+    let statusRead = false;
     const waits = [];
     await assert.rejects(
       waitForDurableConsumption(
         ...waitArguments(actual.sessionFile, actual.nativeSessionDir, {
           durableStatus: async (_page, deadline) => {
             assert.equal(deadline, 15_000);
-            now = 14_900;
-            return {
-              runtimeId: "runtime-1",
-              backendMode: "real",
-              state: { sessionFile: actual.sessionFile },
-            };
+            if (!statusRead) {
+              statusRead = true;
+              now = 14_900;
+            }
+            return durableStatus(actual.sessionFile)();
           },
           now: () => now,
           sleep: async (timeout) => {
@@ -232,6 +242,72 @@ test("SM-016 rejects complete evidence delivered after the shared deadline", asy
   }
 });
 
+test("SM-016 rejects a durable status not bound to its selected renderer runtime", async () => {
+  const actual = fixture();
+  try {
+    let slept = false;
+    await assert.rejects(
+      waitForDurableConsumption(
+        ...waitArguments(actual.sessionFile, actual.nativeSessionDir, {
+          durableStatus: async () => ({
+            snapshot: {
+              runtimeId: "other-runtime",
+              state: { sessionFile: actual.sessionFile },
+              messages: [],
+            },
+            status: {
+              runtimeId: "runtime-1",
+              backendMode: "real",
+              state: { sessionFile: actual.sessionFile },
+            },
+          }),
+          now: () => 0,
+          sleep: async () => {
+            slept = true;
+          },
+        }),
+      ),
+      /SM016_RENDERER_RUNTIME_MISMATCH/,
+    );
+    assert.equal(slept, false);
+  } finally {
+    actual.cleanup();
+  }
+});
+
+test("SM-016 durable status binds the selected snapshot to its runtime status", async () => {
+  const priorWindow = globalThis.window;
+  try {
+    globalThis.window = {
+      piDeck: {
+        chat: {
+          getSnapshot: async () => ({
+            runtimeId: "runtime-1",
+            state: { sessionFile: "/private/tmp/session.jsonl" },
+            messages: [],
+          }),
+          getRuntimeStatus: async ({ runtimeId }) => ({
+            runtimeId,
+            backendMode: "real",
+            state: { sessionFile: "/private/tmp/session.jsonl" },
+          }),
+        },
+      },
+    };
+    const actual = await boundedDurableStatus(
+      { evaluate: async (callback) => callback() },
+      Date.now() + 1_000,
+    );
+    assert.equal(actual.snapshot.runtimeId, actual.status.runtimeId);
+    assert.equal(
+      actual.snapshot.state.sessionFile,
+      actual.status.state.sessionFile,
+    );
+  } finally {
+    globalThis.window = priorWindow;
+  }
+});
+
 test("SM-016 durable wait caps the shared budget by remaining flow time", async () => {
   const actual = fixture([row("user", "steer"), row("user", "follow-up")]);
   try {
@@ -253,4 +329,69 @@ test("SM-016 durable wait caps the shared budget by remaining flow time", async 
   } finally {
     actual.cleanup();
   }
+});
+
+function oldPresenceOnly(rows) {
+  return (
+    rows.some((text) => text.includes(assistantTokens.steer)) &&
+    rows.some((text) => text.includes(assistantTokens.followUp))
+  );
+}
+function compare(nativeMessages, assistantRows) {
+  return compareRenderedAcknowledgements({
+    nativeEvidence: assistantMarkerEvidence(nativeMessages, assistantTokens),
+    snapshotMessages: assistantRows.map((content) => ({
+      role: "assistant",
+      content,
+    })),
+    assistantRows,
+    assistantTokens,
+  });
+}
+
+test("SM-016 rejects presence-only renderer projections with wrong marker boundaries", () => {
+  const separateNative = [
+    { role: "assistant", text: "ack-steer" },
+    { role: "assistant", text: "ack-follow-up" },
+  ];
+  const combinedNative = [
+    { role: "assistant", text: "ack-steer ack-follow-up" },
+  ];
+  for (const [nativeMessages, assistantRows] of [
+    [separateNative, ["ack-steer ack-steer", "ack-follow-up"]],
+    [separateNative, ["ack-steer", "ack-follow-up", "ack-follow-up"]],
+    [separateNative, ["ack-follow-up", "ack-steer"]],
+    [separateNative, ["ack-steer ack-follow-up"]],
+    [combinedNative, ["ack-steer", "ack-follow-up"]],
+  ]) {
+    // The old count>0/first-visible predicate accepts every bad projection.
+    assert.equal(oldPresenceOnly(assistantRows), true);
+    assert.throws(
+      () => compare(nativeMessages, assistantRows),
+      /SM016_RENDERED_ACKNOWLEDGEMENT_MISMATCH/,
+    );
+  }
+});
+
+test("SM-016 accepts native acknowledgement repetitions and a shared message boundary", () => {
+  const repeated = [
+    { role: "assistant", text: "ack-steer" },
+    { role: "assistant", text: "ack-steer" },
+    { role: "assistant", text: "ack-follow-up" },
+  ];
+  assert.deepEqual(
+    compare(
+      repeated,
+      repeated.map((message) => message.text),
+    ).rows,
+    {
+      counts: { steer: 2, followUp: 1 },
+      boundaries: [{ steer: 1 }, { steer: 1 }, { followUp: 1 }],
+    },
+  );
+  const shared = [{ role: "assistant", text: "ack-steer ack-follow-up" }];
+  assert.deepEqual(compare(shared, [shared[0].text]).snapshot, {
+    counts: { steer: 1, followUp: 1 },
+    boundaries: [{ steer: 1, followUp: 1 }],
+  });
 });

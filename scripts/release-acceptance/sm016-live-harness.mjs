@@ -4,7 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inspectPersistedSession } from "./sm016-persisted-jsonl.mjs";
+import {
+  assistantMarkerEvidence,
+  inspectPersistedSession,
+} from "./sm016-persisted-jsonl.mjs";
 import {
   configureArchiveFixture,
   validateUnarmedArchiveFixture,
@@ -166,35 +169,35 @@ export function makeFlow({ archiveSetup = configureArchiveFixture } = {}) {
           (await followRow.getAttribute("data-intervention-status")) ===
             "consumed",
       );
-      const timeline = page.getByLabel("Chat / Agent Timeline");
-      const steerAcknowledgement = timeline
-        .locator(".assistant-message")
-        .filter({ hasText: steerAck });
-      const followUpAcknowledgement = timeline
-        .locator(".assistant-message")
-        .filter({ hasText: followUpAck });
-      await until(
-        startedAt,
-        "visible assistant acknowledgement",
-        async () =>
-          (await steerAcknowledgement.count()) > 0 &&
-          (await followUpAcknowledgement.count()) > 0 &&
-          (await steerAcknowledgement.first().isVisible()) &&
-          (await followUpAcknowledgement.first().isVisible()),
-      );
-      await capture(page, "consumed.png");
       stage("durable-evidence");
-      const { status, persisted } = await waitForDurableConsumption({
+      const assistantTokens = { steer: steerAck, followUp: followUpAck };
+      const { status, snapshot, persisted } = await waitForDurableConsumption({
         page,
         startedAt,
         nativeSessionDir: context.canonicalNativeSessions,
         userTexts: { steer: steerText, followUp: followUpText },
-        assistantTokens: { steer: steerAck, followUp: followUpAck },
+        assistantTokens,
       });
+      const timeline = page.getByLabel("Chat / Agent Timeline");
+      const renderer = compareRenderedAcknowledgements({
+        nativeEvidence: {
+          counts: persisted.assistantTokenCounts,
+          boundaries: persisted.assistantMarkerBoundaries,
+        },
+        snapshotMessages: snapshot.messages,
+        assistantRows: await timeline
+          .locator(".assistant-message")
+          .allTextContents(),
+        assistantTokens,
+      });
+      // Capture immediately after the bound native/snapshot/DOM comparison;
+      // never poll past a bad renderer projection.
+      await capture(page, "consumed.png");
       summary.target = {
         runtimeId: status.runtimeId,
         backendMode: status.backendMode,
         session: persisted,
+        renderer,
       };
       summary.rpc = validateRpcEvidence(
         path.join(evidence, "rpc-observer.jsonl"),
@@ -310,13 +313,19 @@ export async function waitForDurableConsumption(
       DURABLE_STATUS_TIMEOUT_MS,
       remaining(startedAt, startedDurableWait),
     );
-  const status = await durableStatus(page, deadline);
-  if (
-    status.backendMode !== "real" ||
-    typeof status.state.sessionFile !== "string"
-  )
-    throw new Error("SM016_RUNTIME_STATE_MISSING_SESSION_FILE");
   while (true) {
+    const { status, snapshot } = await durableStatus(page, deadline);
+    if (
+      status?.backendMode !== "real" ||
+      typeof status.state?.sessionFile !== "string"
+    )
+      throw new Error("SM016_RUNTIME_STATE_MISSING_SESSION_FILE");
+    if (
+      !snapshot ||
+      snapshot.runtimeId !== status.runtimeId ||
+      snapshot.state?.sessionFile !== status.state.sessionFile
+    )
+      throw new Error("SM016_RENDERER_RUNTIME_MISMATCH");
     if (now() >= deadline) throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
     const persisted = inspect({
       sessionFile: status.state.sessionFile,
@@ -325,9 +334,10 @@ export async function waitForDurableConsumption(
       assistantTokens,
     });
     if (now() >= deadline) throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
-    if (durableConsumptionComplete(persisted)) return { status, persisted };
     if (durableConsumptionDuplicated(persisted))
       throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
+    if (durableConsumptionComplete(persisted))
+      return { status, snapshot, persisted };
     const timeout = deadline - now();
     if (timeout <= 0) throw new Error("SM016_DURABLE_CONSUMPTION_MISSING");
     await sleep(Math.min(POLL_MS, timeout));
@@ -349,6 +359,35 @@ function durableConsumptionDuplicated(persisted) {
   );
 }
 
+/** Compare exact marker counts and assistant-message/row boundaries. */
+export function compareRenderedAcknowledgements({
+  nativeEvidence,
+  snapshotMessages,
+  assistantRows,
+  assistantTokens,
+}) {
+  const snapshot = assistantMarkerEvidence(
+    snapshotMessages.map((message) => ({
+      role: message.role,
+      text: message.content ?? "",
+    })),
+    assistantTokens,
+  );
+  const rows = assistantMarkerEvidence(
+    assistantRows.map((text) => ({ role: "assistant", text })),
+    assistantTokens,
+  );
+  if (
+    !sameMarkerEvidence(nativeEvidence, snapshot) ||
+    !sameMarkerEvidence(nativeEvidence, rows)
+  )
+    throw new Error("SM016_RENDERED_ACKNOWLEDGEMENT_MISMATCH");
+  return { snapshot, rows };
+}
+function sameMarkerEvidence(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 export async function boundedDurableStatus(page, deadline) {
   const timeout = deadline - Date.now();
   if (timeout <= 0) throw new Error("SM016_DURABLE_STATUS_TIMEOUT");
@@ -361,9 +400,12 @@ export async function boundedDurableStatus(page, deadline) {
           runtimeId: snapshot.runtimeId,
         });
         return {
-          runtimeId: runtime.runtimeId,
-          backendMode: runtime.backendMode,
-          state: runtime.state,
+          snapshot,
+          status: {
+            runtimeId: runtime.runtimeId,
+            backendMode: runtime.backendMode,
+            state: runtime.state,
+          },
         };
       }),
       new Promise((_, reject) => {
