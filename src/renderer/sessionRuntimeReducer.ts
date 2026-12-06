@@ -412,6 +412,9 @@ export function reduceRuntimeEventUnprioritized(
         updatedAt: "Now",
         updatedAtMs: Date.now(),
       };
+    case "message_start":
+    case "message_end":
+      return reduceNativeMessageBoundary(session, event);
     case "message_update":
       return reduceMessageUpdate(session, event);
     case "tool_execution_start":
@@ -1797,6 +1800,42 @@ function detailSectionsToText(sections: readonly ToolDetailSection[]): string {
     .join("\n\n");
 }
 
+function reduceNativeMessageBoundary(
+  session: SessionViewModel,
+  event: ChatRuntimeEvent,
+): SessionViewModel {
+  // Pi 0.85 closes assistant streams with a root message_end carrying the
+  // final message, rather than a nested assistantMessageEvent: done. Its
+  // user and tool boundaries are represented by the optimistic receipt and
+  // tool lifecycle events; only assistant boundaries need live projection.
+  if (getMessageUpdateRole(event) !== "assistant") return session;
+
+  const messageId = getMessageUpdateId(event);
+  const explicitMessageId =
+    getString(event, "messageId") ??
+    getStringFromRecord(getRecord(event, "message"), "id");
+  const knownAssistantMessage =
+    messageId !== undefined &&
+    session.timeline.some(
+      (item) => item.kind === "assistant" && item.id === messageId,
+    );
+  const activeMessageId =
+    event.type === "message_end" &&
+    explicitMessageId === undefined &&
+    !knownAssistantMessage
+      ? getActiveAssistantMessageId(session)
+      : undefined;
+  return reduceMessageUpdate(session, {
+    ...event,
+    type: "message_update",
+    ...(event.type === "message_end" ? { done: true } : {}),
+    // Pi's id-less/new-response terminal snapshots belong to the active
+    // delta stream. Preserve explicit stable IDs and a response ID already
+    // associated with an assistant row, which may not be the active row.
+    ...(activeMessageId === undefined ? {} : { messageId: activeMessageId }),
+  });
+}
+
 function reduceMessageUpdate(
   session: SessionViewModel,
   event: ChatRuntimeEvent,
@@ -1860,7 +1899,11 @@ function reduceMessageUpdate(
       nextAssistantContent,
       !done,
     );
-  } else if (hasThinkingContent) {
+  }
+  // A native terminal message can contain its visible reply and reasoning in
+  // separate content blocks. Project both; the text row must not hide the
+  // terminal thinking block.
+  if (hasThinkingContent) {
     timeline = upsertThinkingMessage(
       timeline,
       `thinking-${messageId}`,
