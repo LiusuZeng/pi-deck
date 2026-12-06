@@ -7030,7 +7030,10 @@ body {
 .output-revision {
   display: grid;
   justify-items: start;
+  gap: 2px;
   width: 100%;
+  height: auto;
+  padding: 6px 10px;
   text-align: left;
 }
 
