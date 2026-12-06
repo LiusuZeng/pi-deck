@@ -78,6 +78,34 @@ test("SM-016 counts literal assistant occurrences without user or tool leakage",
   );
 });
 
+test("SM-016 parses only display-text parts and does not join split markers", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "sm016-jsonl-"));
+  const sessions = path.join(root, "sessions");
+  mkdirSync(sessions);
+  const session = path.join(sessions, "parts.jsonl");
+  writeFileSync(
+    session,
+    `${JSON.stringify({
+      role: "assistant",
+      content: [
+        { type: "text", text: "ack-steer" },
+        { type: "thinking", text: "ack-follow" },
+        { type: "tool", text: "ack-follow" },
+        { text: "ack-" },
+        { type: "text", text: "follow" },
+      ],
+    })}\n`,
+  );
+  const actual = inspectPersistedSession({
+    sessionFile: session,
+    nativeSessionDir: sessions,
+    userTexts: {},
+    assistantTokens: { steer: "ack-steer", followUp: "ack-follow" },
+  });
+  assert.deepEqual(actual.assistantTokenCounts, { steer: 1, followUp: 0 });
+  assert.deepEqual(actual.assistantMarkerBoundaries, [{ steer: 1 }]);
+});
+
 test("SM-016 durable parser rejects outside and malformed evidence", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "sm016-jsonl-"));
   const sessions = path.join(root, "sessions");

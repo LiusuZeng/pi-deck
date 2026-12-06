@@ -119,15 +119,16 @@ function textOf(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
-    .map((part) =>
+    .flatMap((part) =>
       part &&
       typeof part === "object" &&
       !Array.isArray(part) &&
-      typeof part.text === "string"
-        ? part.text
-        : "",
+      typeof part.text === "string" &&
+      (part.type === undefined || part.type === "text")
+        ? [part.text]
+        : [],
     )
-    .join("");
+    .join("\n");
 }
 function isContained(candidate, root) {
   const relative = path.relative(root, candidate);
