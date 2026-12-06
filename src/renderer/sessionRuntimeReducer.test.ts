@@ -165,6 +165,94 @@ describe("sessionRuntimeReducer", () => {
     ]);
   });
 
+  it("retains terminal thinking while settling an id-less streamed assistant reply", () => {
+    const reply = "Visible reply.";
+    const thinking = "Terminal reasoning.";
+    const streamingReply = reduceRuntimeEvent(session(), {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 0,
+        delta: reply,
+      },
+    } as any);
+    const completed = reduceRuntimeEvent(streamingReply, {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      done: true,
+      message: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking }],
+      },
+      assistantMessageEvent: { type: "done", reason: "stop" },
+    } as any);
+
+    // The id-less successful done event must retain its terminal thinking as
+    // well as settle the preceding streamed text before the next turn.
+    expect(completed.timeline).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "assistant",
+          content: reply,
+          streaming: false,
+        }),
+        expect.objectContaining({
+          kind: "thinking",
+          content: thinking,
+          streaming: false,
+        }),
+      ]),
+    );
+  });
+
+  it("retains id-less streamed text and failure diagnostics after a Pi error", () => {
+    const reply = "Visible partial reply.";
+    const errorMessage = "Provider stopped the stream.";
+    const streamingReply = reduceRuntimeEvent(session(), {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      assistantMessageEvent: {
+        type: "text_delta",
+        contentIndex: 0,
+        delta: reply,
+      },
+    } as any);
+    const failed = reduceRuntimeEvent(streamingReply, {
+      type: "message_update",
+      runtimeId: "runtime-1",
+      assistantMessageEvent: {
+        type: "error",
+        reason: "error",
+        error: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage,
+        },
+      },
+    } as any);
+
+    expect(failed).toMatchObject({
+      status: "error",
+      baseState: "error",
+      lifecycle: { phase: "terminal", outcome: "failed" },
+    });
+    expect(failed.timeline).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "assistant",
+          content: reply,
+          streaming: false,
+        }),
+        expect.objectContaining({
+          kind: "diagnostic",
+          tone: "error",
+          content: errorMessage,
+        }),
+      ]),
+    );
+  });
+
   it("keeps a sending prompt's retry source through a terminal provider error", () => {
     const sending = {
       ...session(),
