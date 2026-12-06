@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { chatRuntimeEventSchema } from "../shared/ipcSchemas.js";
 import { classifyActivity } from "./activityInbox.js";
+import { RuntimeEventBuffer } from "./runtimeEventBuffer.js";
 import {
   createInterventionTimelineItem,
   markInterventionQueued,
@@ -162,6 +164,221 @@ describe("sessionRuntimeReducer", () => {
     expect(assistantMessages).toEqual([
       expect.objectContaining({ content: acknowledgement, streaming: false }),
       expect.objectContaining({ content: acknowledgement, streaming: true }),
+    ]);
+  });
+
+  it("projects raw Pi message boundaries through IPC without merging identical replies", () => {
+    const acknowledgement = "Acknowledged: same marker.";
+    const delivered: Array<{ type: string }> = [];
+    let reduced = session();
+    const buffer = new RuntimeEventBuffer({
+      deliver: (event) => {
+        delivered.push(event);
+        reduced = reduceRuntimeEvent(reduced, event);
+      },
+      isRuntimeVisible: () => true,
+    });
+    const send = (event: Record<string, unknown>) =>
+      buffer.handle(chatRuntimeEventSchema.parse(event));
+    const assistantStart = () => ({
+      type: "message_start",
+      runtimeId: "runtime-1",
+      message: {
+        role: "assistant",
+        content: [],
+        stopReason: "pending",
+        timestamp: 1_000,
+      },
+    });
+    const assistantEnd = (responseId: string) => ({
+      type: "message_end",
+      runtimeId: "runtime-1",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: acknowledgement },
+          { type: "text", text: "second block" },
+        ],
+        stopReason: "stop",
+        responseId,
+        timestamp: 1_000,
+      },
+    });
+
+    send({ type: "agent_start", runtimeId: "runtime-1" });
+    // This tool-only assistant boundary and tool result are present in the
+    // captured Pi 0.85 wire stream. They must not become an empty reply.
+    send(assistantStart());
+    send({
+      type: "message_end",
+      runtimeId: "runtime-1",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tool-1", name: "bash" }],
+        stopReason: "toolUse",
+        responseId: "tool-response",
+      },
+    });
+    send({
+      type: "tool_execution_start",
+      runtimeId: "runtime-1",
+      toolCallId: "tool-1",
+      toolName: "bash",
+      args: { command: "sleep 5" },
+    });
+    send({
+      type: "tool_execution_end",
+      runtimeId: "runtime-1",
+      toolCallId: "tool-1",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: "(no output)" }] },
+      isError: false,
+    });
+    send({
+      type: "message_start",
+      runtimeId: "runtime-1",
+      message: {
+        role: "toolResult",
+        toolCallId: "tool-1",
+        content: [{ type: "text", text: "(no output)" }],
+      },
+    });
+    send({
+      type: "message_end",
+      runtimeId: "runtime-1",
+      message: {
+        role: "toolResult",
+        toolCallId: "tool-1",
+        content: [{ type: "text", text: "(no output)" }],
+      },
+    });
+
+    for (const responseId of ["response-1", "response-2"]) {
+      send(assistantStart());
+      send({
+        type: "message_update",
+        runtimeId: "runtime-1",
+        assistantMessageEvent: {
+          type: "text_delta",
+          contentIndex: 0,
+          delta: acknowledgement,
+        },
+      });
+      send(assistantEnd(responseId));
+    }
+
+    // Root message_end is a buffer barrier and reaches the renderer schema
+    // unchanged; only the reducer supplies its assistant-boundary meaning.
+    expect(
+      delivered.filter((event) => event.type === "message_end"),
+    ).toHaveLength(4);
+    expect(
+      reduced.timeline.filter((item) => item.kind === "assistant"),
+    ).toEqual([
+      expect.objectContaining({
+        content: `${acknowledgement}\nsecond block`,
+        streaming: false,
+      }),
+      expect.objectContaining({
+        content: `${acknowledgement}\nsecond block`,
+        streaming: false,
+      }),
+    ]);
+    expect(reduced.timeline.filter((item) => item.kind === "tool")).toEqual([
+      expect.objectContaining({ id: "tool-1", status: "success" }),
+    ]);
+  });
+
+  it("retains Pi message_end thinking and error details", () => {
+    const partial = reduceRuntimeEvent(
+      reduceRuntimeEvent(
+        session(),
+        chatRuntimeEventSchema.parse({
+          type: "message_start",
+          runtimeId: "runtime-1",
+          message: { role: "assistant", content: [], stopReason: "pending" },
+        }),
+      ),
+      chatRuntimeEventSchema.parse({
+        type: "message_update",
+        runtimeId: "runtime-1",
+        assistantMessageEvent: { type: "text_delta", delta: "Partial reply." },
+      }),
+    );
+    const failed = reduceRuntimeEvent(
+      partial,
+      chatRuntimeEventSchema.parse({
+        type: "message_end",
+        runtimeId: "runtime-1",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Partial reply." },
+            { type: "thinking", thinking: "Terminal reasoning." },
+          ],
+          stopReason: "error",
+          errorMessage: "Provider stopped the stream.",
+          responseId: "late-response-id",
+        },
+      }),
+    );
+
+    expect(failed).toMatchObject({
+      status: "error",
+      lifecycle: { phase: "terminal", outcome: "failed" },
+    });
+    expect(failed.timeline).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "assistant",
+          content: "Partial reply.",
+          streaming: false,
+        }),
+        expect.objectContaining({
+          kind: "thinking",
+          content: "Terminal reasoning.",
+          streaming: false,
+        }),
+        expect.objectContaining({
+          kind: "diagnostic",
+          tone: "error",
+          content: "Provider stopped the stream.",
+        }),
+      ]),
+    );
+  });
+
+  it("retains a late Pi message_end during terminal recovery", () => {
+    const settled = reduceRuntimeEvent(session(), {
+      type: "agent_end",
+      runtimeId: "runtime-1",
+      status: "success",
+    } as any);
+    const retained = reduceRuntimeEvent(
+      settled,
+      chatRuntimeEventSchema.parse({
+        type: "message_end",
+        runtimeId: "runtime-1",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Late final reply." }],
+          stopReason: "stop",
+          responseId: "recovered-response",
+        },
+      }),
+    );
+
+    expect(retained).toMatchObject({
+      status: "idle",
+      lifecycle: { phase: "terminal", outcome: "completed" },
+      lastRuntimeEventLabel: "Retained a late Pi message after turn completion",
+    });
+    expect(retained.timeline).toEqual([
+      expect.objectContaining({
+        kind: "assistant",
+        content: "Late final reply.",
+        streaming: false,
+      }),
     ]);
   });
 
