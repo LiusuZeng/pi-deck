@@ -580,7 +580,8 @@ async function until(startedAt, label, predicate) {
   );
 }
 function flowDeadline(startedAt) {
-  return startedAt + remaining(startedAt);
+  remaining(startedAt);
+  return startedAt + FLOW_TIMEOUT_MS;
 }
 function durableDeadline(startedAt) {
   return Date.now() + Math.min(DURABLE_STATUS_TIMEOUT_MS, remaining(startedAt));

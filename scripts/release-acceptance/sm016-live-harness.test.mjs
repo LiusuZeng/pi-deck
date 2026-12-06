@@ -419,6 +419,45 @@ test("SM-016 evidence stage freezes a bad DOM projection before durable append",
   });
 });
 
+test("SM-016 observation retains the original absolute flow deadline", async () => {
+  const startedAt = Date.now() - 60_000;
+  const evidence = {
+    counts: { steer: 1, followUp: 1 },
+    boundaries: [{ steer: 1 }, { followUp: 1 }],
+  };
+  const status = {
+    runtimeId: "runtime-1",
+    backendMode: "real",
+    state: { sessionFile: "/private/sessions/session.jsonl" },
+  };
+  await collectAcknowledgementEvidence(
+    {
+      page: rendererPage([domRow("ack-steer"), domRow("ack-follow-up")]),
+      startedAt,
+      capture: async () => undefined,
+      nativeSessionDir: "/private/sessions",
+      userTexts,
+      assistantTokens,
+      receipts: { steer: receipt(), followUp: receipt() },
+      stageDurableEvidence: () => undefined,
+    },
+    {
+      selectedParent: async () => status,
+      observe: async ({ deadline }) => {
+        assert.equal(deadline, startedAt + 240_000);
+        return { evidence };
+      },
+      durableWait: async () => ({
+        status,
+        persisted: {
+          assistantTokenCounts: evidence.counts,
+          assistantMarkerBoundaries: evidence.boundaries,
+        },
+      }),
+    },
+  );
+});
+
 test("SM-016 evidence stage rejects a parent that changes across DOM sampling", async () => {
   await withComputedStyle(async () => {
     let parentReads = 0;
