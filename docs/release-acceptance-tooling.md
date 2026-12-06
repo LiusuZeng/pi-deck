@@ -144,8 +144,20 @@ The flow requires an active real Bash tool, then submits distinct **Steer** and
 **Follow-up** instructions. It retains screenshots for active/queued/consumed
 states and requires visible queue state, paired observer RPC success and queue
 insert/remove evidence, real-runtime durable JSONL evidence, and both visible
-assistant acknowledgements. Its 240-second flow and 15-second durable-status
-limits are failure bounds, not retries. The supplied profile is copied to a
+assistant acknowledgements. At the visible acknowledgement boundary it freezes
+visible assistant-row marker counts and boundaries, and captures the image before
+polling durable JSONL. Unique consumed instruction receipts and selected-parent
+identity checks associate the observation with the target session. Native history
+returned by `getSnapshot` is not treated as renderer state. The frozen observation
+must match literal marker occurrences and message boundaries in native text;
+renderer-added repetition, merged/split messages and reordered acknowledgements
+fail. Repetition actually present in native output is allowed. A later corrected
+DOM cannot erase a bad observation; there is no fuzzy text deduplication.
+Sanitized counts/boundaries are retained in the summary, while the raw image and
+session remain private. Actual image review is still required.
+
+Its 240-second flow and 15-second durable-status limits are failure bounds, not
+retries. The supplied profile is copied to a
 run-owned directory; only `auth.json`, `settings.json`, and optional
 `models.json` are admitted. `admitProfile` requires the run-owned target
 directory to exist; SM-016 creates that private directory before admission. The
