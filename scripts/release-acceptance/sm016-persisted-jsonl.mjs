@@ -22,9 +22,7 @@ export function inspectPersistedSession({
   const users = Object.fromEntries(
     Object.keys(userTexts).map((name) => [name, 0]),
   );
-  const assistants = Object.fromEntries(
-    Object.keys(assistantTokens).map((name) => [name, 0]),
-  );
+  const assistantEvidence = createAssistantMarkerEvidence(assistantTokens);
   const textHashes = new Map(
     Object.entries(userTexts).map(([name, text]) => [sha256(text), name]),
   );
@@ -44,8 +42,11 @@ export function inspectPersistedSession({
       if (name !== undefined) users[name] += 1;
     } else if (message.role === "assistant") {
       counts.assistant += 1;
-      for (const [name, token] of Object.entries(assistantTokens))
-        if (message.text.includes(token)) assistants[name] += 1;
+      addAssistantMarkerEvidence(
+        assistantEvidence,
+        message.text,
+        assistantTokens,
+      );
     }
   }
   return {
@@ -53,8 +54,47 @@ export function inspectPersistedSession({
     bytes,
     entryCounts: counts,
     userTextCounts: users,
-    assistantTokenCounts: assistants,
+    assistantTokenCounts: assistantEvidence.counts,
+    assistantMarkerBoundaries: assistantEvidence.boundaries,
   };
+}
+
+/** Sanitized ordered acknowledgement markers from assistant text only. */
+export function assistantMarkerEvidence(messages, assistantTokens) {
+  const evidence = createAssistantMarkerEvidence(assistantTokens);
+  for (const message of messages) {
+    if (message?.role === "assistant")
+      addAssistantMarkerEvidence(evidence, message.text ?? "", assistantTokens);
+  }
+  return evidence;
+}
+
+function createAssistantMarkerEvidence(assistantTokens) {
+  return {
+    counts: Object.fromEntries(
+      Object.keys(assistantTokens).map((name) => [name, 0]),
+    ),
+    boundaries: [],
+  };
+}
+function addAssistantMarkerEvidence(evidence, text, assistantTokens) {
+  const boundary = {};
+  for (const [name, token] of Object.entries(assistantTokens)) {
+    const count = literalCount(text, token);
+    evidence.counts[name] += count;
+    if (count > 0) boundary[name] = count;
+  }
+  if (Object.keys(boundary).length > 0) evidence.boundaries.push(boundary);
+}
+function literalCount(text, token) {
+  if (!token) return 0;
+  let count = 0;
+  let index = 0;
+  while ((index = text.indexOf(token, index)) !== -1) {
+    count += 1;
+    index += token.length;
+  }
+  return count;
 }
 
 function messageOf(record) {
@@ -79,15 +119,16 @@ function textOf(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
-    .map((part) =>
+    .flatMap((part) =>
       part &&
       typeof part === "object" &&
       !Array.isArray(part) &&
-      typeof part.text === "string"
-        ? part.text
-        : "",
+      typeof part.text === "string" &&
+      (part.type === undefined || part.type === "text")
+        ? [part.text]
+        : [],
     )
-    .join("");
+    .join("\n");
 }
 function isContained(candidate, root) {
   const relative = path.relative(root, candidate);
