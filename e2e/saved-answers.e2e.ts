@@ -440,6 +440,46 @@ test("a completed answer can be saved and reopened after app restart", async () 
     await expect(revisionDialog).toBeVisible();
     await revisionDialog.getByRole("button", { name: "Save revision" }).click();
     await expect(second.page.getByText("Revision 3 of 3")).toBeVisible();
+    for (const { width, height } of [
+      { width: 900, height: 600 },
+      { width: 1200, height: 800 },
+    ]) {
+      await second.page.setViewportSize({ width, height });
+      const revisions = await second.page
+        .locator(".output-revision")
+        .evaluateAll((buttons) =>
+          buttons.map((button) => {
+            const bounds = button.getBoundingClientRect();
+            const labels = Array.from(button.querySelectorAll("span, small"));
+            return labels.map((label) => {
+              const text = label.getBoundingClientRect();
+              return {
+                contained:
+                  text.top >= bounds.top &&
+                  text.bottom <= bounds.bottom &&
+                  text.left >= bounds.left &&
+                  text.right <= bounds.right,
+                ownsHitTarget:
+                  document
+                    .elementFromPoint(
+                      (text.left + text.right) / 2,
+                      (text.top + text.bottom) / 2,
+                    )
+                    ?.closest("button") === button,
+              };
+            });
+          }),
+        );
+      expect(revisions).toHaveLength(3);
+      for (const labels of revisions) {
+        expect(labels).toHaveLength(2);
+        expect(labels.every((label) => label.contained)).toBe(true);
+        expect(labels.every((label) => label.ownsHitTarget)).toBe(true);
+      }
+      await second.page.screenshot({
+        path: test.info().outputPath(`output-revisions-${width}x${height}.png`),
+      });
+    }
     await second.page.getByRole("button", { name: /^Revision 2\b/ }).click();
     const outputDetail = second.page.getByLabel("Output detail", {
       exact: true,
