@@ -10,6 +10,7 @@ import {
   discover,
   parseVisualArguments,
   resolveTools,
+  runLogged,
   validateVisualReport,
 } from "./visual-capture.mjs";
 
@@ -74,6 +75,32 @@ function writeExpectedAudits(root, report) {
   }
   return rows;
 }
+
+test("capture opens its exclusive log before launching and retains child failure", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-visual-log-"));
+  const log = path.join(root, "child.log");
+  try {
+    const result = await runLogged(
+      process.execPath,
+      [
+        "-e",
+        "console.log('stdout'); console.error('stderr'); process.exitCode = 7",
+      ],
+      { cwd: root, env: {}, log },
+    );
+    assert.equal(result.code, 7);
+    assert.equal(result.signal, null);
+    assert.equal(fs.readFileSync(log, "utf8"), "stdout\nstderr\n");
+    assert.equal(fs.statSync(log).mode & 0o777, 0o600);
+    await assert.rejects(
+      runLogged(process.execPath, ["-e", ""], { log }),
+      /EEXIST/,
+    );
+    assert.equal(fs.readFileSync(log, "utf8"), "stdout\nstderr\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("visual discovery requires the exact maintained 21-case inventory", () => {
   assert.equal(

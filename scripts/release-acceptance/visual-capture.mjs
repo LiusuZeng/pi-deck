@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { finished } from "node:stream/promises";
+import { open } from "node:fs/promises";
 import {
   accessSync,
   constants,
-  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -341,6 +340,18 @@ function run(command, args, options) {
   });
 }
 
+export async function runLogged(command, args, { log, ...options }) {
+  const handle = await open(log, "wx", 0o600);
+  try {
+    return await run(command, args, {
+      ...options,
+      stdio: ["ignore", handle.fd, handle.fd],
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
 function diagnostic(result) {
   return `${result.stdout}${result.stderr}`.trim().slice(-4096);
 }
@@ -437,22 +448,11 @@ async function capture(repo, expectedHead, evidenceBase, tools) {
     });
     env.PD_VISUAL_REPO = repo;
     const log = path.join(evidence, "visual-playwright.log");
-    const logStream = createWriteStream(log, { flags: "wx", mode: 0o600 });
-    let result;
-    try {
-      result = await run(
-        process.execPath,
-        [tools.playwrightCli, "test", "-c", visualConfig],
-        {
-          cwd: repo,
-          env,
-          stdio: ["ignore", logStream, logStream],
-        },
-      );
-    } finally {
-      logStream.end();
-      await finished(logStream);
-    }
+    const result = await runLogged(
+      process.execPath,
+      [tools.playwrightCli, "test", "-c", visualConfig],
+      { cwd: repo, env, log },
+    );
     if (result.code !== 0 || result.signal) fail("VISUAL_PLAYWRIGHT_FAILED");
     const reportFile = path.join(evidence, "visual-report.json");
     const reportRows = validateVisualReport(
