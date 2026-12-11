@@ -643,6 +643,8 @@ export function AgentWorkflowBuilder(props: {
       if (draftHasUnappliedChanges) {
         setJsonError(result.error);
         setView("json");
+      } else {
+        setView("build");
       }
       return;
     }

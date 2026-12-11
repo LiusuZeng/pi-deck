@@ -812,6 +812,77 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     },
   );
 
+  it.each(["GRAPH", "JSON"] as const)(
+    "returns an invalid Build numeric save from %s to Build",
+    async (tab) => {
+      const onSave = render(vi.fn(), {
+        initialDefinition: orchestrationDefinition("fanout"),
+      });
+      const limit = orchestrationLimit("Maximum concurrency");
+      setValue(limit, "0");
+      click(tab);
+      expect(
+        [...container!.querySelectorAll('[role="tab"]')]
+          .find((item) => item.textContent === tab)
+          ?.getAttribute("aria-selected"),
+      ).toBe("true");
+
+      await act(async () => click("Save workflow"));
+
+      expect(onSave).not.toHaveBeenCalled();
+      expect(
+        [...container!.querySelectorAll('[role="tab"]')]
+          .find((item) => item.textContent === "BUILD")
+          ?.getAttribute("aria-selected"),
+      ).toBe("true");
+    },
+  );
+
+  it("retains an invalid Build numeric edit and Build view across a navigation remount", async () => {
+    let retained: AgentWorkflowBuilderDraft | undefined;
+    const onSave = render(vi.fn(), {
+      initialDefinition: orchestrationDefinition("fanout"),
+      onDraftChange: (draft: AgentWorkflowBuilderDraft) => {
+        retained = draft;
+      },
+    });
+    const limit = orchestrationLimit("Maximum concurrency");
+    setValue(limit, "0");
+    click("GRAPH");
+    await act(async () => click("Save workflow"));
+
+    expect(onSave).not.toHaveBeenCalled();
+    expect(retained).toEqual(
+      expect.objectContaining({
+        view: "build",
+        definition: expect.objectContaining({
+          nodes: expect.arrayContaining([
+            expect.objectContaining({
+              config: expect.objectContaining({ maxConcurrency: 0 }),
+            }),
+          ]),
+        }),
+      }),
+    );
+
+    act(() =>
+      root?.render(
+        createElement(AgentWorkflowBuilder, {
+          key: "invalid-numeric-remount",
+          initialDraft: retained!,
+          onSave: vi.fn(),
+          onCancel: () => undefined,
+        }),
+      ),
+    );
+    expect(orchestrationLimit("Maximum concurrency").value).toBe("0");
+    expect(
+      [...container!.querySelectorAll('[role="tab"]')]
+        .find((item) => item.textContent === "BUILD")
+        ?.getAttribute("aria-selected"),
+    ).toBe("true");
+  });
+
   it("keeps incomplete conditional routes repairable while strict validation blocks saving", () => {
     const definition = addRole(
       defaultAgentWorkflowDefinition(),
