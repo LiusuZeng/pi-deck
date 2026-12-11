@@ -5010,14 +5010,71 @@ test("appearance preference switches themes and persists across relaunch", async
       name: "Dark",
       exact: true,
     });
+    const needsAttentionToggle = launched.page.getByRole("menuitemcheckbox", {
+      name: "Needs attention",
+      exact: true,
+    });
+    const needsAttentionTest = launched.page.getByRole("menuitem", {
+      name: "Test needs attention sound",
+    });
+    const completedToggle = launched.page.getByRole("menuitemcheckbox", {
+      name: "Completed",
+      exact: true,
+    });
+    const completedTest = launched.page.getByRole("menuitem", {
+      name: "Test completed sound",
+    });
     await expect(darkOption).toHaveAttribute("aria-checked", "true");
     await expect(lightOption).toHaveAttribute("aria-checked", "false");
+    await expect(needsAttentionToggle).toHaveAttribute("aria-checked", "true");
+    await expect(completedToggle).toHaveAttribute("aria-checked", "true");
     await expect(systemOption).toBeFocused();
     await launched.page.keyboard.press("ArrowDown");
     await expect(lightOption).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(darkOption).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(needsAttentionToggle).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(needsAttentionTest).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(completedToggle).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(completedTest).toBeFocused();
+    await launched.page.keyboard.press("ArrowUp");
+    await expect(completedToggle).toBeFocused();
+    await launched.page.keyboard.press("Home");
+    await expect(systemOption).toBeFocused();
+    await launched.page.keyboard.press("End");
+    await expect(completedTest).toBeFocused();
     await launched.page.keyboard.press("Escape");
     await expect(darkTrigger).toBeFocused();
     await expect(appearanceMenu).toHaveCount(0);
+
+    await darkTrigger.click();
+    await expect(systemOption).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await launched.page.keyboard.press("ArrowDown");
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(needsAttentionToggle).toBeFocused();
+    await launched.page.keyboard.press("Enter");
+    await expect(appearanceMenu).toHaveCount(0);
+    await expect(darkTrigger).toBeFocused();
+
+    await darkTrigger.click();
+    await expect(needsAttentionToggle).toHaveAttribute("aria-checked", "false");
+    await expect(needsAttentionTest).toBeDisabled();
+    await expect(systemOption).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await launched.page.keyboard.press("ArrowDown");
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(needsAttentionToggle).toBeFocused();
+    await launched.page.keyboard.press("ArrowDown");
+    await expect(completedToggle).toBeFocused();
+    await launched.page.keyboard.press("Tab");
+    await expect(completedTest).toBeFocused();
+    await launched.page.keyboard.press("Escape");
+    await expect(darkTrigger).toBeFocused();
 
     await darkTrigger.click();
     await expect(systemOption).toBeFocused();
@@ -5066,7 +5123,8 @@ test("appearance preference switches themes and persists across relaunch", async
       exact: true,
     });
     await expect(relaunchedSystemOption).toBeFocused();
-    await launched.page.keyboard.press("End");
+    await launched.page.keyboard.press("ArrowDown");
+    await launched.page.keyboard.press("ArrowDown");
     await expect(relaunchedDarkOption).toBeFocused();
     await launched.page.keyboard.press("Enter");
     await expect(
@@ -5114,16 +5172,16 @@ test("session sound preferences toggle independently and persist across relaunch
     await launched.page
       .getByRole("button", { name: "Appearance: System" })
       .click();
-    const needsAttentionToggle = launched.page.getByRole("button", {
+    const needsAttentionToggle = launched.page.getByRole("menuitemcheckbox", {
       name: "Needs attention",
       exact: true,
     });
-    const completedToggle = launched.page.getByRole("button", {
+    const completedToggle = launched.page.getByRole("menuitemcheckbox", {
       name: "Completed",
       exact: true,
     });
-    await expect(needsAttentionToggle).toHaveAttribute("aria-pressed", "true");
-    await expect(completedToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(needsAttentionToggle).toHaveAttribute("aria-checked", "true");
+    await expect(completedToggle).toHaveAttribute("aria-checked", "true");
 
     await needsAttentionToggle.click();
     await expect
@@ -5134,7 +5192,7 @@ test("session sound preferences toggle independently and persist across relaunch
       .getByRole("button", { name: "Appearance: System" })
       .click();
     await launched.page
-      .getByRole("button", { name: "Completed", exact: true })
+      .getByRole("menuitemcheckbox", { name: "Completed", exact: true })
       .click();
     await expect
       .poll(() => persistedSessionSounds(userDataDir))
@@ -5148,17 +5206,20 @@ test("session sound preferences toggle independently and persist across relaunch
       .getByRole("button", { name: "Appearance: System" })
       .click();
     await expect(
-      launched.page.getByRole("button", {
+      launched.page.getByRole("menuitemcheckbox", {
         name: "Needs attention",
         exact: true,
       }),
-    ).toHaveAttribute("aria-pressed", "false");
+    ).toHaveAttribute("aria-checked", "false");
     await expect(
-      launched.page.getByRole("button", { name: "Completed", exact: true }),
-    ).toHaveAttribute("aria-pressed", "false");
+      launched.page.getByRole("menuitemcheckbox", {
+        name: "Completed",
+        exact: true,
+      }),
+    ).toHaveAttribute("aria-checked", "false");
 
     await launched.page
-      .getByRole("button", { name: "Completed", exact: true })
+      .getByRole("menuitemcheckbox", { name: "Completed", exact: true })
       .click();
     await expect
       .poll(() => persistedSessionSounds(userDataDir))
@@ -5353,7 +5414,7 @@ test("session sounds avoid disabled gestures, recover safely, and leave Work usa
 
     await page.getByRole("button", { name: "Appearance: System" }).click();
     await page
-      .getByRole("button", { name: "Needs attention", exact: true })
+      .getByRole("menuitemcheckbox", { name: "Needs attention", exact: true })
       .click();
     await expect
       .poll(() => persistedSessionSounds(userDataDir))
@@ -5366,7 +5427,7 @@ test("session sounds avoid disabled gestures, recover safely, and leave Work usa
     await expect.poll(soundMetrics).toMatchObject({ contexts: 1, resumes: 1 });
     await page.getByRole("button", { name: "Appearance: System" }).click();
     await page
-      .getByRole("button", { name: "Test needs attention sound" })
+      .getByRole("menuitem", { name: "Test needs attention sound" })
       .click();
     await expect.poll(soundMetrics).toMatchObject({ oscillators: 2 });
 
@@ -5428,7 +5489,7 @@ test("session sounds avoid disabled gestures, recover safely, and leave Work usa
 
     await page.getByRole("button", { name: "Appearance: System" }).click();
     await page
-      .getByRole("button", { name: "Test needs attention sound" })
+      .getByRole("menuitem", { name: "Test needs attention sound" })
       .click();
     await expect.poll(soundMetrics).toMatchObject({ oscillators: 4 });
 
@@ -5451,7 +5512,7 @@ test("session sounds avoid disabled gestures, recover safely, and leave Work usa
 
     await page.getByRole("button", { name: "Appearance: System" }).click();
     await page
-      .getByRole("button", { name: "Needs attention", exact: true })
+      .getByRole("menuitemcheckbox", { name: "Needs attention", exact: true })
       .click();
     await expect
       .poll(() => persistedSessionSounds(userDataDir))
