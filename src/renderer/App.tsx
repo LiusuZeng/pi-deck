@@ -8907,7 +8907,7 @@ export function App(): ReactElement {
 
         {primaryView.kind === "workflow" ? (
           <div className="workflow-surface">
-            {workflowError ? (
+            {workflowError && workflowView !== "builder" ? (
               <p className="workflow-error" role="alert">
                 {workflowError}
               </p>

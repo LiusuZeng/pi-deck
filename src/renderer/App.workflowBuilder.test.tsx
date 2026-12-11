@@ -453,6 +453,63 @@ describe("App workflow builder editor sessions", () => {
     ).toContain("Discard unsaved Build and JSON changes");
   });
 
+  for (const mutation of ["create", "update"] as const) {
+    it(`shows one retained alert for a rejected ${mutation} after navigation`, async () => {
+      const message = "workflow storage unavailable";
+      const existing = defaultAgentWorkflowDefinition();
+      existing.name = "Existing workflow";
+      const createWorkflow = vi.fn().mockRejectedValue(new Error(message));
+      const updateWorkflow = vi.fn().mockRejectedValue(new Error(message));
+      await openNewEditor(createWorkflow, updateWorkflow, async () =>
+        mutation === "update"
+          ? [{ workflow: existing, scopeWorkspaceId: null }]
+          : [],
+      );
+
+      if (mutation === "update") {
+        click(container!, "Cancel");
+        await waitForButton(container!, "Edit");
+        click(container!, "Edit");
+        await waitFor(container!, "label.workflow-field input");
+      }
+      const name = container!.querySelector<HTMLInputElement>(
+        "label.workflow-field input",
+      )!;
+      const retainedName = `Rejected ${mutation} draft`;
+      setInputValue(name, retainedName);
+      click(container!, "Save workflow");
+      await act(async () => flush());
+
+      expect(
+        [...container!.querySelectorAll('[role="alert"]')].filter((alert) =>
+          alert.textContent?.includes(message),
+        ),
+      ).toHaveLength(1);
+      expect(
+        mutation === "create" ? createWorkflow : updateWorkflow,
+      ).toHaveBeenCalledOnce();
+
+      // App owns the retained editor. Its builder-local alert remains the one
+      // presentation after a real unmount/remount through workspace navigation.
+      act(() =>
+        document
+          .querySelector<HTMLButtonElement>(".activity-inbox-button")!
+          .dispatchEvent(new MouseEvent("click", { bubbles: true })),
+      );
+      click(container!, "Agent Workflows");
+      const reopenedName = (await waitFor(
+        container!,
+        "label.workflow-field input",
+      )) as HTMLInputElement;
+      expect(reopenedName.value).toBe(retainedName);
+      expect(
+        [...container!.querySelectorAll('[role="alert"]')].filter((alert) =>
+          alert.textContent?.includes(message),
+        ),
+      ).toHaveLength(1);
+    });
+  }
+
   for (const outcome of ["success", "failure"] as const) {
     it(`keeps a reopened editor when a deferred save ${
       outcome === "success" ? "succeeds" : "fails"
