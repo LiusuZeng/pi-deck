@@ -4571,7 +4571,6 @@ export function App(): ReactElement {
         ),
       );
       release();
-      if (isNavigationCurrent(generation)) setWorkflowError(message);
       throw error;
     }
   }
