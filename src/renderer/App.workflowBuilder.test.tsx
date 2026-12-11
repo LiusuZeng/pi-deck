@@ -58,6 +58,8 @@ function installApi(
     throw new Error("unexpected update");
   },
   listWorkflows: () => Promise<unknown> = async () => [],
+  onEvent: (listener: (event: unknown) => void) => () => void = () => () =>
+    undefined,
 ): void {
   const api = {
     app: {
@@ -90,7 +92,7 @@ function installApi(
       updateWorkflow: vi.fn(updateWorkflow),
       onCanonicalEvent: vi.fn(() => () => undefined),
       onGraphEvent: vi.fn(() => () => undefined),
-      onEvent: vi.fn(() => () => undefined),
+      onEvent: vi.fn(onEvent),
     },
   };
   Object.defineProperty(window, "piDeck", {
@@ -180,6 +182,7 @@ describe("App workflow builder editor sessions", () => {
     createWorkflow: (request?: unknown) => Promise<unknown>,
     updateWorkflow?: (request?: unknown) => Promise<unknown>,
     listWorkflows?: () => Promise<unknown>,
+    onEvent?: (listener: (event: unknown) => void) => () => void,
   ) {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
@@ -189,7 +192,7 @@ describe("App workflow builder editor sessions", () => {
         removeEventListener: () => undefined,
       }),
     });
-    installApi(createWorkflow, updateWorkflow, listWorkflows);
+    installApi(createWorkflow, updateWorkflow, listWorkflows, onEvent);
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -509,6 +512,42 @@ describe("App workflow builder editor sessions", () => {
       ).toHaveLength(1);
     });
   }
+
+  it("keeps a refresh failure visible while the builder is retained", async () => {
+    let failRefresh = false;
+    let workflowEvent: ((event: unknown) => void) | undefined;
+    const onEvent = (listener: (event: unknown) => void) => {
+      workflowEvent = listener;
+      return () => undefined;
+    };
+    await openNewEditor(
+      async () => ({
+        workflow: defaultAgentWorkflowDefinition(),
+        scopeWorkspaceId: null,
+      }),
+      undefined,
+      async () => {
+        if (failRefresh) throw new Error("workflow refresh failed");
+        return [];
+      },
+      onEvent,
+    );
+
+    failRefresh = true;
+    await act(async () => {
+      workflowEvent!({ type: "workflow_changed" });
+      await flush();
+    });
+
+    expect(
+      container!.querySelector("label.workflow-field input"),
+    ).not.toBeNull();
+    expect(
+      [...container!.querySelectorAll('[role="alert"]')].filter((alert) =>
+        alert.textContent?.includes("workflow refresh failed"),
+      ),
+    ).toHaveLength(1);
+  });
 
   for (const outcome of ["success", "failure"] as const) {
     it(`keeps a reopened editor when a deferred save ${

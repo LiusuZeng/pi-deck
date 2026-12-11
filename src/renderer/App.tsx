@@ -4571,7 +4571,6 @@ export function App(): ReactElement {
         ),
       );
       release();
-      if (isNavigationCurrent(generation)) setWorkflowError(message);
       throw error;
     }
   }
@@ -8907,7 +8906,7 @@ export function App(): ReactElement {
 
         {primaryView.kind === "workflow" ? (
           <div className="workflow-surface">
-            {workflowError && workflowView !== "builder" ? (
+            {workflowError ? (
               <p className="workflow-error" role="alert">
                 {workflowError}
               </p>
