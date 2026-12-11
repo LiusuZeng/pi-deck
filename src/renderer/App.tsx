@@ -12911,8 +12911,9 @@ function SessionSoundMenuItem(props: {
   return (
     <div className="session-sound-menu-row">
       <Button
-        aria-pressed={props.checked}
+        aria-checked={props.checked}
         disabled={props.disabled}
+        role="menuitemcheckbox"
         size="sm"
         variant="menuItem"
         onClick={() => props.onChange(props.cue, !props.checked)}
@@ -12928,6 +12929,7 @@ function SessionSoundMenuItem(props: {
       <Button
         aria-label={`Test ${props.label.toLowerCase()} sound`}
         disabled={props.disabled || !props.checked}
+        role="menuitem"
         size="sm"
         variant="subtle"
         onClick={() => props.onTest(props.cue)}
