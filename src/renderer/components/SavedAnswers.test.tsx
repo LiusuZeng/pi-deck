@@ -103,6 +103,7 @@ function installApi(overrides: Partial<SavedAnswersApi>): void {
 function render(
   selectedOutputId: string | undefined,
   workspaceId = "workspace-a",
+  onRevise = vi.fn(),
 ): void {
   const selection = selectedOutputId === undefined ? {} : { selectedOutputId };
   act(() => {
@@ -116,7 +117,7 @@ function render(
         workspaces={workspaces}
         {...selection}
         onBack={vi.fn()}
-        onRevise={vi.fn()}
+        onRevise={onRevise}
         onSelect={vi.fn()}
       />,
     );
@@ -265,6 +266,71 @@ describe("SavedAnswers review mutations", () => {
     expect(container?.querySelector("h1")?.textContent).toBe("Output B");
     expect(container?.querySelector("[role=alert]")).toBeNull();
     expect(container?.querySelector("textarea")?.value).toBe("Feedback for B");
+  });
+
+  it("does not review or revise the displayed revision while another revision loads", async () => {
+    const revisionOne = deferred<SavedAnswerDetail>();
+    const review = vi.fn(() =>
+      Promise.resolve(detail("output-a", "revision-1")),
+    );
+    const onRevise = vi.fn();
+    installApi({
+      read: vi.fn((request) =>
+        request.revisionId === "revision-1"
+          ? revisionOne.promise
+          : Promise.resolve(detail("output-a", "revision-2")),
+      ),
+      review,
+    });
+
+    render("output-a", "workspace-a", onRevise);
+    await flush();
+    setFeedback("Revision two draft");
+    click("Revision 1Unreviewed");
+
+    expect(container?.textContent).toContain("Review revision 2");
+    expect(container?.querySelector("[role=status]")?.textContent).toBe(
+      "Loading selected revision…",
+    );
+    expect(container?.querySelector("textarea")?.value).toBe(
+      "Revision two draft",
+    );
+    expect(
+      Array.from(container?.querySelectorAll("button") ?? []).find(
+        (candidate) => candidate.textContent === "Accept",
+      )?.disabled,
+    ).toBe(true);
+    expect(
+      Array.from(container?.querySelectorAll("button") ?? []).find(
+        (candidate) => candidate.textContent === "Revise in new session",
+      )?.disabled,
+    ).toBe(true);
+    click("Accept");
+    click("Revise in new session");
+    expect(review).not.toHaveBeenCalled();
+    expect(onRevise).not.toHaveBeenCalled();
+
+    await act(async () => {
+      revisionOne.resolve(detail("output-a", "revision-1"));
+      await revisionOne.promise;
+    });
+    await flush();
+
+    expect(container?.textContent).toContain("Review revision 1");
+    click("Accept");
+    await flush();
+    expect(review).toHaveBeenCalledWith({
+      workspaceId: "workspace-a",
+      outputId: "output-a",
+      revisionId: "revision-1",
+      action: "accepted",
+    });
+
+    click("Revision 2Unreviewed");
+    await flush();
+    expect(container?.querySelector("textarea")?.value).toBe(
+      "Revision two draft",
+    );
   });
 
   it("does not overwrite a newer revision with a delayed review response", async () => {
