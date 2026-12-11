@@ -74,6 +74,28 @@ describe("AgentWorkflowBuilder UUID identities", () => {
       container!.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!,
       value,
     );
+  const orchestrationDefinition = (mode: "fanout" | "loop") => {
+    const definition = addRole(
+      defaultAgentWorkflowDefinition(),
+      "orchestrator",
+    ).definition;
+    const replacedEntry = definition.entryNodeId;
+    const orchestrator = definition.nodes.find(
+      (node) => node.role === "orchestrator",
+    )!;
+    const withOrchestratorEntry = {
+      ...definition,
+      entryNodeId: orchestrator.id,
+      nodes: definition.nodes.filter((node) => node.id !== replacedEntry),
+    };
+    return mode === "loop"
+      ? setOrchestratorMode(withOrchestratorEntry, orchestrator.id, mode)
+      : withOrchestratorEntry;
+  };
+  const orchestrationLimit = (label: string) =>
+    [...container!.querySelectorAll("label > span")]
+      .find((element) => element.textContent === label)
+      ?.parentElement?.querySelector<HTMLInputElement>("input")!;
 
   it("keeps workflow and selected-step edits made in one React batch", async () => {
     const onSave = render();
@@ -743,6 +765,52 @@ describe("AgentWorkflowBuilder UUID identities", () => {
     expect(inspector.getAttribute("aria-label")).toBe("Focused role inspector");
     expect(document.activeElement).not.toBe(close);
   });
+
+  it.each([
+    ["Maximum concurrency", "fanout"],
+    ["Maximum iterations", "loop"],
+  ] as const)(
+    "keeps invalid %s edits in Build without saving",
+    async (label, mode) => {
+      const onSave = render(vi.fn(), {
+        initialDefinition: orchestrationDefinition(mode),
+      });
+      const limit = orchestrationLimit(label);
+      expect(limit).toBeTruthy();
+
+      for (const value of ["", "0", "1.5"]) {
+        setValue(limit, value);
+        expect(limit.value).toBe(value);
+        await act(async () => click("Save workflow"));
+        expect(onSave).not.toHaveBeenCalled();
+        expect(
+          [...container!.querySelectorAll('[role="tab"]')]
+            .find((tab) => tab.textContent === "BUILD")
+            ?.getAttribute("aria-selected"),
+        ).toBe("true");
+        expect(
+          container!.querySelector('[role="alert"]')?.textContent,
+        ).toBeTruthy();
+      }
+
+      setValue(limit, "12");
+      expect(limit.value).toBe("12");
+      await act(async () => click("Save workflow"));
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({
+          nodes: expect.arrayContaining([
+            expect.objectContaining({
+              config: expect.objectContaining({
+                [mode === "loop" ? "maxIterations" : "maxConcurrency"]: 12,
+              }),
+            }),
+          ]),
+        }),
+        null,
+        expect.anything(),
+      );
+    },
+  );
 
   it("keeps incomplete conditional routes repairable while strict validation blocks saving", () => {
     const definition = addRole(

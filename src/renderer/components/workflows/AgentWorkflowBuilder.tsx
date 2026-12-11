@@ -638,8 +638,12 @@ export function AgentWorkflowBuilder(props: {
     );
     if (!result.definition) {
       setSaveError(result.error);
-      setJsonError(result.error);
-      setView("json");
+      // Keep invalid Build edits where their inline guidance is visible. JSON
+      // drafts retain their existing error and JSON-tab behavior.
+      if (draftHasUnappliedChanges) {
+        setJsonError(result.error);
+        setView("json");
+      }
       return;
     }
     // Keep Build in sync before persistence as well as passing the parsed
@@ -1366,13 +1370,16 @@ export function AgentWorkflowBuilder(props: {
                       <input
                         type="number"
                         min="1"
-                        value={selected.config.maxIterations}
+                        value={selected.config.maxIterations ?? ""}
                         onChange={(e) =>
                           patch({
                             ...selected,
                             config: {
                               ...selected.config,
-                              maxIterations: Number(e.target.value),
+                              maxIterations:
+                                e.target.value === ""
+                                  ? undefined
+                                  : Number(e.target.value),
                             },
                           } as AgentWorkflowNode)
                         }
@@ -1386,13 +1393,16 @@ export function AgentWorkflowBuilder(props: {
                       <input
                         type="number"
                         min="1"
-                        value={selected.config.maxConcurrency}
+                        value={selected.config.maxConcurrency ?? ""}
                         onChange={(e) =>
                           patch({
                             ...selected,
                             config: {
                               ...selected.config,
-                              maxConcurrency: Number(e.target.value),
+                              maxConcurrency:
+                                e.target.value === ""
+                                  ? undefined
+                                  : Number(e.target.value),
                             },
                           } as AgentWorkflowNode)
                         }
