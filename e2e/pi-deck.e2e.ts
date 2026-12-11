@@ -78,7 +78,11 @@ function persistedSessionSounds(userDataDir: string):
   }
 }
 
-function createFakePiBinary(root: string, extraArgs: string[] = []): string {
+function createFakePiBinary(
+  root: string,
+  extraArgs: string[] = [],
+  privateWorkerArgs: string[] = [],
+): string {
   const fakePiPath = path.join(root, "fake-pi.js");
   fs.writeFileSync(
     fakePiPath,
@@ -102,6 +106,8 @@ const start = () => {
     console.log("fake-provider  fake-model  128K     32K      yes       yes");
     process.exit(0);
   }
+  if (process.argv.includes("--no-session"))
+    process.argv.push(...${JSON.stringify(privateWorkerArgs)});
   process.argv.push(...${JSON.stringify(extraArgs)});
   require(${JSON.stringify(path.join(repoRoot, "dist/main/pi/fakeRpc/fakeRpcServer.js"))});
 };
@@ -13777,6 +13783,183 @@ test.describe("task-session routing acceptance", () => {
       await second.app.close();
       if (process.env.PI_DECK_E2E_KEEP_REAL_SMOKE_ARTIFACTS !== "1")
         fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test.describe("parallel task settlement", () => {
+  async function launchSettlementTask(privateWorkerArgs: string[]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-deck-settlement-"));
+    const projectCwd = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    const userDataDir = path.join(root, "user-data");
+    const releaseFile = path.join(root, "release-final-response");
+    const traceFile = path.join(root, "fixture-trace.log");
+    const fixture = path.join(root, "plan.json");
+    for (const directory of [projectCwd, agentDir, userDataDir])
+      fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(
+      fixture,
+      JSON.stringify({ tasks: [{ name: "Recover in the original worker" }] }),
+    );
+    const app = await launchPiDeck({
+      ...fakeRealModeEnv({
+        root,
+        projectCwd,
+        agentDir,
+        userDataDir,
+        fakePiArgs: ["--prompt-scenario", "routing", "--stream-delay-ms", "20"],
+      }),
+      NODE_ENV: "test",
+      PI_DECK_E2E_TASK_SESSION_ACCEPTANCE: "1",
+      PI_DECK_TEST_TASK_ROUTING_FIXTURE: fixture,
+      PI_DECK_PI_BINARY: createFakePiBinary(
+        root,
+        ["--prompt-scenario", "routing", "--stream-delay-ms", "20"],
+        [
+          ...privateWorkerArgs,
+          "--prompt-completion-release-file",
+          releaseFile,
+          "--response-text",
+          "FINAL_RECOVERED_RESULT",
+          "--fixture-trace-file",
+          traceFile,
+        ],
+      ),
+    });
+    await expectHealthyPreload(app.page);
+    await enterSessionDetail(app.page);
+    await app.page.getByLabel("Prompt text").fill("Initialize parent.");
+    await app.page.getByRole("button", { name: "Send" }).click();
+    await expect(
+      app.page.getByText(/Ordinary routing fixture accepted/),
+    ).toBeVisible();
+    await app.page.evaluate(async () => {
+      const runtimeId = (await window.piDeck.chat.getSnapshot()).runtimeId;
+      await window.piDeck.multitask.updateMode({ runtimeId, mode: "parallel" });
+      const w = window as typeof window & {
+        __settlementStates?: Array<{
+          tasks: Array<{ lifecycle: string; attempt: number }>;
+        }>;
+      };
+      w.__settlementStates = [];
+      window.piDeck.multitask.onState((state) =>
+        w.__settlementStates?.push(state),
+      );
+      await window.piDeck.chat.prompt({
+        runtimeId,
+        text: "Complete this private task after recovery.",
+        destination: "newTaskSession",
+      });
+    });
+    return { ...app, root, releaseFile, traceFile };
+  }
+
+  async function expectIntermediateEndToWait(privateWorkerArgs: string[]) {
+    const { app, page, root, releaseFile, traceFile } =
+      await launchSettlementTask(privateWorkerArgs);
+    try {
+      const panel = page.getByRole("region", {
+        name: "Parallel task sessions",
+      });
+      await expect(panel.locator("[data-lifecycle='running']")).toBeVisible();
+      await expect
+        .poll(() =>
+          fs.existsSync(traceFile) ? fs.readFileSync(traceFile, "utf8") : "",
+        )
+        .toContain("intermediate_agent_end");
+      const beforeRelease = await page.evaluate(
+        () =>
+          (
+            window as typeof window & {
+              __settlementStates?: Array<{
+                tasks: Array<{ lifecycle: string; attempt: number }>;
+              }>;
+            }
+          ).__settlementStates ?? [],
+      );
+      const attempts = beforeRelease.flatMap((state) => state.tasks);
+      expect(attempts.map((task) => task.attempt)).toEqual(
+        expect.arrayContaining([1]),
+      );
+      expect(attempts.every((task) => task.attempt === 1)).toBe(true);
+      expect(
+        attempts.some((task) =>
+          ["completed", "failed", "retrying"].includes(task.lifecycle),
+        ),
+      ).toBe(false);
+      await expect(page.getByText(/FINAL_RECOVERED_RESULT/)).toHaveCount(0);
+
+      fs.writeFileSync(releaseFile, "release\n");
+      await expect(
+        page
+          .getByLabel("Chat / Agent Timeline")
+          .getByText(/FINAL_RECOVERED_RESULT/),
+      ).toBeVisible({ timeout: 15_000 });
+      const afterRelease = await page.evaluate(
+        () =>
+          (
+            window as typeof window & {
+              __settlementStates?: Array<{
+                tasks: Array<{ lifecycle: string; attempt: number }>;
+              }>;
+            }
+          ).__settlementStates ?? [],
+      );
+      const observedAttempts = afterRelease.flatMap((state) => state.tasks);
+      expect(observedAttempts).not.toHaveLength(0);
+      expect(observedAttempts.every((task) => task.attempt === 1)).toBe(true);
+      const lifecycleTransitions = observedAttempts
+        .map((task) => task.lifecycle)
+        .filter(
+          (lifecycle, index, lifecycles) =>
+            index === 0 || lifecycle !== lifecycles[index - 1],
+        );
+      expect(
+        lifecycleTransitions.filter((lifecycle) => lifecycle === "completed"),
+      ).toHaveLength(1);
+    } finally {
+      fs.writeFileSync(releaseFile, "release\n");
+      await app.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("does not settle a task on an intermediate retry agent_end", () =>
+    expectIntermediateEndToWait(["--planner-retry-with-usage"]));
+
+  test("does not settle a task on an intermediate non-retry agent_end", () =>
+    expectIntermediateEndToWait(["--intermediate-agent-end"]));
+
+  test("fails when a private worker exits before settlement", async () => {
+    const { app, page, root, releaseFile } = await launchSettlementTask([
+      "--planner-retry-with-usage",
+      "--planner-exit-after-retry",
+    ]);
+    try {
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() =>
+              (
+                window as typeof window & {
+                  __settlementStates?: Array<{
+                    tasks: Array<{ lifecycle: string; attempt: number }>;
+                  }>;
+                }
+              ).__settlementStates
+                ?.flatMap((state) => state.tasks)
+                .some(
+                  (task) => task.lifecycle === "failed" && task.attempt === 4,
+                ),
+            ),
+          { timeout: 15_000 },
+        )
+        .toBe(true);
+    } finally {
+      fs.writeFileSync(releaseFile, "release\n");
+      await app.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });
