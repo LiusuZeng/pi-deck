@@ -146,6 +146,8 @@ interface FakeOptions {
   activeOnStartEnabledFile?: string;
   /** Clear the active-parent crash barrier once its follow-up is durable. */
   clearActiveOnStartEnabledFileAfterFollowUpReceipt: boolean;
+  /** Emit a non-retry agent_end before the final settled response. */
+  intermediateAgentEnd: boolean;
   /** Emits spaced, payload-free worker progress for Electron telemetry E2E. */
   taskSessionProgressFixture: boolean;
   /** Emits structured subagent phases for delegated-status renderer E2E. */
@@ -276,6 +278,7 @@ function parseOptions(argv: string[]): FakeOptions {
     exitAfterFollowUpReceipt: false,
     activeOnStartMs: 0,
     clearActiveOnStartEnabledFileAfterFollowUpReceipt: false,
+    intermediateAgentEnd: false,
     taskSessionProgressFixture: false,
     delegatedStatusFixture: false,
     forkOmitsParentSession: false,
@@ -488,6 +491,8 @@ function parseOptions(argv: string[]): FakeOptions {
       arg === "--clear-active-on-start-enabled-file-after-follow-up-receipt"
     ) {
       options.clearActiveOnStartEnabledFileAfterFollowUpReceipt = true;
+    } else if (arg === "--intermediate-agent-end") {
+      options.intermediateAgentEnd = true;
     } else if (arg === "--task-session-progress-fixture") {
       options.taskSessionProgressFixture = true;
     } else if (arg === "--delegated-status-fixture") {
@@ -1598,6 +1603,13 @@ class FakeRpcServer {
       messageId: assistantId,
     });
 
+    if (this.options.intermediateAgentEnd) {
+      // Pi may recover after an agent_end without scheduling an automatic retry.
+      // Keep the final response pending so E2E can verify Deck waits for settle.
+      this.traceFixture("intermediate_agent_end");
+      this.write({ type: "agent_end", willRetry: false });
+    }
+
     if (this.options.plannerRetryWithUsage) {
       this.completeRetryingPlannerPrompt(assistantId, text);
       return;
@@ -1956,6 +1968,7 @@ class FakeRpcServer {
               : { messages: [retryAssistant as unknown as JsonObject] }),
             willRetry: true,
           };
+          this.traceFixture("intermediate_agent_end");
           this.write(retryTerminalEvent);
           if (this.options.plannerRepeatTerminalObservation) {
             this.write(retryTerminalEvent);

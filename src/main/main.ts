@@ -5683,7 +5683,9 @@ async function createTaskSessionWorker(
       );
       return;
     }
-    if (event.type === "agent_end") {
+    // Pi's agent_end can be an intermediate retry or recovery boundary.
+    // Classify and close a private task only after its authoritative settlement.
+    if (event.type === "agent_settled") {
       ended = true;
       if (testBehavior?.lifecycle === "interrupted") {
         // Test-only crash fixture: retain a running trace until app teardown so

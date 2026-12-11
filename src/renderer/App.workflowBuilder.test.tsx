@@ -58,6 +58,8 @@ function installApi(
     throw new Error("unexpected update");
   },
   listWorkflows: () => Promise<unknown> = async () => [],
+  onEvent: (listener: (event: unknown) => void) => () => void = () => () =>
+    undefined,
 ): void {
   const api = {
     app: {
@@ -90,7 +92,7 @@ function installApi(
       updateWorkflow: vi.fn(updateWorkflow),
       onCanonicalEvent: vi.fn(() => () => undefined),
       onGraphEvent: vi.fn(() => () => undefined),
-      onEvent: vi.fn(() => () => undefined),
+      onEvent: vi.fn(onEvent),
     },
   };
   Object.defineProperty(window, "piDeck", {
@@ -180,6 +182,7 @@ describe("App workflow builder editor sessions", () => {
     createWorkflow: (request?: unknown) => Promise<unknown>,
     updateWorkflow?: (request?: unknown) => Promise<unknown>,
     listWorkflows?: () => Promise<unknown>,
+    onEvent?: (listener: (event: unknown) => void) => () => void,
   ) {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
@@ -189,7 +192,7 @@ describe("App workflow builder editor sessions", () => {
         removeEventListener: () => undefined,
       }),
     });
-    installApi(createWorkflow, updateWorkflow, listWorkflows);
+    installApi(createWorkflow, updateWorkflow, listWorkflows, onEvent);
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -451,6 +454,99 @@ describe("App workflow builder editor sessions", () => {
     expect(
       document.querySelector('[role="alertdialog"]')?.textContent,
     ).toContain("Discard unsaved Build and JSON changes");
+  });
+
+  for (const mutation of ["create", "update"] as const) {
+    it(`shows one retained alert for a rejected ${mutation} after navigation`, async () => {
+      const message = "workflow storage unavailable";
+      const existing = defaultAgentWorkflowDefinition();
+      existing.name = "Existing workflow";
+      const createWorkflow = vi.fn().mockRejectedValue(new Error(message));
+      const updateWorkflow = vi.fn().mockRejectedValue(new Error(message));
+      await openNewEditor(createWorkflow, updateWorkflow, async () =>
+        mutation === "update"
+          ? [{ workflow: existing, scopeWorkspaceId: null }]
+          : [],
+      );
+
+      if (mutation === "update") {
+        click(container!, "Cancel");
+        await waitForButton(container!, "Edit");
+        click(container!, "Edit");
+        await waitFor(container!, "label.workflow-field input");
+      }
+      const name = container!.querySelector<HTMLInputElement>(
+        "label.workflow-field input",
+      )!;
+      const retainedName = `Rejected ${mutation} draft`;
+      setInputValue(name, retainedName);
+      click(container!, "Save workflow");
+      await act(async () => flush());
+
+      expect(
+        [...container!.querySelectorAll('[role="alert"]')].filter((alert) =>
+          alert.textContent?.includes(message),
+        ),
+      ).toHaveLength(1);
+      expect(
+        mutation === "create" ? createWorkflow : updateWorkflow,
+      ).toHaveBeenCalledOnce();
+
+      // App owns the retained editor. Its builder-local alert remains the one
+      // presentation after a real unmount/remount through workspace navigation.
+      act(() =>
+        document
+          .querySelector<HTMLButtonElement>(".activity-inbox-button")!
+          .dispatchEvent(new MouseEvent("click", { bubbles: true })),
+      );
+      click(container!, "Agent Workflows");
+      const reopenedName = (await waitFor(
+        container!,
+        "label.workflow-field input",
+      )) as HTMLInputElement;
+      expect(reopenedName.value).toBe(retainedName);
+      expect(
+        [...container!.querySelectorAll('[role="alert"]')].filter((alert) =>
+          alert.textContent?.includes(message),
+        ),
+      ).toHaveLength(1);
+    });
+  }
+
+  it("keeps a refresh failure visible while the builder is retained", async () => {
+    let failRefresh = false;
+    let workflowEvent: ((event: unknown) => void) | undefined;
+    const onEvent = (listener: (event: unknown) => void) => {
+      workflowEvent = listener;
+      return () => undefined;
+    };
+    await openNewEditor(
+      async () => ({
+        workflow: defaultAgentWorkflowDefinition(),
+        scopeWorkspaceId: null,
+      }),
+      undefined,
+      async () => {
+        if (failRefresh) throw new Error("workflow refresh failed");
+        return [];
+      },
+      onEvent,
+    );
+
+    failRefresh = true;
+    await act(async () => {
+      workflowEvent!({ type: "workflow_changed" });
+      await flush();
+    });
+
+    expect(
+      container!.querySelector("label.workflow-field input"),
+    ).not.toBeNull();
+    expect(
+      [...container!.querySelectorAll('[role="alert"]')].filter((alert) =>
+        alert.textContent?.includes("workflow refresh failed"),
+      ),
+    ).toHaveLength(1);
   });
 
   for (const outcome of ["success", "failure"] as const) {
