@@ -1606,6 +1606,7 @@ class FakeRpcServer {
     if (this.options.intermediateAgentEnd) {
       // Pi may recover after an agent_end without scheduling an automatic retry.
       // Keep the final response pending so E2E can verify Deck waits for settle.
+      this.traceFixture("intermediate_agent_end");
       this.write({ type: "agent_end", willRetry: false });
     }
 
@@ -1967,6 +1968,7 @@ class FakeRpcServer {
               : { messages: [retryAssistant as unknown as JsonObject] }),
             willRetry: true,
           };
+          this.traceFixture("intermediate_agent_end");
           this.write(retryTerminalEvent);
           if (this.options.plannerRepeatTerminalObservation) {
             this.write(retryTerminalEvent);

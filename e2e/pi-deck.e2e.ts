@@ -13794,6 +13794,7 @@ test.describe("parallel task settlement", () => {
     const agentDir = path.join(root, "agent");
     const userDataDir = path.join(root, "user-data");
     const releaseFile = path.join(root, "release-final-response");
+    const traceFile = path.join(root, "fixture-trace.log");
     const fixture = path.join(root, "plan.json");
     for (const directory of [projectCwd, agentDir, userDataDir])
       fs.mkdirSync(directory, { recursive: true });
@@ -13821,6 +13822,8 @@ test.describe("parallel task settlement", () => {
           releaseFile,
           "--response-text",
           "FINAL_RECOVERED_RESULT",
+          "--fixture-trace-file",
+          traceFile,
         ],
       ),
     });
@@ -13849,18 +13852,22 @@ test.describe("parallel task settlement", () => {
         destination: "newTaskSession",
       });
     });
-    return { ...app, root, releaseFile };
+    return { ...app, root, releaseFile, traceFile };
   }
 
   async function expectIntermediateEndToWait(privateWorkerArgs: string[]) {
-    const { app, page, root, releaseFile } =
+    const { app, page, root, releaseFile, traceFile } =
       await launchSettlementTask(privateWorkerArgs);
     try {
       const panel = page.getByRole("region", {
         name: "Parallel task sessions",
       });
       await expect(panel.locator("[data-lifecycle='running']")).toBeVisible();
-      await page.waitForTimeout(150);
+      await expect
+        .poll(() =>
+          fs.existsSync(traceFile) ? fs.readFileSync(traceFile, "utf8") : "",
+        )
+        .toContain("intermediate_agent_end");
       const beforeRelease = await page.evaluate(
         () =>
           (
@@ -13899,8 +13906,10 @@ test.describe("parallel task settlement", () => {
             }
           ).__settlementStates ?? [],
       );
-      const lifecycleTransitions = afterRelease
-        .flatMap((state) => state.tasks)
+      const observedAttempts = afterRelease.flatMap((state) => state.tasks);
+      expect(observedAttempts).not.toHaveLength(0);
+      expect(observedAttempts.every((task) => task.attempt === 1)).toBe(true);
+      const lifecycleTransitions = observedAttempts
         .map((task) => task.lifecycle)
         .filter(
           (lifecycle, index, lifecycles) =>
@@ -13911,7 +13920,7 @@ test.describe("parallel task settlement", () => {
       ).toHaveLength(1);
     } finally {
       fs.writeFileSync(releaseFile, "release\n");
-      await app.close().catch(() => undefined);
+      await app.close();
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
@@ -13949,7 +13958,7 @@ test.describe("parallel task settlement", () => {
         .toBe(true);
     } finally {
       fs.writeFileSync(releaseFile, "release\n");
-      await app.close().catch(() => undefined);
+      await app.close();
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
