@@ -152,7 +152,7 @@ export function SavedAnswers(props: {
   async function mutateReview(
     action: "note" | "changes-requested" | "accepted" | "reopened",
   ): Promise<void> {
-    if (detail === undefined) return;
+    if (detail === undefined || detailLoading) return;
     const generation = detailGeneration.current;
     const operation = ++mutationOperation.current;
     const draftKey = draftKeyFor(detail);
@@ -186,6 +186,11 @@ export function SavedAnswers(props: {
     } finally {
       if (operationIsCurrent(generation, operation)) setMutationPending(false);
     }
+  }
+
+  function reviseOutput(): void {
+    if (detail === undefined || detailLoading) return;
+    props.onRevise(detail);
   }
 
   async function revealOutput(): Promise<void> {
@@ -281,6 +286,9 @@ export function SavedAnswers(props: {
           </p>
         ) : null}
         {copyMessage ? <p role="status">{copyMessage}</p> : null}
+        {detailLoading && detail ? (
+          <p role="status">Loading selected revision…</p>
+        ) : null}
         {detailLoading && detail === undefined ? (
           <p className="saved-answers-empty" role="status">
             Loading output…
@@ -335,34 +343,38 @@ export function SavedAnswers(props: {
               />
               <div className="saved-answers-header-actions">
                 <Button
-                  disabled={mutationPending || !reviewNote.trim()}
+                  disabled={
+                    detailLoading || mutationPending || !reviewNote.trim()
+                  }
                   onClick={() => void mutateReview("note")}
                 >
                   Add note
                 </Button>
                 <Button
-                  disabled={mutationPending || !reviewNote.trim()}
+                  disabled={
+                    detailLoading || mutationPending || !reviewNote.trim()
+                  }
                   onClick={() => void mutateReview("changes-requested")}
                 >
                   Request changes
                 </Button>
                 <Button
-                  disabled={mutationPending}
+                  disabled={detailLoading || mutationPending}
                   onClick={() => void mutateReview("accepted")}
                 >
                   Accept
                 </Button>
                 {detail.reviewState === "unreviewed" ? null : (
                   <Button
-                    disabled={mutationPending}
+                    disabled={detailLoading || mutationPending}
                     onClick={() => void mutateReview("reopened")}
                   >
                     Reopen review
                   </Button>
                 )}
                 <Button
-                  disabled={mutationPending}
-                  onClick={() => props.onRevise(detail)}
+                  disabled={detailLoading || mutationPending}
+                  onClick={reviseOutput}
                 >
                   Revise in new session
                 </Button>
